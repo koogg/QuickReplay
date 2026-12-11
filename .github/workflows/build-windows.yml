@@ -1,0 +1,127 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - app_info.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version change
+        id: version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          $info = Get-Content -LiteralPath app_info.json -Raw -Encoding utf8 | ConvertFrom-Json
+          $version = $info.version
+          if ($version -isnot [string] -or $version -notmatch '\A[0-9]{1,5}(\.[0-9]{1,5}){0,3}\z') {
+            throw 'Invalid app_info.json version.'
+          }
+
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:BEFORE_SHA -match '\A[0-9a-f]{40}\z' -and $env:BEFORE_SHA -ne ('0' * 40)) {
+            $previousJson = git show "${env:BEFORE_SHA}:app_info.json" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $previous = $previousJson -join "`n" | ConvertFrom-Json
+              if ($previous.version -ceq $version) {
+                'build=false' >> $env:GITHUB_OUTPUT
+                Write-Host "Version remains $version. Skipping the build."
+                exit 0
+              }
+            } else {
+              Write-Host 'The previous app_info.json is unavailable. Building this commit.'
+            }
+          }
+
+          'build=true' >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "zip=dist/QuickReplay-$version-windows-x64.zip" >> $env:GITHUB_OUTPUT
+          exit 0
+
+      - name: Set up Python 3.14 x64
+        if: steps.version.outputs.build == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+          architecture: x64
+
+      - name: Install Visual C++ 2008 runtime for HCNetSDK
+        if: steps.version.outputs.build == 'true'
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'vcredist-2008-x64.exe'
+          $url = 'https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x64.exe'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne 'c5e273a4a16ab4d5471e91c7477719a2f45ddadb76c7f98a38fa5074a6838654') {
+            throw 'Visual C++ 2008 runtime installer checksum mismatch.'
+          }
+          $process = Start-Process -FilePath $installer -ArgumentList '/Q' -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -notin 0, 1638, 3010) {
+            throw "Visual C++ 2008 runtime installation failed: $($process.ExitCode)"
+          }
+
+      - name: Build Windows package
+        if: steps.version.outputs.build == 'true'
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe build.py
+
+      - name: Run Windows regression tests
+        if: steps.version.outputs.build == 'true'
+        timeout-minutes: 8
+        run: |
+          .\.venv\Scripts\python.exe -c "from app.config import _dpapi; assert _dpapi(_dpapi(b'test', protect=True), protect=False) == b'test'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m unittest discover -s tests
+
+      - name: Verify the packaged executable
+        if: steps.version.outputs.build == 'true'
+        env:
+          PACKAGE_ZIP: ${{ steps.version.outputs.zip }}
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $expanded = Join-Path $env:RUNNER_TEMP 'quickreplay-smoke'
+          Expand-Archive -LiteralPath $env:PACKAGE_ZIP -DestinationPath $expanded
+          $directory = Join-Path $expanded 'QuickReplay'
+          $exe = Join-Path $directory 'QuickReplay.exe'
+          if ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -cne $env:PACKAGE_VERSION) {
+            throw 'The EXE version does not match app_info.json.'
+          }
+          $data = Join-Path $directory 'Data'
+          if (!(Test-Path -LiteralPath $data -PathType Container) -or @(Get-ChildItem -LiteralPath $data -Force).Count) {
+            throw 'The package must include an empty Data directory.'
+          }
+          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WorkingDirectory $directory -WindowStyle Hidden -PassThru
+          if (!$process.WaitForExit(90000)) {
+            $process.Kill()
+            throw 'QuickReplay self-test timed out.'
+          }
+          Get-ChildItem -LiteralPath (Join-Path $data 'logs') -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-Content -LiteralPath $_.FullName -Encoding utf8 }
+          if ($process.ExitCode -ne 0) {
+            throw "QuickReplay self-test failed: $($process.ExitCode)"
+          }
+
+      - name: Upload Windows x64 ZIP
+        if: steps.version.outputs.build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: ${{ steps.version.outputs.zip }}
+          archive: false
+          if-no-files-found: error

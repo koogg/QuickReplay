@@ -1,0 +1,1344 @@
+from __future__ import annotations
+
+import threading
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHeaderView,
+    QHBoxLayout,
+    QLabel,
+    QInputDialog,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QStyle,
+    QSystemTrayIcon,
+    QToolTip,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.app_info import load_app_info
+from app.config import AUTO_STREAM, GRID_SIZES, AppConfig, ConfigStore, DeviceConfig
+from app.device_manager import DeviceManager
+from app.hcnetsdk import HikSDK
+from app.runtime_logs import RuntimeLogs
+from app.device_sdk import DeviceSDK
+from app.ui.channel_order_dialog import ChannelOrderDialog
+from app.ui.device_dialog import DeviceDialog, device_management_url
+from app.ui.device_order_dialog import DeviceOrderDialog
+from app.ui.device_time_dialog import DeviceTimeDialog
+from app.ui.motion_dialog import MotionDetectDialog
+from app.ui.playback_panel import PlaybackPanel
+from app.ui.ptz_dialog import PtzDialog
+from app.ui.video_grid import VideoGridWidget
+from app.ui.icons import app_icon, icon
+from app.ui.password_dialog import SecurityDialog, request_manage_password
+from app.ui.wall_dialog import WallManagerDialog
+
+
+class MainWindow(QMainWindow):
+    """Main desktop surveillance client window."""
+
+    zoom3d_finished = Signal(bool, str)
+
+    def __init__(
+        self, sdk: HikSDK | DeviceSDK, store: ConfigStore, config: AppConfig, logs: RuntimeLogs | None = None,
+        *, admin_authenticated: bool = False, minimize_to_tray: bool = False,
+    ):
+        super().__init__()
+        self.sdk = sdk
+        self.store = store
+        self.config = config
+        self.logs = logs
+        self.device_manager = DeviceManager(sdk, self)
+        self._auto_preview = True
+        self._preview_channel: int | None = None
+        self._active_device_id: str | None = None
+        self._closing = False
+        self._minimize_to_tray = minimize_to_tray
+        self._tray_icon: QSystemTrayIcon | None = None
+        self._exit_requested = False
+        self.switch_login = False
+        self._admin_authenticated = admin_authenticated
+        self._recent_logs: list[str] = []
+
+        self.app_title, self.app_version = load_app_info()
+        self.setWindowTitle(f"{self.app_title}  v{self.app_version}")
+        self.setWindowIcon(app_icon())
+        self.resize(1380, 860)
+
+        self._build_ui()
+        self._tree_refresh = QTimer(self, singleShot=True, interval=120)
+        self._tree_refresh.timeout.connect(self._rebuild_device_tree)
+        self._fullscreen_toolbar_timer = QTimer(self)
+        self._fullscreen_toolbar_timer.setInterval(100)
+        self._fullscreen_toolbar_timer.timeout.connect(self._update_fullscreen_toolbar)
+        self._bind_signals()
+        self._rebuild_device_tree()
+
+        if self.config.startup_connect_mode() != "none" and any(d.enabled for d in self.config.devices):
+            QTimer.singleShot(250, self, self._connect_on_start)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(8)
+
+        self.playback_panel = PlaybackPanel(
+            self.sdk,
+            self.device_manager,
+            Path(self.config.export_dir),
+            Path(self.config.capture_dir),
+            self,
+        )
+
+        # Center splitter: shared device tree on the left, workspace on the right
+        main_split = QSplitter(Qt.Orientation.Horizontal)
+
+        side_panel = self.side_panel = QFrame()
+        side_panel.setObjectName("SidePanel")
+        side_panel.setMinimumWidth(280)
+        side_panel.setMaximumWidth(380)
+        side_layout = QVBoxLayout(side_panel)
+        side_layout.setContentsMargins(8, 8, 8, 8)
+        side_layout.setSpacing(8)
+
+        dev_btn_row = QHBoxLayout()
+        dev_btn_row.setSpacing(6)
+        self.add_dev_btn = QPushButton(icon("plus"), "添加设备")
+        self.add_dev_btn.setProperty("accent", True)
+        self.add_dev_btn.clicked.connect(self._on_add_device)
+
+        group_btn = QPushButton(icon("folder"), "分组管理")
+        self.group_menu = QMenu(group_btn)
+        self.group_menu.addAction(icon("folder-add"), "新建分组", self._on_add_group)
+        self._add_group_actions(self.group_menu)
+        self.group_menu.addAction(icon("ordered-list"), "录像机排序…", self._on_order_devices)
+        group_btn.setMenu(self.group_menu)
+
+        self.security_btn = QPushButton(icon("lock"), "")
+        self.security_btn.setFixedWidth(34)
+        self.security_btn.setToolTip("配置管理：登录密码、大屏查看密码、启动与显示、配置迁移")
+        self.security_btn.clicked.connect(self._on_security_settings)
+
+        dev_btn_row.addWidget(self.add_dev_btn, 1)
+        dev_btn_row.addWidget(group_btn)
+        dev_btn_row.addWidget(self.security_btn)
+        side_layout.addLayout(dev_btn_row)
+
+        wall_row = QHBoxLayout()
+        walls_btn = QPushButton("大屏管理")
+        walls_btn.clicked.connect(self._on_wall_management)
+        wall_row.addWidget(walls_btn, 1)
+        self.switch_login_btn = QPushButton("切换登录")
+        self.switch_login_btn.setVisible(self.config.wall_access_enabled)
+        self.switch_login_btn.clicked.connect(self._switch_login)
+        wall_row.addWidget(self.switch_login_btn)
+        side_layout.addLayout(wall_row)
+
+        self.device_tree = QTreeWidget()
+        self.device_tree.setHeaderLabels(["设备 / 通道", "状态"])
+        header = self.device_tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.device_tree.setAlternatingRowColors(True)
+        self.device_tree.setMinimumHeight(120)
+        self.device_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.device_tree.customContextMenuRequested.connect(self._on_tree_context_menu)
+        self.device_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
+        self.device_tree.currentItemChanged.connect(self._on_tree_selection_changed)
+        side_layout.addWidget(self.device_tree, 1)
+
+        self.playback_panel.filter_pane.hide()
+        side_layout.addWidget(self.playback_panel.filter_pane)
+
+        self.hint_lbl = QLabel("双击设备连接并预览；右键通道可回放、云台或改备注。")
+        self.hint_lbl.setProperty("muted", True)
+        self.hint_lbl.setWordWrap(True)
+        side_layout.addWidget(self.hint_lbl)
+
+        main_split.addWidget(side_panel)
+
+        # Right workspace stack
+        self.workspace_stack = QStackedWidget()
+
+        # Page 0: Live monitoring
+        live_page = QWidget()
+        live_layout = QVBoxLayout(live_page)
+        live_layout.setContentsMargins(0, 0, 0, 0)
+        live_layout.setSpacing(6)
+
+        live_toolbar = self.live_toolbar = QFrame()
+        live_toolbar.setObjectName("ToolbarCard")
+        lt_layout = QHBoxLayout(live_toolbar)
+        lt_layout.setContentsMargins(10, 6, 10, 6)
+        lt_layout.setSpacing(6)
+
+        self.preview_all_btn = QPushButton(icon("video-camera"), "预览当前设备")
+        self.preview_all_btn.setProperty("accent", True)
+        self.preview_all_btn.clicked.connect(self._on_preview_all)
+
+        self.stop_all_preview_btn = QPushButton(icon("stop"), "停止预览")
+        self.stop_all_preview_btn.clicked.connect(self._on_stop_all_preview)
+
+        lt_layout.addWidget(self.preview_all_btn)
+        lt_layout.addWidget(self.stop_all_preview_btn)
+        lt_layout.addSpacing(8)
+        self.grid_combo = QComboBox()
+        for size in GRID_SIZES:
+            self.grid_combo.addItem(f"{size} 画面", size)
+        lt_layout.addWidget(self.grid_combo)
+
+        lt_layout.addSpacing(8)
+        self.stream_pref_btn = QPushButton(icon("swap"), "")
+        self.stream_pref_btn.clicked.connect(self._on_toggle_default_stream)
+        self.stream_pref_btn.setToolTip("点击切换主/子码流，右键可选择自动码流（32/64 画面使用子码流，放大使用主码流）")
+        self.stream_pref_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.stream_pref_btn.customContextMenuRequested.connect(self._stream_menu)
+        lt_layout.addWidget(self.stream_pref_btn)
+
+        self.preview_sound_btn = QPushButton(icon("audio-muted"), "开启声音")
+        self.preview_sound_btn.clicked.connect(lambda: self.video_grid.toggle_selected_sound())
+        lt_layout.addWidget(self.preview_sound_btn)
+
+        self.zoom3d_btn = QPushButton(icon("control"), "3D 放大")
+        self.zoom3d_btn.setToolTip("在选中的画面上拖拽框选目标区域；仅支持 3D 定位的海康球机")
+        self.zoom3d_btn.clicked.connect(self._on_zoom3d_clicked)
+        lt_layout.addWidget(self.zoom3d_btn)
+
+        lt_layout.addStretch(1)
+
+        self.prev_page_btn = QPushButton(icon("left"), "")
+        self.next_page_btn = QPushButton(icon("right"), "")
+        for button, label in ((self.prev_page_btn, "上一页"), (self.next_page_btn, "下一页")):
+            button.setAccessibleName(label)
+            button.setToolTip(label)
+            button.setFixedWidth(32)
+        self.page_label = QLabel("1 / 1 页 · 0 路")
+        self.page_label.setProperty("muted", True)
+        lt_layout.addWidget(self.page_label)
+        lt_layout.addWidget(self.prev_page_btn)
+        lt_layout.addWidget(self.next_page_btn)
+        self.fullscreen_btn = QPushButton(icon("fullscreen"), "全屏")
+        self.fullscreen_btn.setToolTip("F11 全屏，Esc 返回")
+        self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
+        lt_layout.addWidget(self.fullscreen_btn)
+
+        live_layout.addWidget(live_toolbar)
+
+        self.video_grid = VideoGridWidget(self.sdk, Path(self.config.capture_dir), self)
+        self.video_grid.set_grid_size(self.config.grid_size)
+        self.video_grid.set_default_stream(self.config.stream_type)
+        self.prev_page_btn.clicked.connect(self.video_grid.prev_page)
+        self.next_page_btn.clicked.connect(self.video_grid.next_page)
+        live_layout.addWidget(self.video_grid, 1)
+
+        self._update_grid_choice()
+        self._update_stream_button()
+        self.grid_combo.activated.connect(lambda _: self._on_grid_changed(self.grid_combo.currentData()))
+        self.workspace_stack.addWidget(live_page)
+
+        # Page 1: Playback & Export
+        self.workspace_stack.addWidget(self.playback_panel)
+
+        main_split.addWidget(self.workspace_stack)
+        main_split.setStretchFactor(0, 0)
+        main_split.setStretchFactor(1, 1)
+        main_split.setSizes([300, 1080])
+
+        root.addWidget(main_split, 1)
+
+        status = self.statusBar()
+        status.setSizeGripEnabled(False)
+        self.status_label = QLabel("就绪")
+        self.status_label.setProperty("muted", True)
+        self.log_label = QLabel("")
+        self.log_label.setProperty("muted", True)
+        status.addWidget(self.status_label, 1)
+        status.addPermanentWidget(self.log_label)
+
+        self.fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
+        self.fullscreen_shortcut.activated.connect(self._toggle_fullscreen)
+        self.escape_shortcut = QShortcut(QKeySequence("Esc"), self)
+        self.escape_shortcut.activated.connect(self._on_escape)
+
+    def _bind_signals(self) -> None:
+        self.device_manager.device_updated.connect(self._on_device_updated)
+        self.device_manager.log_emitted.connect(self._append_log)
+        self.video_grid.log_emitted.connect(self._append_log)
+        self.video_grid.page_state_changed.connect(self.page_label.setText)
+        self.video_grid.playback_jump_requested.connect(self._jump_to_playback)
+        self.video_grid.ptz_requested.connect(self._open_ptz)
+        self.playback_panel.log_emitted.connect(self._append_log)
+        self.playback_panel.fullscreen_requested.connect(self._toggle_fullscreen)
+        self.playback_panel.live_requested.connect(lambda: self._switch_tab(0))
+        self.video_grid.page_state_changed.connect(self._update_paging)
+        self._update_paging()
+        self.video_grid.sound_state_changed.connect(self._update_preview_sound_button)
+        self.video_grid.sound_error.connect(self._show_preview_sound_error)
+        self.video_grid.zoom3d_requested.connect(self._on_zoom3d_requested)
+        self.video_grid.zoom3d_state_changed.connect(self._on_zoom3d_state_changed)
+        self.zoom3d_finished.connect(self._on_zoom3d_finished)
+        self._update_preview_sound_button()
+
+    def _show_preview_sound_error(self, message: str) -> None:
+        button = self.preview_sound_btn
+        QToolTip.showText(button.mapToGlobal(QPoint(0, button.height())), message, button)
+
+    def _update_preview_sound_button(self) -> None:
+        available, active = self.video_grid.selected_sound_state()
+        button = self.preview_sound_btn
+        button.setEnabled(available)
+        if self.video_grid.sound_is_pending():
+            button.setText("取消开声")
+        else:
+            button.setText("关闭声音" if active else "开启声音")
+        button.setIcon(icon("sound" if active else "audio-muted"))
+        button.setToolTip("控制选中画面的声音，一次播放一路")
+        button.setProperty("accent", active)
+        button.style().unpolish(button)
+        button.style().polish(button)
+
+    def _on_zoom3d_clicked(self) -> None:
+        if self.workspace_stack.currentIndex() != 0:
+            QMessageBox.information(self, "3D 放大", "请返回实时监控后再使用 3D 放大。")
+            return
+        if self.video_grid.zoom3d_active:
+            self.video_grid.cancel_3d_zoom()
+            return
+        assignment = self.video_grid.selected_assignment()
+        if assignment is None:
+            QMessageBox.information(self, "3D 放大", "请先在实时画面中选择一个已连接的通道。")
+            return
+        device = self._find_device(assignment.device_id)
+        if device is None or device.vendor != "hikvision":
+            QMessageBox.information(self, "3D 放大", "3D 放大仅支持海康球机通道。")
+            return
+        if not self.video_grid.begin_3d_zoom():
+            QMessageBox.information(self, "3D 放大", "当前画面没有可控制的预览通道。")
+            return
+        self._append_log(
+            "INFO", f"3D 放大：请在画面框选目标区域（{device.name} · {assignment.channel_name}）"
+        )
+
+    def _on_zoom3d_state_changed(self, active: bool) -> None:
+        button = self.zoom3d_btn
+        button.setText("取消 3D" if active else "3D 放大")
+        button.setProperty("accent", active)
+        button.style().unpolish(button)
+        button.style().polish(button)
+
+    def _on_zoom3d_requested(
+        self, device_id: str, user_id: int, channel_no: int,
+        x1: int, y1: int, x2: int, y2: int,
+    ) -> None:
+        device = self._find_device(device_id)
+        device_name = device.name if device is not None else device_id
+
+        def run() -> None:
+            try:
+                self.sdk.ptz_3d_zoom(user_id, channel_no, x1, y1, x2, y2)
+            except Exception as exc:
+                message = self._zoom3d_error_text(exc)
+                if not self._closing:
+                    self.zoom3d_finished.emit(False, message)
+            else:
+                if not self._closing:
+                    self.zoom3d_finished.emit(True, f"已执行 3D 放大：{device_name} · 通道 {channel_no}")
+
+        threading.Thread(target=run, daemon=True, name="ptz-3d").start()
+
+    def _on_zoom3d_finished(self, success: bool, message: str) -> None:
+        self._append_log("INFO" if success else "WARN", message)
+        if not success:
+            QMessageBox.warning(self, "3D 放大", message)
+
+    @staticmethod
+    def _zoom3d_error_text(exc: Exception) -> str:
+        code = getattr(exc, "error_code", -1)
+        if code in (23, 91, 230):
+            return "当前通道不支持 3D 定位，请确认是支持 3D 定位的海康球机。"
+        if code in (2, 13):
+            return "当前设备账号没有云台控制权限。"
+        if code in (14, 24):
+            return "设备忙或响应超时，请稍后重试。"
+        return str(exc) or "3D 定位失败。"
+
+    def _update_paging(self) -> None:
+        has_pages = self.video_grid.total_pages() > 1
+        self.prev_page_btn.setEnabled(has_pages)
+        self.next_page_btn.setEnabled(has_pages)
+
+    def _toggle_fullscreen(self) -> None:
+        fullscreen = not self.isFullScreen()
+        if fullscreen:
+            self._was_maximized = self.isMaximized()
+        elif self._was_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.side_panel.setVisible(not fullscreen)
+        self.statusBar().setVisible(not fullscreen)
+        self.fullscreen_btn.setText("退出全屏" if fullscreen else "全屏")
+        self.fullscreen_btn.setIcon(icon("fullscreen-exit" if fullscreen else "fullscreen"))
+        self.playback_panel.set_fullscreen(fullscreen)
+        self.live_toolbar.setVisible(not fullscreen)
+        if fullscreen:
+            # Clear the windowed minimum size before fitting the current screen.
+            self.centralWidget().layout().activate()
+            self.layout().activate()
+            self.showFullScreen()
+            self._fullscreen_toolbar_timer.start()
+        else:
+            self._fullscreen_toolbar_timer.stop()
+
+    def _update_fullscreen_toolbar(self) -> None:
+        if not self.isFullScreen() or self.workspace_stack.currentIndex() != 0:
+            return
+        if self.grid_combo.view().isVisible() or QApplication.activePopupWidget() is not None:
+            return
+        # Poll the cursor because the decoder HWND can receive mouse events directly.
+        cursor = QCursor.pos()
+        position = self.mapFromGlobal(cursor)
+        at_top_edge = self.rect().contains(position) and position.y() < 6
+        # Include the space between the screen edge and the toolbar.
+        toolbar_bottom = self.live_toolbar.mapTo(self, self.live_toolbar.rect().bottomLeft()).y()
+        over_toolbar = self.rect().contains(position) and position.y() <= toolbar_bottom
+        keep_open = self.live_toolbar.isVisible() and over_toolbar
+        self.live_toolbar.setVisible(self.isActiveWindow() and (at_top_edge or keep_open))
+
+    def _on_escape(self) -> None:
+        if self.workspace_stack.currentIndex() == 0:
+            if self.video_grid.exit_zoom():
+                return
+        else:
+            if self.playback_panel.exit_zoom():
+                return
+        if self.isFullScreen():
+            self._toggle_fullscreen()
+
+    def _append_log(self, level: str, msg: str) -> None:
+        if self.logs is not None:
+            self.logs.write(level, msg)
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._recent_logs.append(f"[{ts}] [{level}] {msg}")
+        del self._recent_logs[:-12]
+        text = msg if len(msg) <= 80 else f"{msg[:79]}…"
+        self.log_label.setText(f"{level} · {text}")
+        self.log_label.setToolTip("\n".join(self._recent_logs))
+
+    def _switch_tab(self, index: int, *, camera: tuple[str, int | None] | None = None) -> None:
+        if index == 1 and self._tree_refresh.isActive():
+            self._rebuild_device_tree()
+        if index == 1:
+            # Device sessions keep changing while live preview is showing; refresh the
+            # playback model on entry instead of on every live tree rebuild.
+            self.video_grid.cancel_3d_zoom()
+            self.playback_panel.refresh_devices(self.config.devices)
+        self.workspace_stack.setCurrentIndex(index)
+        if self.isFullScreen():
+            self.live_toolbar.hide()
+        self.side_panel.setVisible(not self.isFullScreen())
+        self.playback_panel.filter_pane.setVisible(index == 1)
+        self.hint_lbl.setVisible(index == 0)
+        if index == 1 and self.config.suspend_live_on_playback:
+            self.video_grid.suspend_live_streams()
+        else:
+            self.video_grid.set_preview_active(index == 0)
+        self.playback_panel.set_active(index == 1, camera=camera)
+        if index == 1 and camera is None:
+            self._sync_playback_camera()
+
+    def _playback_camera_from_item(self, item: QTreeWidgetItem | None) -> tuple[str, int | None] | None:
+        meta = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        if not meta:
+            return None
+        if meta[0] == "channel":
+            return meta[1], meta[2]
+        if meta[0] == "device":
+            return meta[1], None
+        return None
+
+    def _sync_playback_camera(self) -> None:
+        camera = self._playback_camera_from_item(self.device_tree.currentItem())
+        if camera is None and self._active_device_id is not None:
+            camera = (self._active_device_id, None)
+        if camera is not None:
+            self.playback_panel.select_camera(*camera)
+
+    def _on_tree_selection_changed(self, item: QTreeWidgetItem | None, _previous=None) -> None:
+        if self.workspace_stack.currentIndex() != 1 or item is None:
+            return
+        camera = self._playback_camera_from_item(item)
+        if camera is not None:
+            self.playback_panel.select_camera(*camera)
+
+    def _jump_to_playback(self, device_id: str, channel_no: int) -> None:
+        self._switch_tab(1, camera=(device_id, channel_no))
+
+    def _update_grid_choice(self) -> None:
+        self.grid_combo.setCurrentIndex(self.grid_combo.findData(self.video_grid.grid_size))
+
+    def _update_stream_button(self) -> None:
+        self.stream_pref_btn.setText(("主码流", "子码流", "自动码流")[self.config.stream_type])
+
+    def _stream_menu(self, pos) -> None:
+        menu = QMenu(self)
+        for mode, text in ((0, "主码流"), (1, "子码流"), (AUTO_STREAM, "自动码流（32/64 画面使用子码流）")):
+            action = menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(mode == self.config.stream_type)
+            action.triggered.connect(lambda checked=False, value=mode: self._set_stream_mode(value))
+        menu.exec(self.stream_pref_btn.mapToGlobal(pos))
+
+    def _commit_settings(self, **changes) -> bool:
+        candidate = replace(self.config, **changes)
+        try:
+            self.store.save(candidate)
+        except OSError as exc:
+            QMessageBox.warning(self, "保存配置失败", str(exc))
+            return False
+        for name, value in changes.items():
+            setattr(self.config, name, value)
+        return True
+
+    def _on_grid_changed(self, size: int) -> None:
+        if self._commit_settings(grid_size=size):
+            self.video_grid.set_grid_size(size)
+        self._update_grid_choice()
+
+    def _on_toggle_default_stream(self) -> None:
+        self._set_stream_mode(1 if self.config.stream_type == 0 else 0)
+
+    def _set_stream_mode(self, mode: int) -> None:
+        if mode == self.config.stream_type:
+            return
+        if not self._commit_settings(stream_type=mode):
+            return
+        self.video_grid.set_default_stream(self.config.stream_type)
+        self._update_stream_button()
+
+    def _rebuild_device_tree(self) -> None:
+        self._tree_refresh.stop()
+        # Keep the user's expand / collapse state across rebuilds.
+        expanded_devices: dict[str, bool] = {}
+        expanded_groups: dict[str, bool] = {}
+        for index in range(self.device_tree.topLevelItemCount()):
+            old_group = self.device_tree.topLevelItem(index)
+            expanded_groups[old_group.text(0)] = old_group.isExpanded()
+            for child_index in range(old_group.childCount()):
+                old_item = old_group.child(child_index)
+                meta = old_item.data(0, Qt.ItemDataRole.UserRole)
+                if meta and meta[0] == "device":
+                    expanded_devices[meta[1]] = old_item.isExpanded()
+        item = self.device_tree.currentItem()
+        current = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        keep_selected = None
+        self.device_tree.clear()
+        groups: dict[str, QTreeWidgetItem] = {}
+
+        online_devices = 0
+
+        for group_name in self.config.group_names():
+            group_item = QTreeWidgetItem([group_name, ""])
+            group_item.setData(0, Qt.ItemDataRole.UserRole, ("group", group_name))
+            self.device_tree.addTopLevelItem(group_item)
+            group_item.setExpanded(expanded_groups.get(group_name, True))
+            groups[group_name] = group_item
+            if current == ("group", group_name):
+                keep_selected = group_item
+
+        for dev in self.config.devices:
+            group_item = groups[dev.group.strip() or self.config.default_group]
+
+            sess = self.device_manager.get_session(dev.id)
+            status_map = {
+                "offline": ("未连接", "#8b949e"),
+                "connecting": ("连接中...", "#d29922"),
+                "online": ("在线", "#3fb950"),
+                "error": ("失败", "#f85149"),
+            }
+            st_text, st_color = status_map.get(sess.status, ("未知", "#8b949e"))
+            if sess.status == "error" and self.device_manager.is_retrying(dev.id):
+                st_text, st_color = "等待重连", "#d29922"
+            if not dev.enabled:
+                st_text, st_color = "已禁用", "#6e7681"
+
+            if sess.status == "online":
+                online_devices += 1
+
+            dev_item = QTreeWidgetItem([f"{dev.name} ({dev.host})", st_text])
+            dev_item.setData(0, Qt.ItemDataRole.UserRole, ("device", dev.id))
+            vendor = "大华" if dev.vendor == "dahua" else "海康"
+            dev_item.setToolTip(0, f"{vendor} · {dev.host}:{dev.port}")
+            dev_item.setForeground(1, QColor(st_color))
+            if sess.error_message:
+                dev_item.setToolTip(0, sess.error_message)
+                dev_item.setToolTip(1, sess.error_message)
+            group_item.addChild(dev_item)
+            if current == ("device", dev.id):
+                keep_selected = dev_item
+
+            for ch in dev.ordered_channels(sess.channels):
+                channel_online = sess.status == "online" and ch.online
+                ch_status = "状态未知" if channel_online and not ch.status_known else ("在线" if channel_online else "离线")
+                label = dev.channel_label(ch)
+                ch_item = QTreeWidgetItem([label, ch_status])
+                ch_item.setToolTip(0, f"通道 {ch.display_index} · {label}")
+                ch_item.setData(0, Qt.ItemDataRole.UserRole, ("channel", dev.id, ch.channel_no, label))
+                ch_item.setForeground(1, QColor("#3fb950" if channel_online else "#6e7681"))
+                dev_item.addChild(ch_item)
+                if current and current[:3] == ("channel", dev.id, ch.channel_no):
+                    keep_selected = ch_item
+
+            dev_item.setExpanded(expanded_devices.get(dev.id, False))
+            if dev.id == self._active_device_id:
+                dev_item.setForeground(0, QColor("#79c0ff"))
+
+        if self.workspace_stack.currentIndex() == 1:
+            self.playback_panel.refresh_devices(self.config.devices)
+        if keep_selected is not None:
+            self.device_tree.blockSignals(True)
+            self.device_tree.setCurrentItem(keep_selected)
+            self.device_tree.blockSignals(False)
+        current_device = self._find_device(self._active_device_id)
+        current_text = f"当前设备 · {current_device.name}" if current_device else "未选择设备"
+        self.status_label.setText(
+            f"{current_text}    已配置 {len(self.config.devices)} 台 · 在线 {online_devices} 台"
+        )
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+
+    def _on_device_updated(self, device_id: str) -> None:
+        if self._closing:
+            return
+        # Coalesce login bursts without delaying stream teardown or preview changes.
+        if not self._tree_refresh.isActive():
+            self._tree_refresh.start()
+        if self.device_manager.get_session(device_id).status != "online":
+            self.video_grid.stop_device_streams(device_id)
+        if self._auto_preview and device_id == self._active_device_id:
+            self._refresh_preview()
+
+    def _selected_device_id(self) -> str | None:
+        item = self.device_tree.currentItem()
+        if item is None:
+            return None
+        meta = item.data(0, Qt.ItemDataRole.UserRole)
+        if not meta:
+            return None
+        if meta[0] == "device":
+            return meta[1]
+        if meta[0] == "channel":
+            return meta[1]
+        return None
+
+    def _find_device(self, dev_id: str | None) -> DeviceConfig | None:
+        return next((d for d in self.config.devices if d.id == dev_id), None)
+
+    def _require_manage_password(self) -> bool:
+        if self.config.wall_access_enabled and self._admin_authenticated:
+            return True
+        allowed = request_manage_password(self, self.config.manage_password)
+        if allowed and self.config.wall_access_enabled and self.config.manage_password:
+            self._admin_authenticated = True
+        return allowed
+
+    def _on_security_settings(self) -> None:
+        if self.config.manage_password:
+            allowed = self._require_manage_password()
+        else:
+            allowed = request_manage_password(self, self.config.open_password, using_open_password=True)
+        if not allowed:
+            return
+        updated = replace(self.config)
+        dialog = SecurityDialog(updated, self, store=self.store)
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if accepted:
+            if dialog.config_imported:
+                self._switch_login()
+                return
+            try:
+                self.store.save(updated)
+            except OSError as exc:
+                QMessageBox.warning(self, "保存配置管理失败", str(exc))
+                return
+            self.config.open_password = updated.open_password
+            self.config.manage_password = updated.manage_password
+            self.config.wall_layouts = updated.wall_layouts
+            self.config.wall_access_enabled = updated.wall_access_enabled
+            self.config.stream_type = updated.stream_type
+            self.config.auto_connect_on_start = updated.auto_connect_on_start
+            self.config.connect_all_on_start = updated.connect_all_on_start
+            self.config.log_retention_days = updated.log_retention_days
+            self.config.suspend_live_on_playback = updated.suspend_live_on_playback
+            if updated.suspend_live_on_playback and self.workspace_stack.currentIndex() == 1:
+                self.video_grid.suspend_live_streams()
+            self.video_grid.set_default_stream(self.config.stream_type)
+            self._update_stream_button()
+            if self.logs is not None:
+                self.logs.set_retention(self.config.log_retention_days)
+            self._admin_authenticated = updated.wall_access_enabled
+            self.switch_login_btn.setVisible(updated.wall_access_enabled)
+            self._append_log("INFO", "配置管理已更新")
+
+    def _on_wall_management(self) -> None:
+        if not self.config.manage_password and not self.config.wall_layouts:
+            QMessageBox.information(self, "大屏管理", "请先设置管理密码。启用大屏后，管理员使用此密码登录。")
+            self._on_security_settings()
+            if not self.config.manage_password:
+                return
+        elif not self._require_manage_password():
+            return
+        dialog = WallManagerDialog(self.config, self.store, self.device_manager, self)
+        dialog.exec()
+        dialog.deleteLater()
+        if self.config.wall_access_enabled:
+            self._admin_authenticated = True
+        self.switch_login_btn.setVisible(self.config.wall_access_enabled)
+
+    def _switch_login(self) -> None:
+        self.switch_login = True
+        self.close()
+
+    def _on_add_group(self) -> None:
+        if not self._require_manage_password():
+            return
+        name, accepted = QInputDialog.getText(self, "新建分组", "分组名称")
+        name = name.strip()
+        if accepted and name:
+            if name not in self.config.group_names():
+                if not self._commit_settings(groups=[*self.config.groups, name]):
+                    return
+                self._rebuild_device_tree()
+            self._select_group(name)
+
+    def _select_group(self, name: str) -> None:
+        for index in range(self.device_tree.topLevelItemCount()):
+            item = self.device_tree.topLevelItem(index)
+            if item.text(0) == name:
+                self.device_tree.setCurrentItem(item)
+                break
+
+    def _focus_device_item(self, device_id: str) -> None:
+        for index in range(self.device_tree.topLevelItemCount()):
+            group_item = self.device_tree.topLevelItem(index)
+            for child_index in range(group_item.childCount()):
+                child = group_item.child(child_index)
+                meta = child.data(0, Qt.ItemDataRole.UserRole)
+                if meta and meta[0] == "device" and meta[1] == device_id:
+                    group_item.setExpanded(True)
+                    if self.workspace_stack.currentIndex() == 0:
+                        self.device_tree.setCurrentItem(child)
+                    self.device_tree.scrollToItem(child)
+                    return
+
+    def _selected_group(self) -> str | None:
+        item = self.device_tree.currentItem()
+        role = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        return role[1] if role and role[0] == "group" else None
+
+    def _add_group_actions(self, menu: QMenu) -> None:
+        rename = menu.addAction(icon("edit"), "重命名分组", self._on_rename_group)
+        up = menu.addAction(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowUp), "上移分组", lambda: self._move_group(-1))
+        down = menu.addAction(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowDown), "下移分组", lambda: self._move_group(1))
+        delete = menu.addAction(icon("delete"), "删除选中分组", self._on_delete_selected_group)
+
+        def update_actions() -> None:
+            names = self.config.group_names()
+            group = self._selected_group()
+            index = names.index(group) if group in names else -1
+            rename.setEnabled(index >= 0)
+            up.setEnabled(index > 0)
+            down.setEnabled(0 <= index < len(names) - 1)
+            delete.setEnabled(index >= 0 and group != self.config.default_group)
+
+        menu.aboutToShow.connect(update_actions)
+
+    def _on_rename_group(self) -> None:
+        group = self._selected_group()
+        if group is None:
+            return
+        if not self._require_manage_password():
+            return
+        name, accepted = QInputDialog.getText(self, "重命名分组", "分组名称", text=group)
+        name = name.strip()
+        if not accepted or name == group:
+            return
+        names = self.config.group_names()
+        if not name or name in names:
+            QMessageBox.warning(self, "重命名分组", "请输入一个未使用的分组名称。")
+            return
+        names[names.index(group)] = name
+        default = name if self.config.default_group == group else self.config.default_group
+        members = [dev for dev in self.config.devices if dev.group.strip() == group]
+        draft = replace(
+            self.config, groups=names, default_group=default,
+            devices=[replace(dev, group=name) if dev.group.strip() == group else dev for dev in self.config.devices],
+        )
+        if self._save_group_config(draft):
+            self.config.groups = names
+            self.config.default_group = default
+            for dev in members:
+                dev.group = name
+            self._rebuild_device_tree()
+            self._select_group(name)
+
+    def _move_group(self, offset: int) -> None:
+        group = self._selected_group()
+        names = self.config.group_names()
+        if group not in names:
+            return
+        if not self._require_manage_password():
+            return
+        index = names.index(group)
+        target = index + offset
+        if not 0 <= target < len(names):
+            return
+        names[index], names[target] = names[target], names[index]
+        if self._save_group_config(replace(self.config, groups=names)):
+            self.config.groups = names
+            self._rebuild_device_tree()
+
+    def _save_group_config(self, config: AppConfig) -> bool:
+        try:
+            self.store.save(config)
+        except OSError as exc:
+            QMessageBox.warning(self, "分组管理", f"无法保存分组配置。\n{exc}")
+            return False
+        return True
+
+    def _on_delete_selected_group(self) -> None:
+        group = self._selected_group()
+        default = self.config.default_group
+        if not group or group == default:
+            return
+        if not self._require_manage_password():
+            return
+        members = [dev for dev in self.config.devices if dev.group.strip() == group]
+        message = f"确定删除分组「{group}」？"
+        if members:
+            message += f"\n其中 {len(members)} 台设备将移到「{default}」。"
+        if QMessageBox.question(self, "删除分组", message) != QMessageBox.StandardButton.Yes:
+            return
+        updated = replace(self.config,
+                          devices=[replace(dev, group=default) if dev in members else dev for dev in self.config.devices],
+                          groups=[name for name in self.config.groups if name != group])
+        if not self._save_group_config(updated):
+            return
+        for dev in members:
+            dev.group = default
+        self.config.groups = updated.groups
+        self._rebuild_device_tree()
+
+    def _on_add_device(self) -> None:
+        if not self._require_manage_password():
+            return
+        current = self.device_tree.currentItem()
+        group = self.config.default_group
+        while current is not None:
+            meta = current.data(0, Qt.ItemDataRole.UserRole)
+            if meta and meta[0] == "group":
+                group = meta[1]
+                break
+            current = current.parent()
+        dlg = DeviceDialog(
+            self.device_manager, parent=self, groups=self.config.group_names(), selected_group=group,
+            default_group=self.config.default_group, existing_devices=tuple(self.config.devices),
+        )
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted:
+            dev = dlg.build_config()
+            devices = [*self.config.devices, dev]
+            if not self._commit_settings(devices=devices, groups=replace(self.config, devices=devices).group_names()):
+                return
+            self._rebuild_device_tree()
+            self._focus_device_item(dev.id)
+            self._append_log("INFO", f"已添加设备：{dev.name} ({dev.host}:{dev.port})")
+            self.device_manager.connect_device(dev)
+
+    def _on_edit_selected_device(self) -> None:
+        dev_id = self._selected_device_id()
+        if not dev_id:
+            QMessageBox.information(self, "提示", "请先在左侧列表选择一个设备。")
+            return
+        dev = self._find_device(dev_id)
+        if dev is None:
+            return
+        if not self._require_manage_password():
+            return
+        dlg = DeviceDialog(
+            self.device_manager, device=dev, parent=self, groups=self.config.group_names(),
+            default_group=self.config.default_group, existing_devices=tuple(self.config.devices),
+        )
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted:
+            updated = dlg.build_config()
+            was_connected = self.device_manager.is_requested(dev_id)
+            if (
+                (updated.host, updated.port, updated.vendor) != (dev.host, dev.port, dev.vendor)
+                and any(ref.device_id == dev_id for wall in self.config.wall_layouts for ref in wall.channels)
+            ):
+                QMessageBox.warning(self, "设备正在用于大屏", "请先从大屏布局移除此设备的通道，再修改地址、端口或品牌。")
+                return
+            devices = [updated if item.id == dev_id else item for item in self.config.devices]
+            if not self._commit_settings(devices=devices, groups=self.config.group_names()):
+                return
+            self.video_grid.stop_device_streams(dev_id)
+            self.device_manager.disconnect_device(dev_id)
+            self._rebuild_device_tree()
+            if updated.enabled and (was_connected or dev_id == self._active_device_id or not dev.enabled):
+                self.device_manager.connect_device(updated)
+
+    def _on_order_devices(self) -> None:
+        if len(self.config.devices) < 2:
+            QMessageBox.information(self, "录像机排序", "添加至少两台设备后即可调整顺序。")
+            return
+        if not self._require_manage_password():
+            return
+        dialog = DeviceOrderDialog(self.config.devices, self._selected_device_id(), self)
+        accepted = dialog.exec()
+        devices = dialog.ordered_devices()
+        dialog.deleteLater()
+        if not accepted or devices == self.config.devices:
+            return
+        updated = replace(self.config, devices=devices, groups=self.config.group_names())
+        try:
+            self.store.save(updated)
+        except OSError as exc:
+            QMessageBox.warning(self, "保存录像机顺序失败", str(exc))
+            return
+        self.config.devices = updated.devices
+        self.config.groups = updated.groups
+        self._rebuild_device_tree()
+        self._append_log("INFO", "已保存录像机顺序")
+
+    def _on_order_channels(self, device: DeviceConfig) -> None:
+        session = self.device_manager.get_session(device.id)
+        if session.status != "online" or not session.channels or not self._require_manage_password():
+            return
+        dialog = ChannelOrderDialog(device, session.channels, self)
+        accepted = dialog.exec()
+        order = dialog.channel_order()
+        dialog.deleteLater()
+        if not accepted or order == device.channel_order:
+            return
+        devices = [replace(item, channel_order=order) if item.id == device.id else item for item in self.config.devices]
+        try:
+            self.store.save(replace(self.config, devices=devices))
+        except OSError as exc:
+            QMessageBox.warning(self, "保存通道顺序失败", str(exc))
+            return
+        device.channel_order = order
+        self._rebuild_device_tree()
+        if device.id == self._active_device_id and self._auto_preview and self._preview_channel is None:
+            self.video_grid.exit_zoom()
+            self._refresh_preview(reset_page=True)
+        self._append_log("INFO", f"已保存实时通道顺序：{device.name}")
+
+    def _on_delete_selected_device(self) -> None:
+        dev_id = self._selected_device_id()
+        if not dev_id:
+            QMessageBox.information(self, "提示", "请先在左侧列表选择一个设备。")
+            return
+        dev = self._find_device(dev_id)
+        if dev is None:
+            return
+        if not self._require_manage_password():
+            return
+        reply = QMessageBox.question(
+            self,
+            "确认删除",
+            f"确定要删除设备「{dev.name} ({dev.host})」吗？",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        devices = [d for d in self.config.devices if d.id != dev_id]
+        if not self._commit_settings(devices=devices, groups=self.config.group_names()):
+            return
+        self.video_grid.stop_device_streams(dev_id)
+        self.device_manager.disconnect_device(dev_id)
+        if self._active_device_id == dev_id:
+            self._active_device_id = None
+        self._rebuild_device_tree()
+        self._append_log("INFO", f"已删除设备：{dev.name}")
+
+    def _on_connect_all(self) -> None:
+        if self.workspace_stack.currentIndex() == 1:
+            self.playback_panel.connect_device()
+            return
+        device = self._find_device(self._selected_device_id() or self._active_device_id)
+        if device is None:
+            self._connect_initial_recorder()
+        else:
+            self._activate_device(device)
+
+    def _set_connect_all_on_start(self, enabled: bool) -> None:
+        if not enabled and self.config.startup_connect_mode() == "none":
+            return
+        updated = replace(self.config)
+        if not self._require_manage_password():
+            return
+        updated.set_startup_connect_mode("all" if enabled else "first")
+        try:
+            self.store.save(updated)
+        except OSError as exc:
+            QMessageBox.warning(self, "保存启动设置失败", str(exc))
+            return
+        self.config.connect_all_on_start = updated.connect_all_on_start
+        self.config.auto_connect_on_start = updated.auto_connect_on_start
+        message = "下次启动时登录所有已启用设备" if enabled else "下次启动时仅连接首台启用设备"
+        self._append_log("INFO", message)
+
+    def _connect_on_start(self) -> None:
+        if self._closing or not self._auto_preview or self.workspace_stack.currentIndex() != 0:
+            return
+        mode = self.config.startup_connect_mode()
+        if mode == "none":
+            return
+        self._connect_initial_recorder()
+        if mode == "all":
+            self.device_manager.connect_all(self.config.devices)
+
+    def _connect_initial_recorder(self) -> None:
+        if self._active_device_id is None and self.workspace_stack.currentIndex() == 0:
+            device = next((dev for dev in self.config.devices if dev.enabled), None)
+            if device:
+                self._activate_device(device)
+
+    def _activate_device(self, device: DeviceConfig) -> None:
+        if not device.enabled:
+            self._append_log("WARN", f"设备「{device.name}」已禁用。")
+            return
+        changed = self._active_device_id != device.id
+        self._active_device_id = device.id
+        self._auto_preview = True
+        self._preview_channel = None
+        self._switch_tab(0)
+        if changed:
+            self.video_grid.stop_all()
+            self._append_log("INFO", f"正在切换录像机：{device.name}")
+        self.device_manager.connect_device(device)
+        self._rebuild_device_tree()
+        self._refresh_preview(reset_page=changed)
+
+    def _on_disconnect_current(self) -> None:
+        if self._active_device_id is not None:
+            self._auto_preview = False
+            device_id, self._active_device_id = self._active_device_id, None
+            self.video_grid.stop_all()
+            self.device_manager.disconnect_device(device_id)
+
+    def _on_disconnect_all(self) -> None:
+        self._active_device_id = None
+        self._preview_channel = None
+        self._auto_preview = False
+        self.video_grid.stop_all()
+        self.playback_panel.stop_by_user()
+        self.device_manager.disconnect_all()
+        self._rebuild_device_tree()
+
+    def _build_playlist(self) -> list[tuple[str, str, int, int, str]]:
+        dev = self._find_device(self._active_device_id)
+        if dev is None or not dev.enabled:
+            return []
+        sess = self.device_manager.get_session(dev.id)
+        user_id = sess.user_id if sess.status == "online" else -1
+        return [
+            (dev.id, dev.name, user_id if ch.online else -1, ch.channel_no, dev.channel_label(ch))
+            for ch in dev.ordered_channels(sess.channels)
+            if self._preview_channel is None or ch.channel_no == self._preview_channel
+        ]
+
+    def _refresh_preview(self, *, reset_page: bool = False) -> None:
+        playlist = self._build_playlist()
+        self.video_grid.set_playlist_and_play(playlist, reset_page=reset_page)
+
+    def _on_preview_all(self) -> None:
+        dev = self._find_device(self._active_device_id)
+        if dev is None or not self.device_manager.is_requested(dev.id):
+            QMessageBox.information(self, "提示", "当前没有可预览的在线通道，请先连接设备。")
+            return
+        self._switch_tab(0)
+        self._auto_preview = True
+        self._preview_channel = None
+        self._refresh_preview(reset_page=True)
+        self._append_log("INFO", "已开启当前设备的分页预览")
+
+    def _on_stop_all_preview(self) -> None:
+        self._auto_preview = False
+        self.video_grid.stop_all()
+        self._append_log("INFO", "已停止全部实时预览")
+
+    def _on_tree_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        meta = item.data(0, Qt.ItemDataRole.UserRole)
+        if not meta:
+            return
+        if meta[0] == "device":
+            dev = self._find_device(meta[1])
+            if dev is None:
+                return
+            if self.workspace_stack.currentIndex() == 1:
+                self.playback_panel.select_camera(dev.id)
+                if self.device_manager.get_session(dev.id).status in ("offline", "error"):
+                    self.device_manager.connect_device(dev)
+                return
+            self._activate_device(dev)
+            return
+
+        if meta[0] == "channel":
+            _, dev_id, ch_no, ch_name = meta
+            dev = self._find_device(dev_id)
+            sess = self.device_manager.get_session(dev_id)
+            if dev is None or sess.status != "online" or sess.user_id < 0:
+                return
+            if self.workspace_stack.currentIndex() == 1:
+                self.playback_panel.select_device_channel(dev_id, ch_no)
+            else:
+                self._show_live_channel(dev, sess.user_id, ch_no, ch_name)
+
+    def _show_live_channel(self, device: DeviceConfig, user_id: int, channel_no: int, name: str) -> None:
+        if self._active_device_id != device.id:
+            self._activate_device(device)
+        elif not self._auto_preview or self._preview_channel is not None:
+            self._auto_preview = True
+            self._preview_channel = channel_no
+            self._refresh_preview(reset_page=True)
+        self.video_grid.play_channel_smart(device.id, device.name, user_id, channel_no, name)
+
+    def _open_ptz(self, device_id: str, channel_no: int) -> None:
+        device = self._find_device(device_id)
+        session = self.device_manager.get_session(device_id)
+        channel = next((ch for ch in session.channels if ch.channel_no == channel_no and ch.online), None)
+        if device is None or session.status != "online" or channel is None:
+            return
+        dialog = PtzDialog(self.sdk, session.user_id, channel_no, device.channel_label(channel), self)
+        dialog.log_emitted.connect(self._append_log)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _open_channel_motion(self, device: DeviceConfig, channel_no: int, channel_name: str) -> None:
+        if device.vendor != "hikvision":
+            QMessageBox.information(self, "移动侦测", "当前仅支持海康设备。")
+            return
+        session = self.device_manager.get_session(device.id)
+        if session.status != "online" or session.user_id < 0:
+            QMessageBox.information(self, "移动侦测", "请先连接该设备。")
+            return
+        if not self._require_manage_password():
+            return
+        dialog = MotionDetectDialog(
+            self.sdk, session.user_id, channel_no, device.name, channel_name, self,
+        )
+        if dialog.exec():
+            self._append_log("INFO", f"已更新移动侦测配置：{device.name} · {channel_name}")
+        dialog.deleteLater()
+
+    def _open_device_time(self, device: DeviceConfig) -> None:
+        if not self._require_manage_password():
+            return
+        if self.device_manager.get_session(device.id).status != "online":
+            QMessageBox.information(self, "同步时间", "请先连接该设备。")
+            return
+        dialog = DeviceTimeDialog(self.device_manager, device, self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _on_tree_context_menu(self, pos) -> None:
+        item = self.device_tree.itemAt(pos)
+        if item is None:
+            menu = QMenu(self)
+            connect_action = menu.addAction(icon("link"), "连接首台启用设备", self._connect_initial_recorder)
+            connect_action.setEnabled(self.workspace_stack.currentIndex() == 0 and any(dev.enabled for dev in self.config.devices))
+            menu.addAction(icon("disconnect"), "断开全部设备", self._on_disconnect_all)
+            menu.addSeparator()
+            menu.addAction(icon("ordered-list"), "录像机排序…", self._on_order_devices)
+            startup_action = menu.addAction("启动时登录所有已启用设备")
+            startup_action.setCheckable(True)
+            startup_action.setChecked(self.config.connect_all_on_start)
+            startup_action.triggered.connect(self._set_connect_all_on_start)
+            menu.addAction(icon("lock"), "配置管理", self._on_security_settings)
+            menu.exec(self.device_tree.viewport().mapToGlobal(pos))
+            return
+        meta = item.data(0, Qt.ItemDataRole.UserRole)
+        if not meta:
+            return
+
+        menu = QMenu(self)
+        self.device_tree.setCurrentItem(item)
+        if meta[0] == "group":
+            menu.addAction(icon("plus"), "向此分组添加设备", self._on_add_device)
+            menu.addAction(icon("folder-add"), "新建分组", self._on_add_group)
+            self._add_group_actions(menu)
+            menu.exec(self.device_tree.viewport().mapToGlobal(pos))
+        elif meta[0] == "device":
+            dev_id = meta[1]
+            dev = self._find_device(dev_id)
+            if dev is None:
+                return
+            sess = self.device_manager.get_session(dev_id)
+            act_conn = menu.addAction(icon("video-camera" if sess.status == "online" else "link"),
+                                      "预览此设备" if sess.status == "online" else "连接并预览")
+            act_pb = menu.addAction(icon("play-circle"), "录像回放")
+            act_pb.setEnabled(dev.enabled)
+            act_web = menu.addAction(icon("link"), "打开网页管理")
+            act_sync_time = menu.addAction(icon("reload"), "同步时间…")
+            act_sync_time.setEnabled(sess.status == "online")
+            act_disconnect = menu.addAction(icon("disconnect"), "断开此设备")
+            act_disconnect.setEnabled(self.device_manager.is_requested(dev_id))
+            act_disconnect_all = menu.addAction(icon("disconnect"), "断开全部设备")
+            act_disconnect_all.setEnabled(any(
+                self.device_manager.is_requested(item.id)
+                for item in self.config.devices
+            ))
+            act_edit = menu.addAction(icon("edit"), "编辑设备")
+            act_order = menu.addAction(icon("ordered-list"), "录像机排序…")
+            act_channel_order = menu.addAction(icon("ordered-list"), "实时通道排序…")
+            act_channel_order.setEnabled(sess.status == "online" and bool(sess.channels))
+            act_del = menu.addAction(icon("delete"), "删除设备")
+            chosen = menu.exec(self.device_tree.viewport().mapToGlobal(pos))
+            if chosen == act_conn:
+                self._activate_device(dev)
+            elif chosen == act_pb:
+                self._switch_tab(1, camera=(dev_id, None))
+                self.playback_panel.choose_channels()
+            elif chosen == act_web:
+                url = device_management_url(dev.host, dev.web_url)
+                if url.isEmpty():
+                    QMessageBox.warning(self, "无法打开网页管理", "请在“编辑设备”中检查设备地址或网页管理地址。")
+                elif not QDesktopServices.openUrl(url):
+                    QMessageBox.warning(self, "无法打开网页管理", "请检查 Windows 的默认浏览器设置。")
+            elif chosen == act_sync_time:
+                self._open_device_time(dev)
+            elif chosen == act_disconnect:
+                self.playback_panel.stop_by_user(dev_id)
+                if dev_id == self._active_device_id:
+                    self._on_disconnect_current()
+                else:
+                    self.device_manager.disconnect_device(dev_id)
+            elif chosen == act_disconnect_all:
+                self._on_disconnect_all()
+            elif chosen == act_edit:
+                self._on_edit_selected_device()
+            elif chosen == act_order:
+                self._on_order_devices()
+            elif chosen == act_channel_order:
+                self._on_order_channels(dev)
+            elif chosen == act_del:
+                self._on_delete_selected_device()
+        elif meta[0] == "channel":
+            _, dev_id, ch_no, ch_name = meta
+            dev = self._find_device(dev_id)
+            sess = self.device_manager.get_session(dev_id)
+            if dev is None or sess.status != "online":
+                return
+            act_live = menu.addAction(icon("video-camera"), "实时预览")
+            act_pb = menu.addAction(icon("play-circle"), "录像回放与导出")
+            act_remark = menu.addAction(icon("edit"), "编辑通道备注")
+            act_motion = None
+            if dev.vendor == "hikvision":
+                act_motion = menu.addAction(icon("control"), "移动侦测设置…")
+            act_ptz = menu.addAction(icon("control"), "云台控制")
+            act_ptz.setEnabled(any(ch.channel_no == ch_no and ch.online for ch in sess.channels))
+            chosen = menu.exec(self.device_tree.viewport().mapToGlobal(pos))
+            if chosen == act_live:
+                self._switch_tab(0)
+                self._show_live_channel(dev, sess.user_id, ch_no, ch_name)
+            elif chosen == act_pb:
+                self._jump_to_playback(dev_id, ch_no)
+            elif chosen == act_ptz:
+                self._open_ptz(dev_id, ch_no)
+            elif act_motion is not None and chosen == act_motion:
+                self._open_channel_motion(dev, ch_no, ch_name)
+            elif chosen == act_remark:
+                if not self._require_manage_password():
+                    return
+                key = str(ch_no)
+                remark, accepted = QInputDialog.getText(
+                    self, "编辑通道备注", f"{ch_name}\n留空使用默认名称", text=dev.channel_remarks.get(key, "")
+                )
+                if accepted:
+                    remarks = dev.channel_remarks.copy()
+                    if remark.strip():
+                        remarks[key] = remark.strip()
+                    else:
+                        remarks.pop(key, None)
+                    devices = [replace(d, channel_remarks=remarks) if d.id == dev_id else d for d in self.config.devices]
+                    if not self._commit_settings(devices=devices):
+                        return
+                    dev.channel_remarks = remarks
+                    current = self.device_manager.get_session(dev_id)
+                    channel = next((ch for ch in current.channels if ch.channel_no == ch_no), None)
+                    if channel:
+                        self.video_grid.rename_channel(dev_id, ch_no, dev.channel_label(channel))
+                    self._rebuild_device_tree()
+                    if self._auto_preview:
+                        self._refresh_preview()
+
+    def _hide_to_tray(self) -> None:
+        if self._tray_icon is None:
+            tray = QSystemTrayIcon(self.windowIcon(), self)
+            tray.setToolTip(self.windowTitle())
+            menu = QMenu(self)
+            show_action = menu.addAction("显示主窗口", self.restore_from_tray)
+            menu.setDefaultAction(show_action)
+            menu.addAction("退出", self._exit_from_tray)
+            tray.setContextMenu(menu)
+            tray.activated.connect(self._on_tray_activated)
+            self._tray_icon = tray
+        self._tray_icon.show()
+        self.hide()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.restore_from_tray()
+
+    def restore_from_tray(self) -> None:
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+
+    def _exit_from_tray(self) -> None:
+        self._exit_requested = True
+        if self.close():
+            QApplication.quit()
+
+    def closeEvent(self, event) -> None:
+        if (
+            self._minimize_to_tray and not self._exit_requested and not self.switch_login
+            and not QApplication.instance().isSavingSession() and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            event.ignore()
+            self._hide_to_tray()
+            return
+        self._closing = True
+        self._tree_refresh.stop()
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+        self._fullscreen_toolbar_timer.stop()
+        self.video_grid.shutdown()
+        self.playback_panel.shutdown()
+        self.device_manager.shutdown()
+        super().closeEvent(event)

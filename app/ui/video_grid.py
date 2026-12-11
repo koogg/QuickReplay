@@ -1,0 +1,1067 @@
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from threading import Event
+from time import monotonic
+
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QSizePolicy,
+    QStackedLayout,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.config import AUTO_STREAM, DEFAULT_GRID_SIZE, GRID_SIZES
+from app.hcnetsdk import HikSDK, HikSDKError, NET_PLAYM4_ORDER_ERROR
+from app.ui.icons import icon
+from app.ui.video_surface import VideoSurface
+
+
+_GRID_COLUMNS = dict(zip(GRID_SIZES, (1, 2, 3, 4, 8, 8)))
+PreviewItem = tuple[str, str, int, int, str]
+
+
+@dataclass
+class _PreviewRetry:
+    item: PreviewItem
+    stream_type: int
+    attempt: int
+    due: float
+
+
+@dataclass
+class _PreviewStart:
+    item: PreviewItem
+    stream_type: int
+    retry_attempt: int
+    hwnd: int
+    cancelled: Event = field(default_factory=Event)
+    future: Future | None = None
+    handle: int = -1
+    audio_future: Future | None = None
+    stream_fallback: bool = False
+
+
+@dataclass
+class SlotAssignment:
+    device_id: str
+    device_name: str
+    user_id: int
+    channel_no: int
+    channel_name: str
+    stream_type: int = 0  # 0-主码流, 1-子码流
+    real_handle: int = -1
+
+
+class VideoSlotWidget(QFrame):
+    """Single surveillance video tile with native HWND surface and Qt header."""
+
+    selected = Signal(int)
+    double_clicked = Signal(int)
+    close_requested = Signal(int)
+    capture_requested = Signal(int)
+    stream_toggle_requested = Signal(int)
+    sound_toggle_requested = Signal(int)
+    playback_requested = Signal(int)
+    ptz_requested = Signal(int)
+
+    def __init__(self, slot_index: int, parent=None, *, view_only: bool = False):
+        super().__init__(parent)
+        self.slot_index = slot_index
+        self.assignment: SlotAssignment | None = None
+        self._is_selected = False
+        self._compact = False
+        self._idle_error = ""
+        self._sound_active = False
+        self._view_only = view_only
+        self.setMinimumSize(0, 0)
+
+        self.setFrameShape(QFrame.Shape.Box)
+        self.setObjectName("VideoSlot")
+        self._apply_border()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+
+        # Compact header bar (drawn purely by Qt above the native video surface)
+        self.header = QWidget()
+        self.header.setFixedHeight(26)
+        self.header.setStyleSheet("background-color: #161c24; border-bottom: 1px solid #242d3a;")
+        h_layout = QHBoxLayout(self.header)
+        h_layout.setContentsMargins(8, 2, 4, 2)
+        h_layout.setSpacing(4)
+
+        self.title_label = QLabel(f"窗口 {slot_index + 1} · 空闲")
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.title_label.setStyleSheet("color: #8b949e; font-size: 12px;")
+
+        self.stream_btn = QPushButton(icon("swap"), "子码流")
+        self.stream_btn.setFixedHeight(20)
+        self.stream_btn.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.stream_btn.setVisible(False)
+        self.stream_btn.clicked.connect(lambda: self.stream_toggle_requested.emit(self.slot_index))
+
+        self.cap_btn = QPushButton(icon("camera"), "抓图")
+        self.cap_btn.setFixedHeight(20)
+        self.cap_btn.setStyleSheet("padding: 1px 6px; font-size: 11px;")
+        self.cap_btn.setVisible(False)
+        self.cap_btn.clicked.connect(lambda: self.capture_requested.emit(self.slot_index))
+
+        self.close_btn = QPushButton(icon("close"), "")
+        self.close_btn.setAccessibleName("关闭预览")
+        self.close_btn.setToolTip("关闭预览")
+        self.close_btn.setFixedSize(20, 20)
+        self.close_btn.setStyleSheet("padding: 0px; font-size: 13px; font-weight: bold;")
+        self.close_btn.setVisible(False)
+        self.close_btn.clicked.connect(lambda: self.close_requested.emit(self.slot_index))
+
+        self.sound_badge = QLabel("有声")
+        self.sound_badge.setStyleSheet("color: #79c0ff; font-size: 11px;")
+        self.sound_badge.hide()
+        h_layout.addWidget(self.title_label, 1)
+        h_layout.addWidget(self.sound_badge)
+        h_layout.addWidget(self.stream_btn)
+        h_layout.addWidget(self.cap_btn)
+        h_layout.addWidget(self.close_btn)
+        layout.addWidget(self.header)
+
+        # Video container: stacked placeholder + native HWND surface
+        self.stage = QWidget()
+        self.stage_stack = QStackedLayout(self.stage)
+        self.stage_stack.setStackingMode(QStackedLayout.StackingMode.StackOne)
+
+        self.placeholder = QLabel("双击左侧通道即可预览\n双击画面放大 / 还原")
+        self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.placeholder.setStyleSheet("background-color: #0b0e13; color: #546172; font-size: 12px;")
+
+        self.surface = VideoSurface()
+
+        self.placeholder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.stage_stack.addWidget(self.placeholder)
+        self.stage_stack.addWidget(self.surface)
+        self.stage_stack.setCurrentWidget(self.placeholder)
+
+        layout.addWidget(self.stage, 1)
+
+        self.header.installEventFilter(self)
+        self.placeholder.installEventFilter(self)
+        self.surface.installEventFilter(self)
+
+        self.title_label.installEventFilter(self)
+        if not view_only:
+            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.customContextMenuRequested.connect(self._show_context_menu)
+
+    def _apply_border(self) -> None:
+        if self._is_selected:
+            self.setStyleSheet("QFrame#VideoSlot { border: 2px solid #388bfd; background-color: #0b0e13; }")
+        else:
+            self.setStyleSheet("QFrame#VideoSlot { border: 1px solid #242d3a; background-color: #0b0e13; }")
+
+    def set_selected(self, selected: bool) -> None:
+        self._is_selected = selected
+        self._apply_border()
+
+    def set_playing(self, assignment: SlotAssignment) -> None:
+        self.assignment = assignment
+        stream_text = "主码流" if assignment.stream_type == 0 else "子码流"
+        self.title_label.setText(assignment.channel_name)
+        self.title_label.setToolTip(f"{assignment.device_name} · {assignment.channel_name}")
+        self.title_label.setStyleSheet("color: #e6edf3; font-size: 12px; font-weight: 500;")
+        self.stream_btn.setText(stream_text)
+        self.set_compact(self._compact)
+        self.stage_stack.setCurrentWidget(self.surface)
+
+    def set_sound_active(self, active: bool) -> None:
+        self._sound_active = active
+        self.sound_badge.setVisible(active)
+
+    def set_compact(self, compact: bool) -> None:
+        self._compact = compact
+        self.header.setFixedHeight(21 if compact else 26)
+        show_actions = self.assignment is not None and not compact and not self._view_only
+        for button in (self.stream_btn, self.cap_btn, self.close_btn):
+            button.setVisible(show_actions)
+        if self.assignment is None:
+            hint = "" if compact or self._view_only else "双击左侧通道即可预览"
+            self.placeholder.setText(self._idle_error or hint)
+
+    def set_idle(self, error_hint: str = "") -> None:
+        self.assignment = None
+        self._idle_error = error_hint
+        self.title_label.setText(f"窗口 {self.slot_index + 1} · 空闲")
+        self.title_label.setToolTip(error_hint)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.title_label.setStyleSheet("color: #8b949e; font-size: 12px;")
+        self.stream_btn.setVisible(False)
+        self.cap_btn.setVisible(False)
+        self.close_btn.setVisible(False)
+        if error_hint:
+            self.placeholder.setText(error_hint)
+            self.placeholder.setStyleSheet("background-color: #0b0e13; color: #f85149; font-size: 12px;")
+        else:
+            self.placeholder.setText("" if self._compact or self._view_only else "双击左侧通道即可预览")
+            self.placeholder.setStyleSheet("background-color: #0b0e13; color: #546172; font-size: 12px;")
+        self.stage_stack.setCurrentWidget(self.placeholder)
+
+    def eventFilter(self, watched, event) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress:
+            self.selected.emit(self.slot_index)
+        elif etype == QEvent.Type.MouseButtonDblClick:
+            self.selected.emit(self.slot_index)
+            self.double_clicked.emit(self.slot_index)
+            return True
+        return super().eventFilter(watched, event)
+
+    def _show_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        if self.assignment is not None:
+            toggle_text = "切换为主码流（高清）" if self.assignment.stream_type == 1 else "切换为子码流（流畅）"
+            act_sound = menu.addAction(icon("audio-muted" if self._sound_active else "sound"),
+                                       "关闭预览声音" if self._sound_active else "开启预览声音")
+            act_stream = menu.addAction(icon("swap"), toggle_text)
+            act_cap = menu.addAction(icon("camera"), "抓图保存")
+            act_pb = menu.addAction(icon("play-circle"), "前往该通道录像回放")
+            act_ptz = menu.addAction(icon("control"), "云台控制")
+            menu.addSeparator()
+            act_close = menu.addAction(icon("close"), "关闭当前预览")
+
+            chosen = menu.exec(self.mapToGlobal(pos))
+            if chosen == act_sound:
+                self.sound_toggle_requested.emit(self.slot_index)
+            elif chosen == act_stream:
+                self.stream_toggle_requested.emit(self.slot_index)
+            elif chosen == act_cap:
+                self.capture_requested.emit(self.slot_index)
+            elif chosen == act_pb:
+                self.playback_requested.emit(self.slot_index)
+            elif chosen == act_ptz:
+                self.ptz_requested.emit(self.slot_index)
+            elif chosen == act_close:
+                self.close_requested.emit(self.slot_index)
+
+
+class VideoGridWidget(QWidget):
+    """Live video wall with paging and single-camera zoom."""
+
+    log_emitted = Signal(str, str)
+    page_state_changed = Signal(str)
+    sound_state_changed = Signal()
+    sound_error = Signal(str)
+    _audio_finished = Signal(object, object, object)
+    _sound_config_checked = Signal(int, int, object)
+    _preview_finished = Signal(int, object, object)
+    playback_jump_requested = Signal(str, int)  # device_id, channel_no
+    ptz_requested = Signal(str, int)
+    zoom3d_requested = Signal(str, int, int, int, int, int, int)  # device_id, user_id, channel, x1,y1,x2,y2
+    zoom3d_state_changed = Signal(bool)
+    PREVIEW_TIMEOUT = 20
+    RETRY_DELAYS = (3, 6, 12, 24, 48, 60)
+    # Device answers that usually mean "this stream cannot be opened", such as
+    # receive failures, missing substream, over-bandwidth or channel errors.
+    STREAM_FALLBACK_CODES = frozenset({9, 10, 23, 28, 91, 404, 800})
+
+    def __init__(self, sdk: HikSDK, capture_dir: Path, parent=None, *, authorize_preview=None):
+        super().__init__(parent)
+        self.sdk = sdk
+        self.capture_dir = capture_dir
+        self._authorize_preview = authorize_preview
+        self._grid_size = DEFAULT_GRID_SIZE
+        self._zoomed_slot: int | None = None
+        self._selected_slot = 0
+        self._zoom3d_slot: int | None = None
+        self._sound_slot: int | None = None
+        self._sound_request: tuple[int, int, int] | None = None
+        # Both vendors expose global sound switches. Only this worker owns the native audio state.
+        self._audio_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-audio")
+        self._audio_stream: _PreviewStart | None = None
+        self._audio_finished.connect(self._on_audio_finished, Qt.ConnectionType.QueuedConnection)
+        self._sound_retry = QTimer(self)
+        self._sound_retry.setSingleShot(True)
+        self._sound_retry.timeout.connect(self._try_open_sound)
+        self._sound_config_checked.connect(self._on_sound_config_checked)
+        self._default_stream = 0
+        self._pending = deque()
+        self._retries: dict[int, _PreviewRetry] = {}
+        self._manual_stops: set[tuple[str, int]] = set()
+        self._preview_active = True
+        self._closing = False
+        # Each HWND keeps FIFO ordering across starts, captures, stops and device switches.
+        # DeviceSDK separately serializes operations on a single recorder session.
+        self._preview_workers = [
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"live-preview-{i}")
+            for i in range(4)
+        ]
+        self._preview_requests: dict[int, _PreviewStart] = {}
+        self._preview_finished.connect(self._on_preview_finished, Qt.ConnectionType.QueuedConnection)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setInterval(1)
+        self._preview_timer.timeout.connect(self._start_preview_batch)
+        self._health_timer = QTimer(self, interval=1000)
+        self._health_timer.timeout.connect(self._check_previews)
+
+        # All-channel paging playlist: list of (device_id, device_name, user_id, channel_no, channel_name)
+        self._playlist: list[PreviewItem] = []
+        self._current_page = 0
+
+        self.grid_layout = QGridLayout(self)
+        self.grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.grid_layout.setSpacing(4)
+
+        self.slots: list[VideoSlotWidget] = []
+        for idx in range(max(GRID_SIZES)):
+            slot = VideoSlotWidget(idx, self, view_only=authorize_preview is not None)
+            slot.selected.connect(self.select_slot)
+            slot.double_clicked.connect(self.toggle_zoom)
+            slot.close_requested.connect(self._close_slot)
+            slot.capture_requested.connect(self.capture_slot)
+            slot.stream_toggle_requested.connect(self.toggle_slot_stream)
+            slot.sound_toggle_requested.connect(self.toggle_sound)
+            slot.playback_requested.connect(self._on_playback_requested)
+            slot.ptz_requested.connect(self._on_ptz_requested)
+            slot.surface.zoom3d_selected.connect(
+                lambda x1, y1, x2, y2, index=idx: self._on_zoom3d_selected(index, x1, y1, x2, y2)
+            )
+            slot.surface.zoom3d_cancelled.connect(
+                lambda index=idx: self._on_zoom3d_cancelled(index)
+            )
+            self.slots.append(slot)
+
+        self.select_slot(0)
+        self._relayout()
+
+    @property
+    def grid_size(self) -> int:
+        return self._grid_size
+
+    @property
+    def default_stream(self) -> int:
+        return self._default_stream
+
+    def suspend_live_streams(self) -> None:
+        self.set_preview_active(False)
+        for idx in range(self._grid_size):
+            self.stop_slot(idx)
+        # Rebuild the queue without starting streams while the grid is hidden.
+        self.apply_current_page()
+
+    def set_preview_active(self, active: bool) -> None:
+        self._preview_active = active
+        if not active:
+            self._preview_timer.stop()
+            self._health_timer.stop()
+            self.mute_preview()
+        else:
+            self._update_health_timer()
+            if self._pending:
+                self._preview_timer.start()
+
+    def set_capture_dir(self, capture_dir: Path) -> None:
+        self.capture_dir = capture_dir
+
+    def _stream_for(self, idx: int) -> int:
+        if self._default_stream == AUTO_STREAM:
+            return int(self._grid_size >= 32 and idx != self._zoomed_slot)
+        return self._default_stream
+
+    def set_default_stream(self, stream_type: int) -> None:
+        if self._default_stream != stream_type:
+            self._default_stream = stream_type
+            self._sync_streams(range(self._grid_size))
+
+    def _sync_streams(self, indices) -> None:
+        for idx in indices:
+            target = self._stream_for(idx)
+            retry = self._retries.get(idx)
+            if retry is not None:
+                retry.stream_type = target
+            request = self._preview_requests.get(idx)
+            if request is None or request.stream_type == target:
+                continue
+            a = self.slots[idx].assignment
+            item = (a.device_id, a.device_name, a.user_id, a.channel_no, a.channel_name) if a else request.item
+            self.stop_slot(idx)
+            self._pending.append((idx, item))
+        if self._pending and self._preview_active:
+            self._preview_timer.start()
+
+    def select_slot(self, idx: int) -> None:
+        if self._zoom3d_slot is not None and idx != self._zoom3d_slot:
+            self.cancel_3d_zoom()
+        self.slots[self._selected_slot].set_selected(False)
+        self._selected_slot = idx
+        self.slots[idx].set_selected(True)
+        self.sound_state_changed.emit()
+
+    @property
+    def zoom3d_active(self) -> bool:
+        return self._zoom3d_slot is not None
+
+    def selected_assignment(self) -> SlotAssignment | None:
+        return self.slots[self._selected_slot].assignment
+
+    def begin_3d_zoom(self) -> bool:
+        if self._closing or self.selected_assignment() is None:
+            return False
+        self.cancel_3d_zoom()
+        idx = self._selected_slot
+        self._zoom3d_slot = idx
+        self.slots[idx].surface.set_zoom3d_mode(True)
+        self.zoom3d_state_changed.emit(True)
+        return True
+
+    def cancel_3d_zoom(self) -> None:
+        if self._zoom3d_slot is None:
+            return
+        idx, self._zoom3d_slot = self._zoom3d_slot, None
+        self.slots[idx].surface.set_zoom3d_mode(False)
+        self.zoom3d_state_changed.emit(False)
+
+    def _on_zoom3d_cancelled(self, idx: int) -> None:
+        if self._zoom3d_slot == idx:
+            self._zoom3d_slot = None
+            self.zoom3d_state_changed.emit(False)
+
+    def _on_zoom3d_selected(self, idx: int, x1: int, y1: int, x2: int, y2: int) -> None:
+        self._zoom3d_slot = None
+        self.zoom3d_state_changed.emit(False)
+        assignment = self.slots[idx].assignment
+        if assignment is None:
+            return
+        self.zoom3d_requested.emit(
+            assignment.device_id, assignment.user_id, assignment.channel_no,
+            x1, y1, x2, y2,
+        )
+
+    def selected_sound_state(self) -> tuple[bool, bool]:
+        selected = self.slots[self._selected_slot].assignment
+        return selected is not None, self._sound_slot == self._selected_slot
+
+    def toggle_selected_sound(self) -> None:
+        self.toggle_sound(self._selected_slot)
+
+    def toggle_sound(self, idx: int) -> None:
+        slot = self.slots[idx]
+        if slot.assignment is None:
+            return
+        previous = self._sound_request[0] if self._sound_request else self._sound_slot
+        self.mute_preview()
+        if previous != idx:
+            self._sound_request = (idx, slot.assignment.real_handle, 0)
+            self.select_slot(idx)
+            self._try_open_sound()
+
+    def sound_is_pending(self) -> bool:
+        return self._sound_request is not None and self._sound_request[0] == self._selected_slot
+
+    def _cancel_sound_request(self) -> None:
+        self._sound_retry.stop()
+        if self._sound_request is not None:
+            self._sound_request = None
+            self.sound_state_changed.emit()
+
+    def _try_open_sound(self) -> None:
+        request = self._sound_request
+        if request is None:
+            return
+        idx, handle, attempt = request
+        slot = self.slots[idx]
+        if slot.assignment is None or slot.assignment.real_handle != handle:
+            self._cancel_sound_request()
+            return
+        stream = self._preview_requests[idx]
+        stream.audio_future = self._audio_worker.submit(self._set_audio, stream, request)
+
+    def _set_audio(self, stream: _PreviewStart, request: tuple | None) -> None:
+        try:
+            if request is None:
+                if self._audio_stream is not stream:
+                    return
+                self.sdk.set_preview_sound(stream.handle, False)
+                self._audio_stream = None
+            elif not stream.cancelled.is_set():
+                if self._audio_stream is not None:
+                    raise RuntimeError("请先关闭上一路预览声音")
+                self.sdk.set_preview_sound(stream.handle, True)
+                self._audio_stream = stream
+        except Exception as exc:
+            if stream.cancelled.is_set() and self._audio_stream is stream:
+                self._audio_stream = None
+                self.log_emitted.emit("WARN", f"关闭预览声音失败：{exc}")
+            self._audio_finished.emit(stream, request, exc)
+        else:
+            if request is not None:
+                self._audio_finished.emit(stream, request, None)
+
+    def _on_audio_finished(self, stream: _PreviewStart, request: tuple | None, exc) -> None:
+        if self._closing or stream.cancelled.is_set():
+            return
+        if request is None:
+            # A failed mute leaves the old channel audible and available for a retry.
+            self._cancel_sound_request()
+            self._sound_slot = next(i for i, active in self._preview_requests.items() if active is stream)
+            self.slots[self._sound_slot].set_sound_active(True)
+            self.select_slot(self._sound_slot)
+            self._report_sound_error(str(exc))
+            return
+        if request is not self._sound_request:
+            return
+        idx, handle, attempt = request
+        slot = self.slots[idx]
+        if exc is not None:
+            if isinstance(exc, HikSDKError) and exc.error_code == NET_PLAYM4_ORDER_ERROR:
+                if attempt < 6:
+                    self._sound_request = (idx, handle, attempt + 1)
+                    self.select_slot(idx)
+                    self._sound_retry.start(400)
+                    return
+                self._cancel_sound_request()
+                self._check_sound_config(idx, slot.assignment)
+                return
+            self._cancel_sound_request()
+            self._report_sound_error(str(exc))
+            return
+        self._cancel_sound_request()
+        self._sound_slot = idx
+        slot.set_sound_active(True)
+        self.sound_state_changed.emit()
+
+    def _check_sound_config(self, idx: int, assignment: SlotAssignment) -> None:
+        def inspect() -> None:
+            try:
+                flags = self.sdk.preview_audio_config(assignment.user_id, assignment.channel_no)
+            except Exception:
+                flags = (None, None)
+            try:
+                self._sound_config_checked.emit(idx, assignment.real_handle, flags)
+            except RuntimeError:
+                pass
+
+        self._slot_worker(idx).submit(inspect)
+
+    def _on_sound_config_checked(self, idx: int, handle: int, flags: tuple) -> None:
+        assignment = self.slots[idx].assignment
+        if assignment is None or assignment.real_handle != handle or self._sound_slot == idx:
+            return
+        if self._sound_request is not None and self._sound_request[0] == idx:
+            return
+        stream = assignment.stream_type
+        name, other = ("主码流", "子码流") if stream == 0 else ("子码流", "主码流")
+        if flags[stream] is False:
+            hint = f"{name}在设备上配置为仅视频。"
+            if flags[1 - stream] is True:
+                hint += f"{other}配置了音频，可切换后开启声音。"
+            elif flags[1 - stream] is False:
+                hint += f"{other}也配置为仅视频。"
+            else:
+                hint += "可在设备的编码设置中检查「视频和音频」。"
+        elif flags[stream] is True:
+            hint = f"{name}已配置音频，但播放器仍拒绝开声（502）。请确认该通道已有有效拾音。"
+        else:
+            hint = f"播放库未能开启{name}声音（502），无法读取设备的音频配置。"
+        self._report_sound_error(f"{assignment.channel_name}：{hint}")
+
+    def mute_preview(self) -> bool:
+        idx = self._sound_request[0] if self._sound_request else self._sound_slot
+        self._cancel_sound_request()
+        self._clear_sound_slot()
+        if idx is not None:
+            stream = self._preview_requests[idx]
+            stream.audio_future = self._audio_worker.submit(self._set_audio, stream, None)
+        return True
+
+    def _clear_sound_slot(self) -> None:
+        if self._sound_slot is not None:
+            self.slots[self._sound_slot].set_sound_active(False)
+            self._sound_slot = None
+            self.sound_state_changed.emit()
+
+    def _report_sound_error(self, message: str) -> None:
+        self.log_emitted.emit("WARN", message)
+        self.sound_error.emit(message)
+
+    def set_grid_size(self, size: int) -> None:
+        if size not in GRID_SIZES:
+            size = DEFAULT_GRID_SIZE
+        self.cancel_3d_zoom()
+        refresh_streams = self._default_stream == AUTO_STREAM and (
+            self._zoomed_slot is not None or (size >= 32) != (self._grid_size >= 32)
+        )
+        self._zoomed_slot = None
+        self._manual_stops.clear()
+        # Stop streams in slots that become hidden
+        for i in range(size, self._grid_size):
+            self.stop_slot(i)
+        self._grid_size = size
+        if self._selected_slot >= size:
+            self.select_slot(0)
+        self._relayout()
+        if self._playlist:
+            self._current_page = 0
+            self.apply_current_page()
+        else:
+            self._emit_page_status()
+        if refresh_streams:
+            self._sync_streams(range(size))
+
+    def exit_zoom(self) -> bool:
+        if self._zoomed_slot is None:
+            return False
+        self.cancel_3d_zoom()
+        previous = self._zoomed_slot
+        self._zoomed_slot = None
+        self._relayout()
+        if self._default_stream == AUTO_STREAM:
+            self._sync_streams((previous,))
+        return True
+
+    def toggle_zoom(self, idx: int) -> None:
+        if self._grid_size == 1:
+            return
+        self.cancel_3d_zoom()
+        previous = self._zoomed_slot
+        if previous == idx:
+            self.exit_zoom()
+            return
+        if self._sound_slot != idx and (self._sound_slot is not None or self._sound_request is not None):
+            self.mute_preview()
+        self._zoomed_slot = idx
+        self.select_slot(idx)
+        self._relayout()
+        if self._default_stream == AUTO_STREAM:
+            self._sync_streams((idx,) if previous is None else (previous, idx))
+
+    def _relayout(self) -> None:
+        while self.grid_layout.count():
+            self.grid_layout.takeAt(0)
+
+        indices = (self._zoomed_slot,) if self._zoomed_slot is not None else range(self._grid_size)
+        visible = set(indices)
+        cols = 1 if self._zoomed_slot is not None else _GRID_COLUMNS[self._grid_size]
+        for idx, slot in enumerate(self.slots):
+            slot.setVisible(idx in visible)
+        for pos, idx in enumerate(indices):
+            slot = self.slots[idx]
+            slot.set_compact(self._zoomed_slot is None and self._grid_size >= 16)
+            row, col = divmod(pos, cols)
+            self.grid_layout.addWidget(slot, row, col)
+
+    def _slot_worker(self, slot_idx: int) -> ThreadPoolExecutor:
+        return self._preview_workers[slot_idx % len(self._preview_workers)]
+
+    def play_in_slot(
+        self,
+        slot_idx: int,
+        device_id: str,
+        device_name: str,
+        user_id: int,
+        channel_no: int,
+        channel_name: str,
+        stream_type: int | None = None,
+        *,
+        retry_attempt: int = 0,
+        stream_fallback: bool = False,
+    ) -> bool:
+        if self._closing or not (0 <= slot_idx < self._grid_size):
+            return False
+        if self._authorize_preview is not None and not self._authorize_preview(device_id, user_id, channel_no):
+            return False
+        if slot_idx in self._preview_requests or slot_idx in self._retries:
+            self.stop_slot(slot_idx)
+        stype = self._stream_for(slot_idx) if stream_type is None else stream_type
+        slot = self.slots[slot_idx]
+        slot.title_label.setText(f"{channel_name} · 连接中")
+        slot.stage_stack.setCurrentWidget(slot.surface)
+        item = (device_id, device_name, user_id, channel_no, channel_name)
+        request = _PreviewStart(item, stype, retry_attempt, slot.surface.decoder_hwnd())
+        request.stream_fallback = stream_fallback
+        self._preview_requests[slot_idx] = request
+        request.future = self._slot_worker(slot_idx).submit(self._start_preview, slot_idx, request)
+        return True
+
+    def _start_preview(self, slot_idx: int, request: _PreviewStart) -> None:
+        if request.cancelled.is_set():
+            return
+        _, _, user_id, channel_no, _ = request.item
+        error = None
+        try:
+            request.handle = self.sdk.start_realplay(user_id, channel_no, request.hwnd, stream_type=request.stream_type)
+        except Exception as exc:
+            error = exc
+        if not request.cancelled.is_set():
+            self._preview_finished.emit(slot_idx, request, error)
+
+    def _on_preview_finished(self, slot_idx: int, request: _PreviewStart, error: Exception | None) -> None:
+        if self._closing or self._preview_requests.get(slot_idx) is not request:
+            return
+        device_id, device_name, user_id, channel_no, channel_name = request.item
+        if self._authorize_preview is not None and not self._authorize_preview(device_id, user_id, channel_no):
+            self.stop_slot(slot_idx)
+            return
+        slot = self.slots[slot_idx]
+        if error is not None:
+            self._preview_requests.pop(slot_idx)
+            retryable = getattr(error, "retryable", True)
+            auto_fallback = self._default_stream == AUTO_STREAM and request.stream_type == 1
+            code_fallback = getattr(error, "error_code", None) in self.STREAM_FALLBACK_CODES
+            if retryable and not request.stream_fallback and (auto_fallback or code_fallback):
+                # Some recorders reject the configured stream (bandwidth, missing
+                # sub stream or firmware limits). Try the other stream once before
+                # falling back to the normal retry schedule.
+                fallback = 1 if request.stream_type == 0 else 0
+                names = ("主码流", "子码流")
+                current = names[request.stream_type] if request.stream_type in (0, 1) else names[0]
+                self.log_emitted.emit(
+                    "WARN", f"[{channel_name}] {current}启动失败，改用{names[fallback]}重试：{error}",
+                )
+                self.play_in_slot(
+                    slot_idx, *request.item, stream_type=fallback,
+                    retry_attempt=request.retry_attempt, stream_fallback=True,
+                )
+                slot.title_label.setToolTip(f"{device_name} · {channel_name}\n{error}")
+                return
+            if retryable:
+                self._schedule_preview_retry(
+                    slot_idx, request.item, self._stream_for(slot_idx), request.retry_attempt,
+                )
+            else:
+                slot.set_idle("预览失败")
+                slot.title_label.setText(channel_name)
+            slot.title_label.setToolTip(f"{device_name} · {channel_name}\n{error}")
+            self.log_emitted.emit("ERROR", f"[{device_name} - {channel_name}] {error}")
+            return
+
+        slot.set_playing(
+            SlotAssignment(
+                device_id=device_id,
+                device_name=device_name,
+                user_id=user_id,
+                channel_no=channel_no,
+                channel_name=channel_name,
+                stream_type=request.stream_type,
+                real_handle=request.handle,
+            )
+        )
+        if slot_idx == self._selected_slot:
+            self.sound_state_changed.emit()
+        self._update_health_timer()
+
+    def _schedule_preview_retry(self, slot_idx: int, item: PreviewItem, stream_type: int, attempt: int) -> None:
+        delay = self.RETRY_DELAYS[min(attempt, len(self.RETRY_DELAYS) - 1)]
+        self._retries[slot_idx] = _PreviewRetry(item, stream_type, attempt + 1, monotonic() + delay)
+        slot = self.slots[slot_idx]
+        slot.set_idle("预览恢复中…")
+        slot.title_label.setText(item[4])
+        slot.title_label.setToolTip(f"{item[1]} · {item[4]}")
+        self._update_health_timer()
+
+    def _update_health_timer(self) -> None:
+        needs_check = self._retries or any(slot.assignment is not None for slot in self.slots)
+        if self._preview_active and needs_check:
+            if not self._health_timer.isActive():
+                self._health_timer.start()
+        else:
+            self._health_timer.stop()
+
+    def _check_previews(self) -> None:
+        if not self._preview_active:
+            return
+        now = monotonic()
+        last_data = getattr(self.sdk, "preview_last_data", None)
+        if last_data is not None:
+            for idx, slot in enumerate(self.slots[:self._grid_size]):
+                assignment = slot.assignment
+                if assignment is None:
+                    continue
+                activity = last_data(assignment.real_handle)
+                if activity is not None and now - activity >= self.PREVIEW_TIMEOUT:
+                    self.stop_slot(idx)
+                    item = (assignment.device_id, assignment.device_name, assignment.user_id,
+                            assignment.channel_no, assignment.channel_name)
+                    retry_stream = 0 if self._default_stream == AUTO_STREAM else assignment.stream_type
+                    self._schedule_preview_retry(idx, item, retry_stream, 0)
+        # Stagger failed starts so a recorder with several missing channels is not flooded.
+        for idx, retry in tuple(self._retries.items()):
+            if retry.due <= now:
+                self._retries.pop(idx)
+                self.play_in_slot(idx, *retry.item, stream_type=retry.stream_type, retry_attempt=retry.attempt)
+                break
+        self._update_health_timer()
+
+    def retry_failed_previews(self) -> None:
+        now = monotonic()
+        for retry in self._retries.values():
+            retry.due = now
+        self._check_previews()
+
+    def play_channel_smart(
+        self,
+        device_id: str,
+        device_name: str,
+        user_id: int,
+        channel_no: int,
+        channel_name: str,
+    ) -> None:
+        self._manual_stops.discard((device_id, channel_no))
+        if self._playlist:
+            for index, item in enumerate(self._playlist):
+                if (item[0], item[3]) == (device_id, channel_no):
+                    page, target = divmod(index, self._grid_size)
+                    self._current_page = page
+                    self.apply_current_page()
+                    self.select_slot(target)
+                    if self._zoomed_slot != target:
+                        self.toggle_zoom(target)
+                    return
+
+        # Check if already playing in any visible slot
+        for i in range(self._grid_size):
+            a = self.slots[i].assignment
+            if a and a.device_id == device_id and a.channel_no == channel_no:
+                self.select_slot(i)
+                if self._zoomed_slot != i:
+                    self.toggle_zoom(i)
+                return
+
+        target = self._selected_slot if 0 <= self._selected_slot < self._grid_size else 0
+        if self.slots[target].assignment is not None:
+            for i in range(self._grid_size):
+                if self.slots[i].assignment is None:
+                    target = i
+                    break
+
+        self.select_slot(target)
+        self.play_in_slot(target, device_id, device_name, user_id, channel_no, channel_name)
+        if self._zoomed_slot != target:
+            self.toggle_zoom(target)
+
+    def stop_slot(self, slot_idx: int) -> None:
+        self._retries.pop(slot_idx, None)
+        slot = self.slots[slot_idx]
+        if self._sound_request and self._sound_request[0] == slot_idx:
+            self._cancel_sound_request()
+        if self._sound_slot == slot_idx:
+            self._clear_sound_slot()
+        request = self._preview_requests.pop(slot_idx, None)
+        if request is not None:
+            request.cancelled.set()
+            if request.audio_future is not None:
+                request.audio_future = self._audio_worker.submit(self._set_audio, request, None)
+            if request.future is None or not request.future.cancel():
+                self._slot_worker(slot_idx).submit(self._stop_preview, request)
+        slot.set_idle()
+        if slot_idx == self._selected_slot:
+            self.sound_state_changed.emit()
+
+    def _stop_preview(self, request: _PreviewStart) -> None:
+        if request.handle >= 0:
+            if request.audio_future is not None:
+                try:
+                    request.audio_future.result()
+                except Exception as exc:
+                    self.log_emitted.emit("WARN", f"关闭预览声音失败：{exc}")
+            try:
+                self.sdk.stop_realplay(request.handle)
+            except Exception as exc:
+                self.log_emitted.emit("WARN", f"停止预览失败：{exc}")
+
+    def shutdown(self) -> None:
+        if not self._closing:
+            self._closing = True
+            self.stop_all()
+            self._audio_worker.shutdown(wait=True)
+            for worker in self._preview_workers:
+                worker.shutdown(wait=True)
+
+    def _close_slot(self, slot_idx: int) -> None:
+        if self._zoom3d_slot == slot_idx:
+            self.cancel_3d_zoom()
+        assignment = self.slots[slot_idx].assignment
+        if assignment is not None:
+            self._manual_stops.add((assignment.device_id, assignment.channel_no))
+        elif (request := self._preview_requests.get(slot_idx)) is not None:
+            self._manual_stops.add((request.item[0], request.item[3]))
+        self._pending = deque((idx, item) for idx, item in self._pending if idx != slot_idx)
+        self.stop_slot(slot_idx)
+        self._update_health_timer()
+
+    def stop_all(self) -> None:
+        self.cancel_3d_zoom()
+        self._preview_timer.stop()
+        self._pending.clear()
+        self._manual_stops.clear()
+        for i in range(self._grid_size):
+            self.stop_slot(i)
+        self.exit_zoom()
+        self._playlist.clear()
+        self._current_page = 0
+        self._update_health_timer()
+        self._emit_page_status()
+
+    def stop_device_streams(self, device_id: str) -> None:
+        if self._zoom3d_slot is not None:
+            zoom_assignment = self.slots[self._zoom3d_slot].assignment
+            if zoom_assignment is not None and zoom_assignment.device_id == device_id:
+                self.cancel_3d_zoom()
+        self._pending = deque((idx, item) for idx, item in self._pending if item[0] != device_id)
+        for i in range(len(self.slots)):
+            a = self.slots[i].assignment
+            retry = self._retries.get(i)
+            request = self._preview_requests.get(i)
+            if ((a and a.device_id == device_id) or (retry and retry.item[0] == device_id)
+                    or (request and request.item[0] == device_id)):
+                self.stop_slot(i)
+        self._update_health_timer()
+
+    def rename_channel(self, device_id: str, channel_no: int, name: str) -> None:
+        for slot in self.slots:
+            a = slot.assignment
+            if a and a.device_id == device_id and a.channel_no == channel_no:
+                a.channel_name = name
+                slot.set_playing(a)
+
+    def set_playlist_and_play(self, items: list[PreviewItem], *, reset_page: bool = True) -> None:
+        if not reset_page and items == self._playlist:
+            return
+        self._playlist = items
+        if reset_page:
+            self._manual_stops.clear()
+        self._current_page = 0 if reset_page else min(self._current_page, self.total_pages() - 1)
+        self.apply_current_page()
+
+    def total_pages(self) -> int:
+        if not self._playlist:
+            return 1
+        return max(1, (len(self._playlist) + self._grid_size - 1) // self._grid_size)
+
+    def prev_page(self) -> None:
+        if not self._playlist:
+            return
+        total = self.total_pages()
+        self.exit_zoom()
+        self._current_page = (self._current_page - 1) % total
+        self.apply_current_page()
+
+    def next_page(self) -> None:
+        if not self._playlist:
+            return
+        total = self.total_pages()
+        self.exit_zoom()
+        self._current_page = (self._current_page + 1) % total
+        self.apply_current_page()
+
+    def apply_current_page(self) -> None:
+        self.cancel_3d_zoom()
+        self._preview_timer.stop()
+        self._pending.clear()
+        start = self._current_page * self._grid_size
+        page_items = self._playlist[start : start + self._grid_size]
+        for idx, slot in enumerate(self.slots[:self._grid_size]):
+            item = page_items[idx] if idx < len(page_items) else None
+            if item and (item[0], item[3]) in self._manual_stops:
+                self.stop_slot(idx)
+                continue
+            a = slot.assignment
+            if a and item and (a.device_id, a.user_id, a.channel_no) == (item[0], item[2], item[3]):
+                if (a.device_name, a.channel_name) != (item[1], item[4]):
+                    a.device_name, a.channel_name = item[1], item[4]
+                    slot.set_playing(a)
+                continue
+            request = self._preview_requests.get(idx)
+            if (item and request and not a and request.item[0] == item[0]
+                    and request.item[2:4] == item[2:4]):
+                request.item = item
+                continue
+            retry = self._retries.get(idx)
+            if retry and item == retry.item:
+                continue
+            if (item is None and slot.assignment is None
+                    and idx not in self._preview_requests and idx not in self._retries):
+                # Already idle; avoid repeated stylesheet and label churn on refreshes.
+                continue
+            self.stop_slot(idx)
+            if item:
+                if item[2] < 0:
+                    slot.set_idle("离线")
+                slot.title_label.setText(item[4])
+                slot.title_label.setToolTip(f"{item[1]} · {item[4]}")
+                if item[2] >= 0:
+                    self._pending.append((idx, item))
+        if self._preview_active and self._pending:
+            self._preview_timer.start()
+        self._update_health_timer()
+        self._emit_page_status()
+
+    def _start_preview_batch(self) -> None:
+        # Keep HWND preparation on the GUI thread, yielding between small batches.
+        deadline = monotonic() + 0.004
+        for _ in range(min(len(self._pending), len(self._preview_workers))):
+            idx, item = self._pending.popleft()
+            if idx not in self._preview_requests:
+                self.play_in_slot(idx, *item)
+            if monotonic() >= deadline:
+                break
+        if not self._pending:
+            self._preview_timer.stop()
+
+    def _emit_page_status(self) -> None:
+        total = self.total_pages()
+        self.page_state_changed.emit(f"{self._current_page + 1} / {total} 页 · {len(self._playlist)} 路")
+
+    def toggle_slot_stream(self, slot_idx: int) -> None:
+        a = self.slots[slot_idx].assignment
+        if a is None:
+            return
+        new_stream = 0 if a.stream_type == 1 else 1
+        self.play_in_slot(
+            slot_idx,
+            a.device_id,
+            a.device_name,
+            a.user_id,
+            a.channel_no,
+            a.channel_name,
+            stream_type=new_stream,
+        )
+
+    def capture_slot(self, slot_idx: int) -> Future | None:
+        if self._closing or self._authorize_preview is not None:
+            return None
+        a = self.slots[slot_idx].assignment
+        if a is None or a.real_handle < 0:
+            return None
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in f"{a.device_name}_{a.channel_name}")
+        out_path = self.capture_dir / f"{safe_name}_{ts}.bmp"
+        return self._slot_worker(slot_idx).submit(self._capture_preview, a.real_handle, out_path)
+
+    def _capture_preview(self, handle: int, out_path: Path) -> Path | None:
+        try:
+            self.sdk.capture_realplay_bmp(handle, out_path)
+            self.log_emitted.emit("INFO", f"抓图已保存：{out_path}")
+            return out_path
+        except Exception as exc:
+            self.log_emitted.emit("ERROR", f"抓图失败：{exc}")
+            return None
+
+    def _on_ptz_requested(self, slot_idx: int) -> None:
+        assignment = self.slots[slot_idx].assignment
+        if assignment is not None:
+            self.ptz_requested.emit(assignment.device_id, assignment.channel_no)
+
+    def _on_playback_requested(self, slot_idx: int) -> None:
+        a = self.slots[slot_idx].assignment
+        if a is not None:
+            self.playback_jump_requested.emit(a.device_id, a.channel_no)

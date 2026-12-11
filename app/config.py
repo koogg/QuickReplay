@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes
+import hashlib
+import hmac
+import json
+import os
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from app.hcnetsdk import ChannelInfo
+from app.security import parse_hash
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+_CONFIG_HEADER = b"QUICKREPLAY-DPAPI-V1\x00"
+_CONFIG_DIGEST_SIZE = hashlib.sha256().digest_size
+_CRYPTPROTECT_UI_FORBIDDEN = 0x01
+_PORTABLE_HEADER = b"QUICKREPLAY-PORTABLE-V1\x00"
+_PORTABLE_SALT_SIZE = 16
+_PORTABLE_NONCE_SIZE = 12
+_PORTABLE_MAX_SIZE = 16 * 1024 * 1024
+PORTABLE_CONFIG_SUFFIX = ".qrconfig"
+PORTABLE_PASSWORD_MIN_LENGTH = 12
+PORTABLE_PASSWORD_MAX_LENGTH = 128
+
+
+def _portable_key(password: str, salt: bytes) -> bytes:
+    if not PORTABLE_PASSWORD_MIN_LENGTH <= len(password) <= PORTABLE_PASSWORD_MAX_LENGTH:
+        raise ValueError(f"迁移密码须为 {PORTABLE_PASSWORD_MIN_LENGTH} 至 {PORTABLE_PASSWORD_MAX_LENGTH} 个字符。")
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**17, r=8, p=1, maxmem=160 * 1024**2, dklen=32)
+
+
+def _write_encrypted_config(path: Path, content: bytes, *, create: bool = False) -> None:
+    file = NamedTemporaryFile(mode="wb", dir=path.parent, delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        if create:
+            # Windows rename fails if another instance already created the config.
+            temporary.rename(path)
+        else:
+            temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _dpapi(data: bytes, *, protect: bool) -> bytes:
+    """Transform a config blob using current-user Windows DPAPI."""
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if protect:
+        transform = crypt32.CryptProtectData
+        description_type = ctypes.wintypes.LPCWSTR
+        description = "QuickReplay 配置"
+    else:
+        transform = crypt32.CryptUnprotectData
+        description_type = ctypes.POINTER(ctypes.wintypes.LPWSTR)
+        description = None
+    blob_pointer = ctypes.POINTER(_DATA_BLOB)
+    transform.argtypes = [
+        blob_pointer, description_type, blob_pointer, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.wintypes.DWORD, blob_pointer,
+    ]
+    transform.restype = ctypes.wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    entropy_buffer = (ctypes.c_ubyte * len(_CONFIG_HEADER)).from_buffer_copy(_CONFIG_HEADER)
+    source = _DATA_BLOB(len(data), buffer)
+    entropy = _DATA_BLOB(len(_CONFIG_HEADER), entropy_buffer)
+    output = _DATA_BLOB()
+    if not transform(
+        ctypes.byref(source), description, ctypes.byref(entropy), None, None,
+        _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(output),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(output.pbData, output.cbData)
+    finally:
+        kernel32.LocalFree(output.pbData)
+
+
+GRID_SIZES = (1, 4, 9, 16, 32, 64)
+DEFAULT_GRID_SIZE = 16
+AUTO_STREAM = 2  # UI preference only. Vendor calls always receive 0 or 1.
+DEFAULT_GROUP = "默认分组"
+STARTUP_CONNECT_MODES = ("first", "all", "none")
+DEFAULT_STARTUP_CONNECT_MODE = "first"
+DEFAULT_LOG_RETENTION_DAYS = 30
+LOG_RETENTION_RANGE = (1, 3650)
+VENDOR_PORTS = {"hikvision": 8000, "dahua": 37777}
+
+@dataclass
+class DeviceConfig:
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    name: str = ""
+    host: str = ""
+    port: int = 8000
+    username: str = "admin"
+    password: str = ""
+    group: str = "默认分组"
+    enabled: bool = True
+    remark: str = ""
+    channel_remarks: dict[str, str] = field(default_factory=dict)
+    vendor: str = "hikvision"
+    web_url: str = ""
+    channel_order: tuple[int, ...] = ()
+
+    def ordered_channels(self, channels: list[ChannelInfo]) -> list[ChannelInfo]:
+        if not self.channel_order:
+            return channels
+        positions = {number: index for index, number in enumerate(self.channel_order)}
+        return sorted(channels, key=lambda channel: positions.get(channel.channel_no, len(positions)))
+
+    def channel_label(self, channel: ChannelInfo) -> str:
+        custom = self.channel_remarks.get(str(channel.channel_no), "").strip()
+        if custom:
+            return custom
+        return channel.name
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "DeviceConfig":
+        vendor = raw.get("vendor", "hikvision")
+        if not isinstance(vendor, str) or vendor not in VENDOR_PORTS:
+            vendor = "hikvision"
+        order = raw.get("channel_order")
+        return cls(
+            vendor=vendor,
+            id=str(raw.get("id") or uuid.uuid4().hex[:12]),
+            name=str(raw.get("name") or ""),
+            host=str(raw.get("host") or ""),
+            web_url=str(raw.get("web_url") or ""),
+            port=int(raw.get("port") or VENDOR_PORTS[vendor]),
+            username=str(raw.get("username") or "admin"),
+            password=str(raw.get("password") or ""),
+            group=str(raw.get("group") or "默认分组"),
+            enabled=bool(raw.get("enabled", True)),
+            remark=str(raw.get("remark") or ""),
+            channel_remarks={
+                str(key): value for key, value in raw["channel_remarks"].items()
+                if isinstance(value, str)
+            } if isinstance(raw.get("channel_remarks"), dict) else {},
+            channel_order=tuple(dict.fromkeys(
+                number for number in order if type(number) is int and number >= 0
+            )) if isinstance(order, list) else (),
+        )
+
+
+@dataclass(frozen=True)
+class WallChannel:
+    device_id: str
+    channel_no: int
+    label: str
+
+
+@dataclass(frozen=True)
+class WallLayout:
+    id: str
+    name: str
+    password_hash: str
+    channels: tuple[WallChannel, ...]
+    grid_size: int = 0
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "WallLayout":
+        layout_id, name, password_hash = (data.get(key) for key in ("id", "name", "password_hash"))
+        if not all(isinstance(value, str) and value.strip() for value in (layout_id, name, password_hash)):
+            raise ValueError("大屏布局缺少标识、名称或密码")
+        grid_size = data.get("grid_size", 0)
+        if type(grid_size) is not int or grid_size not in (0, *GRID_SIZES):
+            raise ValueError("大屏布局分屏数无效")
+        channels = []
+        seen = set()
+        for raw in data["channels"]:
+            device_id, channel_no = raw["device_id"], raw["channel_no"]
+            if not isinstance(device_id, str) or not device_id or type(channel_no) is not int or channel_no < 0:
+                raise ValueError("大屏布局包含无效通道")
+            if (device_id, channel_no) in seen:
+                raise ValueError("大屏布局包含重复通道")
+            seen.add((device_id, channel_no))
+            channels.append(WallChannel(device_id, channel_no, str(raw.get("label") or "")))
+        if not channels:
+            raise ValueError("大屏布局至少需要一个通道")
+        return cls(layout_id, name, password_hash, tuple(channels), grid_size)
+
+
+@dataclass
+class AppConfig:
+    devices: list[DeviceConfig] = field(default_factory=list)
+    grid_size: int = DEFAULT_GRID_SIZE
+    stream_type: int = 0  # 0=主码流, 1=子码流, 2=按分屏自动选择
+    auto_connect_on_start: bool = True
+    suspend_live_on_playback: bool = False
+    export_dir: str = ""
+    capture_dir: str = ""
+    groups: list[str] = field(default_factory=list)
+    default_group: str = DEFAULT_GROUP
+    open_password: str = ""
+    manage_password: str = ""
+    wall_access_enabled: bool = False
+    wall_layouts: list[WallLayout] = field(default_factory=list)
+    connect_all_on_start: bool = False
+    log_retention_days: int = DEFAULT_LOG_RETENTION_DAYS
+
+    def group_names(self) -> list[str]:
+        names = [*self.groups, *(device.group for device in self.devices)]
+        if self.default_group not in self.groups:
+            names.insert(0, self.default_group)
+        return list(dict.fromkeys(name.strip() for name in names if name.strip()))
+
+    def startup_connect_mode(self) -> str:
+        """Three-way startup choice derived from the two legacy booleans."""
+        if not self.auto_connect_on_start:
+            return "none"
+        return "all" if self.connect_all_on_start else "first"
+
+    def set_startup_connect_mode(self, mode: str) -> None:
+        if mode not in STARTUP_CONNECT_MODES:
+            mode = DEFAULT_STARTUP_CONNECT_MODE
+        self.auto_connect_on_start = mode != "none"
+        self.connect_all_on_start = mode == "all"
+
+
+class ConfigStore:
+    def __init__(self, data_dir: Path | None = None):
+        base = Path(__file__).resolve().parent.parent
+        self.data_dir = (data_dir or (base / "Data")).resolve()
+        self.config_path = self.data_dir / "config.dat"
+
+    def default_export_dir(self) -> Path:
+        return self.data_dir / "exports"
+
+    def default_capture_dir(self) -> Path:
+        return self.data_dir / "captures"
+
+    def load(self) -> AppConfig:
+        try:
+            content = self.config_path.read_bytes()
+        except FileNotFoundError:
+            if self.config_path.is_symlink():
+                raise ValueError("配置文件链接无效，无法加载配置。")
+            legacy_path = self.data_dir / "config.json"
+            try:
+                legacy_path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("检测到旧版 config.json。请先将它移出 Data 目录，再重新启动并录入设备。")
+            cfg = AppConfig(
+                export_dir=str(self.default_export_dir()),
+                capture_dir=str(self.default_capture_dir()),
+            )
+            try:
+                self._save(cfg, create=True)
+            except FileExistsError:
+                content = self.config_path.read_bytes()
+            else:
+                return cfg
+
+        encrypted = content[len(_CONFIG_HEADER):]
+        if not content.startswith(_CONFIG_HEADER) or not encrypted:
+            raise ValueError("配置文件格式无效，无法加载 config.dat。")
+        try:
+            decrypted = _dpapi(encrypted, protect=False)
+        except OSError as exc:
+            raise ValueError("配置文件无法解密或已被修改，请检查文件和当前 Windows 账户。") from exc
+        digest, payload = decrypted[:_CONFIG_DIGEST_SIZE], decrypted[_CONFIG_DIGEST_SIZE:]
+        if not hmac.compare_digest(digest, hashlib.sha256(payload).digest()):
+            raise ValueError("配置文件完整性校验失败。")
+        return self._decode_config(payload)
+
+    def _decode_config(self, payload: bytes) -> AppConfig:
+        try:
+            raw = json.loads(payload.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise ValueError("配置文件数据无效。") from exc
+        if not isinstance(raw, dict):
+            raise ValueError("配置文件必须包含一个对象")
+        try:
+            wall_layouts = [WallLayout.from_dict(item) for item in raw.get("wall_layouts", [])]
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("大屏布局配置无效") from exc
+        if len({wall.id for wall in wall_layouts}) != len(wall_layouts):
+            raise ValueError("配置包含重复的大屏标识")
+        wall_access_enabled = raw.get("wall_access_enabled", bool(wall_layouts))
+        if type(wall_access_enabled) is not bool:
+            raise ValueError("大屏登录状态无效")
+        if wall_access_enabled and not raw.get("manage_password"):
+            raise ValueError("大屏权限已启用，但缺少管理密码")
+
+        default_group = str(raw.get("default_group") or DEFAULT_GROUP).strip() or DEFAULT_GROUP
+        passwords = [raw.get("open_password", ""), raw.get("manage_password", "")]
+        passwords.extend(wall.password_hash for wall in wall_layouts)
+        if any(value != "" and parse_hash(value) is None for value in passwords):
+            raise ValueError("访问密码格式无效")
+        for key in ("auto_connect_on_start", "connect_all_on_start", "suspend_live_on_playback"):
+            if key in raw and type(raw[key]) is not bool:
+                raise ValueError("启动或显示选项无效")
+        devices = []
+        seen = set()
+        if not isinstance(raw.get("devices", []), list):
+            raise ValueError("设备列表无效")
+        for item in raw.get("devices", []):
+            if not isinstance(item, dict) or type(item.get("enabled", True)) is not bool:
+                raise ValueError("设备配置无效")
+            if "port" in item and (type(item["port"]) is not int or not 1 <= item["port"] <= 65535):
+                raise ValueError("设备端口无效")
+            device = DeviceConfig.from_dict(item)
+            if device.id in seen:
+                raise ValueError("配置包含重复的设备标识")
+            seen.add(device.id)
+            if not str(item.get("group") or "").strip():
+                device.group = default_group
+            devices.append(device)
+        try:
+            grid_size = int(raw.get("grid_size", DEFAULT_GRID_SIZE))
+        except (TypeError, ValueError):
+            grid_size = DEFAULT_GRID_SIZE
+        if grid_size not in GRID_SIZES:
+            grid_size = DEFAULT_GRID_SIZE
+        stream_type = raw.get("stream_type", 0)
+        if type(stream_type) is not int:
+            stream_type = 0
+        if stream_type not in (0, 1, AUTO_STREAM):
+            stream_type = 0
+        try:
+            log_retention_days = int(raw.get("log_retention_days", DEFAULT_LOG_RETENTION_DAYS))
+        except (TypeError, ValueError):
+            log_retention_days = DEFAULT_LOG_RETENTION_DAYS
+        log_retention_days = max(LOG_RETENTION_RANGE[0], min(LOG_RETENTION_RANGE[1], log_retention_days))
+
+        export_dir = str(raw.get("export_dir") or self.default_export_dir())
+        capture_dir = str(raw.get("capture_dir") or self.default_capture_dir())
+        saved_groups = raw.get("groups")
+        groups = []
+        if isinstance(saved_groups, list):
+            groups = [name.strip() for name in saved_groups if isinstance(name, str) and name.strip()]
+        return AppConfig(
+            devices=devices,
+            groups=groups,
+            default_group=default_group,
+            grid_size=grid_size,
+            suspend_live_on_playback=raw.get("suspend_live_on_playback", False),
+            stream_type=stream_type,
+            auto_connect_on_start=bool(raw.get("auto_connect_on_start", True)),
+            connect_all_on_start=raw.get("connect_all_on_start") is True,
+            log_retention_days=log_retention_days,
+            export_dir=export_dir,
+            capture_dir=capture_dir,
+            open_password=str(raw.get("open_password") or ""),
+            manage_password=str(raw.get("manage_password") or ""),
+            wall_access_enabled=wall_access_enabled,
+            wall_layouts=wall_layouts,
+        )
+
+    @staticmethod
+    def _encode_config(cfg: AppConfig, *, include_local_paths: bool) -> bytes:
+        payload = {
+            "grid_size": cfg.grid_size,
+            "suspend_live_on_playback": cfg.suspend_live_on_playback,
+            "groups": cfg.group_names(),
+            "default_group": cfg.default_group,
+            "stream_type": cfg.stream_type,
+            "auto_connect_on_start": cfg.auto_connect_on_start,
+            "connect_all_on_start": cfg.connect_all_on_start,
+            "log_retention_days": cfg.log_retention_days,
+            "open_password": cfg.open_password,
+            "manage_password": cfg.manage_password,
+            "wall_access_enabled": cfg.wall_access_enabled,
+            "wall_layouts": [asdict(wall) for wall in cfg.wall_layouts],
+            "devices": [asdict(device) for device in cfg.devices],
+        }
+        if include_local_paths:
+            payload.update(export_dir=cfg.export_dir, capture_dir=cfg.capture_dir)
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    def save(self, cfg: AppConfig) -> None:
+        self._save(cfg)
+
+    def _save(self, cfg: AppConfig, *, create: bool = False) -> None:
+        encoded = self._encode_config(cfg, include_local_paths=True)
+        try:
+            encrypted = _dpapi(hashlib.sha256(encoded).digest() + encoded, protect=True)
+        except OSError as exc:
+            raise OSError("Windows 无法加密配置，本次更改尚未保存。") from exc
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        _write_encrypted_config(self.config_path, _CONFIG_HEADER + encrypted, create=create)
+
+    def export_portable(self, path: Path, cfg: AppConfig, password: str) -> None:
+        if path.suffix.lower() != PORTABLE_CONFIG_SUFFIX:
+            raise ValueError(f"配置备份文件须使用 {PORTABLE_CONFIG_SUFFIX} 扩展名。")
+        payload = self._encode_config(cfg, include_local_paths=False)
+        salt = os.urandom(_PORTABLE_SALT_SIZE)
+        nonce = os.urandom(_PORTABLE_NONCE_SIZE)
+        metadata = _PORTABLE_HEADER + salt + nonce
+        if len(metadata) + len(payload) + 16 > _PORTABLE_MAX_SIZE:
+            raise ValueError("配置文件超过 16 MB，无法导出。")
+        encrypted = AESGCM(_portable_key(password, salt)).encrypt(nonce, payload, metadata)
+        _write_encrypted_config(path, metadata + encrypted)
+
+    def read_portable(self, path: Path, password: str) -> AppConfig:
+        with path.open("rb") as file:
+            content = file.read(_PORTABLE_MAX_SIZE + 1)
+        if len(content) > _PORTABLE_MAX_SIZE:
+            raise ValueError("配置文件超过 16 MB，无法导入。")
+        salt_start = len(_PORTABLE_HEADER)
+        nonce_start = salt_start + _PORTABLE_SALT_SIZE
+        encrypted_start = nonce_start + _PORTABLE_NONCE_SIZE
+        if not content.startswith(_PORTABLE_HEADER) or len(content) <= encrypted_start + 16:
+            raise ValueError("请选择 QuickReplay 导出的加密配置备份（.qrconfig）。")
+        salt = content[salt_start:nonce_start]
+        nonce = content[nonce_start:encrypted_start]
+        key = _portable_key(password, salt)
+        try:
+            payload = AESGCM(key).decrypt(nonce, content[encrypted_start:], content[:encrypted_start])
+        except InvalidTag as exc:
+            raise ValueError("迁移密码不正确，或备份文件已损坏。") from exc
+        try:
+            cfg = self._decode_config(payload)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("备份中的配置数据无效。") from exc
+        cfg.export_dir = str(self.default_export_dir())
+        cfg.capture_dir = str(self.default_capture_dir())
+        return cfg

@@ -1,0 +1,1742 @@
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import date, datetime, time as dt_time, timedelta
+from pathlib import Path
+
+from PySide6.QtCore import QDate, QEvent, QPointF, QRectF, QSize, Qt, QTime, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat
+from PySide6.QtWidgets import (
+    QCalendarWidget,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QTableWidget,
+    QTableWidgetItem,
+    QTimeEdit,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.config import DeviceConfig
+from app.device_manager import DeviceManager
+from app.hcnetsdk import (
+    HikSDK,
+    NET_DVR_PLAYFAST,
+    NET_DVR_PLAYNORMAL,
+    NET_DVR_PLAYPAUSE,
+    NET_DVR_PLAYRESTART,
+    RecordSegment,
+)
+
+from app.ui.export_dialog import ExportDialog
+from app.ui.icons import icon
+from app.ui.video_surface import VideoSurface
+
+
+class PlaybackChannelDelegate(QStyledItemDelegate):
+    """Make the check state visible independently of cursor and keyboard focus."""
+
+    def sizeHint(self, option, index):
+        return QSize(0, max(36, option.fontMetrics.height() + 16))
+
+    def paint(self, painter, option, index) -> None:
+        checked = index.data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked.value
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
+        row = QRectF(option.rect).adjusted(3, 2, -3, -2)
+        box = QRectF(row.left() + 9, row.center().y() - 9, 18, 18)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if checked or hovered or focused:
+            border = "#83b7ff" if focused else "#335c92" if checked else "#34455a"
+            painter.setPen(QColor(border))
+            painter.setBrush(QColor("#193558" if checked else "#1a2533"))
+            painter.drawRoundedRect(row, 5, 5)
+
+        painter.setPen(QColor("#6eafff" if checked else "#879bb3"))
+        painter.setBrush(QColor("#2563c9" if checked else "#141d27"))
+        painter.drawRoundedRect(box, 4, 4)
+        if checked:
+            mark = QPainterPath(box.topLeft() + QPointF(4, 9))
+            mark.lineTo(box.topLeft() + QPointF(7.5, 12.5))
+            mark.lineTo(box.topLeft() + QPointF(14, 5.5))
+            pen = QPen(QColor("#ffffff"), 2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawPath(mark)
+
+        text_rect = row.adjusted(37, 0, -10, 0)
+        text = option.fontMetrics.elidedText(index.data(), Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        painter.setFont(option.font)
+        painter.setPen(QColor("#f3f8ff" if checked else "#d5deea"))
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index) -> bool:
+        if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            if option.rect.contains(event.position().toPoint()):
+                checked = index.data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Checked.value
+                state = Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked
+                return model.setData(index, state.value, Qt.ItemDataRole.CheckStateRole)
+        return super().editorEvent(event, model, option, index)
+
+
+class RecordingCalendar(QCalendarWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.recorded_dates: set[date] = set()
+        weekend = QTextCharFormat()
+        weekend.setForeground(QColor("#a7b7cb"))
+        for day in (Qt.DayOfWeek.Saturday, Qt.DayOfWeek.Sunday):
+            self.setWeekdayTextFormat(day, weekend)
+        for name, label in (("qt_calendar_prevmonth", "‹"), ("qt_calendar_nextmonth", "›")):
+            button = self.findChild(QToolButton, name)
+            if button:
+                button.setIcon(type(button.icon())())
+                button.setText(label)
+                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+
+    def set_recorded_dates(self, dates: set[date]) -> None:
+        self.recorded_dates = dates
+        self.updateCells()
+
+    def paintCell(self, painter, rect, day) -> None:
+        super().paintCell(painter, rect, day)
+        if day.toPython() in self.recorded_dates:
+            painter.save()
+            color = "#e6f2ff" if day == self.selectedDate() else "#58a6ff"
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(QPointF(rect.right() - 5, rect.top() + 5), 2, 2)
+            painter.restore()
+
+
+class TimelineWidget(QWidget):
+    """24-hour recording segment timeline with click-to-seek support."""
+
+    seek_requested = Signal(datetime)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(56)
+        self.setMaximumHeight(64)
+        self._target_date: date = date.today()
+        self._segments: list[RecordSegment] = []
+        self._cursor_dt: datetime | None = None
+        self._scrub_target: datetime | None = None
+        self._hover_x: float | None = None
+        self._background: QPixmap | None = None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_data(self, target_date: date, segments: list[RecordSegment]) -> None:
+        self._target_date = target_date
+        self._segments = segments
+        self._background = None
+        self.update()
+
+    def set_cursor_time(self, dt: datetime | None) -> None:
+        self._cursor_dt = dt
+        self.update()
+
+    def _seconds_of_day(self, dt: datetime) -> float:
+        day_start = datetime.combine(self._target_date, dt_time(0, 0, 0))
+        sec = (dt - day_start).total_seconds()
+        return max(0.0, min(86400.0, sec))
+
+    def resizeEvent(self, event) -> None:
+        self._background = None
+        super().resizeEvent(event)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.FontChange:
+            self._background = None
+        super().changeEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._background_pixmap())
+
+        w = float(self.width())
+        bar_top = 20.0
+        bar_h = 9.0
+
+        # Playback cursor needle
+        cursor = self._scrub_target or self._cursor_dt
+        if cursor is not None:
+            cx = min(w - 4, max(4, self._seconds_of_day(cursor) * w / 86400.0))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor("#d4e8ff"), 1))
+            painter.setBrush(QColor("#388bfd"))
+            painter.drawEllipse(QPointF(cx, bar_top + bar_h / 2), 6, 6)
+
+        if self._hover_x is not None:
+            self._paint_hover_time(painter, w)
+
+    def _background_pixmap(self) -> QPixmap:
+        if self._background is not None:
+            return self._background
+        ratio = self.devicePixelRatioF()
+        pixmap = QPixmap(
+            max(1, round(self.width() * ratio)),
+            max(1, round(self.height() * ratio)),
+        )
+        pixmap.setDevicePixelRatio(ratio)
+        painter = QPainter(pixmap)
+        painter.scale(ratio, ratio)
+        self._paint_background(painter)
+        painter.end()
+        self._background = pixmap
+        return pixmap
+
+    def _paint_background(self, painter: QPainter) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        w = float(self.width())
+        h = float(self.height())
+        bar_top = 20.0
+        bar_h = 9.0
+
+        painter.fillRect(QRectF(0, 0, w, h), QColor("#0f141a"))
+        painter.fillRect(QRectF(0, bar_top, w, bar_h), QColor("#18202a"))
+
+        # Recorded intervals
+        for seg in self._segments:
+            s0 = self._seconds_of_day(seg.start_time)
+            s1 = self._seconds_of_day(seg.stop_time)
+            if s1 <= s0:
+                continue
+            x0 = (s0 / 86400.0) * w
+            x1 = max(x0 + 2.0, (s1 / 86400.0) * w)
+            painter.fillRect(QRectF(x0, bar_top + 1, x1 - x0, bar_h - 2), QColor("#2476ed"))
+
+        # Hour ticks and labels
+        painter.setPen(QPen(QColor("#394556"), 1))
+        painter.setFont(self.font())
+        for hour in range(0, 25, 2):
+            x = (hour / 24.0) * w
+            painter.setPen(QPen(QColor("#394556"), 1))
+            painter.drawLine(int(x), int(bar_top + bar_h + 3), int(x), int(bar_top + bar_h + 8))
+            if hour < 24:
+                painter.setPen(QColor("#8b949e"))
+                painter.drawText(int(x) + 3, int(h) - 4, f"{hour:02d}:00")
+
+    def _paint_hover_time(self, painter: QPainter, width: float) -> None:
+        hover_dt = self._time_at_x(self._hover_x or 0.0)
+        hx = min(width - 1.0, max(0.0, self._hover_x or 0.0))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor("#58a6ff"), 1))
+        painter.drawLine(QPointF(hx, 19.0), QPointF(hx, 30.0))
+
+        text = hover_dt.strftime("%H:%M:%S")
+        font = painter.font()
+        font.setPointSizeF(8.0)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        tw = float(metrics.horizontalAdvance(text) + 10)
+        th = float(metrics.height() + 2)
+        bx = min(max(2.0, hx - tw / 2), max(2.0, width - tw - 2))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#1f6feb"))
+        painter.drawRoundedRect(QRectF(bx, 1.0, tw, th), 3, 3)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(QRectF(bx, 1.0, tw, th), Qt.AlignmentFlag.AlignCenter, text)
+
+    def _time_at_x(self, x: float) -> datetime:
+        ratio = max(0.0, min(1.0, x / max(1, self.width())))
+        return datetime.combine(self._target_date, dt_time()) + timedelta(seconds=int(round(ratio * 86399)))
+
+    def _scrub(self, x: float) -> None:
+        self._scrub_target = self._time_at_x(x)
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._hover_x = event.position().x()
+            self._scrub(self._hover_x)
+
+    def mouseMoveEvent(self, event) -> None:
+        self._hover_x = event.position().x()
+        if self._scrub_target is not None:
+            self._scrub(self._hover_x)
+        else:
+            self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hover_x = None
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._scrub_target is not None:
+            self._scrub(event.position().x())
+            target = self._scrub_target
+            self._scrub_target = None
+            self.update()
+            self.seek_requested.emit(target)
+
+
+@dataclass
+class _PlaybackResume:
+    camera: tuple[str, int, int]
+    position: datetime
+    end: datetime
+    speed: int
+    paused: bool
+    attempts: int = 0
+
+
+@dataclass
+class _PlaybackStream:
+    camera: tuple[str, int, int]
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    handle: int = -1
+
+
+class PlaybackTile(QWidget):
+    double_clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.channel: int | None = None
+        self.handle = -1
+        self.retry_due: float | None = None
+        self.retry_attempts = 0
+        self.healthy_since = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.caption = QLabel()
+        self.caption.setTextFormat(Qt.TextFormat.PlainText)
+        self.caption.setStyleSheet("background: #181e27; padding: 4px 8px;")
+        self.caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.caption)
+        self.stage = QStackedWidget()
+        self.placeholder = QLabel()
+        self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.placeholder.setWordWrap(True)
+        self.placeholder.setTextFormat(Qt.TextFormat.PlainText)
+        self.placeholder.setStyleSheet("background-color: #0c0f14; color: #9caac0; padding: 16px;")
+        self.surface = VideoSurface()
+        self.surface.double_clicked.connect(self.double_clicked)
+        self.stage.addWidget(self.placeholder)
+        self.stage.addWidget(self.surface)
+        layout.addWidget(self.stage, 1)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            self.double_clicked.emit()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+
+class PlaybackPanel(QWidget):
+    """Playback search, timeline scrubbing, and MP4 export workspace."""
+
+    log_emitted = Signal(str, str)
+    fullscreen_requested = Signal()
+    live_requested = Signal()
+    _search_finished = Signal(str, object, object, str)
+    _playback_finished = Signal(object, object, object)
+    RETRY_DELAYS = (1, 3, 6)
+    MAX_CHANNELS = 9
+    DAY_CACHE_TTL = 20.0
+
+    def __init__(
+        self,
+        sdk: HikSDK,
+        device_manager: DeviceManager,
+        export_dir: Path,
+        capture_dir: Path,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.sdk = sdk
+        self.device_manager = device_manager
+        self.export_dir = export_dir
+        self.capture_dir = capture_dir
+
+        self._segments: list[RecordSegment] = []
+        self._segments_dirty = False
+        self._is_paused = False
+        self._active_play_start: datetime | None = None
+        self._active_play_end: datetime | None = None
+        self._current_time: datetime | None = None
+        self._speed = 1
+        self._active = False
+        self._selected_device: str | None = None
+        self._selected_channel: int | None = None
+        self._playback_channels: tuple[int, ...] = ()
+        self._unavailable_day_channels: dict[int, str] = {}
+        self._devices: dict[str, DeviceConfig] = {}
+        self._device_ids: tuple[str, ...] = ()
+        self._camera_models: dict[str, tuple[int, tuple[tuple[int, str, str, bool], ...]]] = {}
+        self._desired_query: tuple | None = None
+        self._desired_month: tuple | None = None
+        self._inflight: dict[str, tuple] = {}
+        self._search_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recordings")
+        self._closing = False
+        self._month_cache: dict[tuple, tuple[float, set[date]]] = {}
+        self._day_cache: dict[tuple, tuple[float, list[RecordSegment]]] = {}
+        self._pending_day_cache: list[RecordSegment] | None = None
+        self._result_query: tuple | None = None
+        self._single_view = False
+        self._grid_key: tuple | None = None
+        self._next_tile = 0
+        self._tile_start_time: datetime | None = None
+        self._resume: _PlaybackResume | None = None
+        self._restore: _PlaybackResume | None = None
+        self._user_stopped = False
+        self._tile_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="playback-tile")
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recording-playback")
+        self._streams: dict[PlaybackTile, _PlaybackStream] = {}
+        self._poll_pending = False
+        self._seek_pending: threading.Event | None = None
+        self._control_pending = None
+
+        self._build_ui()
+        self._search_finished.connect(self._on_search_finished)
+        self._playback_finished.connect(self._on_playback_finished, Qt.ConnectionType.QueuedConnection)
+        self._day_timer = QTimer(self)
+        self._day_timer.setSingleShot(True)
+        self._day_timer.setInterval(150)
+        self._day_timer.timeout.connect(self._start_day_query)
+        self._month_timer = QTimer(self)
+        self._month_timer.setSingleShot(True)
+        self._month_timer.setInterval(300)
+        self._month_timer.timeout.connect(self._request_month)
+
+        self._osd_timer = QTimer(self)
+        self._osd_timer.setInterval(500)
+        self._osd_timer.timeout.connect(self._poll_osd_time)
+        self._resume_timer = QTimer(self, singleShot=True)
+        self._resume_timer.timeout.connect(self._retry_playback)
+        self._tile_timer = QTimer(self)
+        self._tile_timer.setSingleShot(True)
+        self._tile_timer.setInterval(30)
+        self._tile_timer.timeout.connect(self._start_next_tile)
+        self._layout_playback_grid()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        self.filter_pane = QFrame()
+        self.filter_pane.setObjectName("FilterPane")
+        filters = QVBoxLayout(self.filter_pane)
+        filters.setContentsMargins(0, 0, 0, 0)
+        filters.setSpacing(6)
+
+        date_row = QHBoxLayout()
+        date_row.addWidget(QLabel("录像日期"))
+        date_row.addStretch()
+        today_btn = QPushButton(icon("calendar"), "今天")
+        today_btn.clicked.connect(lambda: self.calendar.setSelectedDate(QDate.currentDate()))
+        date_row.addWidget(today_btn)
+        filters.addLayout(date_row)
+
+        self.calendar = RecordingCalendar()
+        self.calendar.setFirstDayOfWeek(Qt.DayOfWeek.Sunday)
+        self.calendar.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+        self.calendar.setGridVisible(True)
+        self.calendar.setMaximumDate(QDate.currentDate())
+        self.calendar.selectionChanged.connect(self._schedule_search)
+        self.calendar.currentPageChanged.connect(lambda *_: self._month_timer.start())
+        filters.addWidget(self.calendar)
+        self.calendar_status = QLabel("蓝点表示当天有录像")
+        self.calendar_status.setWordWrap(True)
+        self.calendar_status.setProperty("muted", True)
+        filters.addWidget(self.calendar_status)
+
+        time_row = QHBoxLayout()
+        self.query_start_time = QTimeEdit(QTime(0, 0))
+        self.query_end_time = QTimeEdit(QTime(23, 59, 59))
+        for label, editor in (("从", self.query_start_time), ("至", self.query_end_time)):
+            editor.setDisplayFormat("HH:mm:ss")
+            editor.setKeyboardTracking(False)
+            editor.timeChanged.connect(self._schedule_search)
+            time_row.addWidget(QLabel(label))
+            time_row.addWidget(editor)
+        filters.addLayout(time_row)
+
+        self.search_btn = QPushButton(icon("reload"), "刷新录像")
+        self.search_btn.clicked.connect(lambda: self._schedule_search(force=True))
+        filters.addWidget(self.search_btn)
+        filters.addStretch(1)
+
+        left_pane = QWidget()
+        left_layout = QVBoxLayout(left_pane)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+
+        self.camera_title = QLabel("录像回放")
+        self.camera_title.setStyleSheet("font-weight: 600; padding: 4px 6px;")
+        camera_row = QHBoxLayout()
+        self.back_live_btn = QPushButton(icon("video-camera"), "返回实时")
+        self.back_live_btn.setToolTip("返回实时监控")
+        self.back_live_btn.clicked.connect(self.live_requested)
+        camera_row.addWidget(self.back_live_btn)
+        camera_row.addWidget(self.camera_title, 1)
+        self.choose_channels_btn = QPushButton("选择回放通道…")
+        self.choose_channels_btn.clicked.connect(self.choose_channels)
+        camera_row.addWidget(self.choose_channels_btn)
+        self.connect_device_btn = QPushButton(icon("link"), "连接设备")
+        self.connect_device_btn.clicked.connect(self.connect_device)
+        self.connect_device_btn.hide()
+        self.return_grid_btn = QPushButton("返回分屏")
+        self.return_grid_btn.setToolTip("双击画面或按 Esc 返回分屏")
+        self.return_grid_btn.clicked.connect(self.exit_zoom)
+        camera_row.addWidget(self.connect_device_btn)
+        camera_row.addWidget(self.return_grid_btn)
+        left_layout.addLayout(camera_row)
+
+        video_area = QWidget()
+        video_area.setMinimumHeight(220)
+        self.video_grid_layout = QGridLayout(video_area)
+        self.video_grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.video_grid_layout.setSpacing(4)
+        self._primary_tile = PlaybackTile(video_area)
+        self.video_stage = self._primary_tile.stage
+        self.video_placeholder = self._primary_tile.placeholder
+        self.video_surface = self._primary_tile.surface
+        self._primary_tile.double_clicked.connect(self._on_primary_double_clicked)
+        self._secondary_tiles = [PlaybackTile(video_area) for _ in range(self.MAX_CHANNELS - 1)]
+        for tile in self._secondary_tiles:
+            tile.double_clicked.connect(lambda slot=tile: self._focus_tile(slot))
+        left_layout.addWidget(video_area, 1)
+
+        timeline_head = QHBoxLayout()
+        timeline_head.addWidget(QLabel("24 小时录像时间轴"))
+        timeline_head.addStretch()
+        self.seek_time = QTimeEdit(QTime(0, 0))
+        self.seek_time.setAccessibleName("回放定位时间")
+        self.seek_time.setDisplayFormat("HH:mm:ss")
+        self.seek_time.setKeyboardTracking(False)
+        self.seek_time.setEnabled(False)
+        self.seek_time.timeChanged.connect(lambda t: self._on_timeline_seek(self._combine_selected_date(t)))
+        timeline_head.addWidget(self.seek_time)
+        left_layout.addLayout(timeline_head)
+
+        self.timeline = TimelineWidget()
+        self.timeline.seek_requested.connect(self._on_timeline_seek)
+        left_layout.addWidget(self.timeline)
+
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("ToolbarCard")
+        c_layout = QHBoxLayout(ctrl_card)
+        c_layout.setContentsMargins(8, 5, 8, 5)
+        c_layout.setSpacing(4)
+
+        self.back_btn = QPushButton(icon("backward"), "−30 秒")
+        self.back_btn.clicked.connect(lambda: self._skip_seconds(-30))
+        self.forward_btn = QPushButton(icon("forward"), "+30 秒")
+        self.forward_btn.clicked.connect(lambda: self._skip_seconds(30))
+        self.pause_btn = QPushButton(icon("pause"), "暂停")
+        self.pause_btn.clicked.connect(self._on_pause_clicked)
+        self.stop_btn = QPushButton(icon("stop"), "停止")
+        self.stop_btn.clicked.connect(self._on_stop_clicked)
+        self.cap_btn = QPushButton(icon("camera"), "抓图")
+        self.cap_btn.clicked.connect(self._on_capture_playback)
+        for btn in (self.back_btn, self.pause_btn, self.stop_btn, self.forward_btn):
+            c_layout.addWidget(btn)
+
+        self.speed_buttons = {}
+        for speed in (1, 2, 4, 8):
+            button = QPushButton(f"{speed}×")
+            button.setStyleSheet("padding-left: 7px; padding-right: 7px;")
+            button.clicked.connect(lambda _=False, value=speed: self._set_speed(value))
+            self.speed_buttons[speed] = button
+            c_layout.addWidget(button)
+
+        c_layout.addStretch()
+        c_layout.addWidget(self.cap_btn)
+        self.play_fullscreen_btn = QPushButton(icon("fullscreen"), "全屏")
+        self.play_fullscreen_btn.setToolTip("F11 全屏，Esc 退出")
+        self.play_fullscreen_btn.clicked.connect(self.fullscreen_requested)
+        c_layout.addWidget(self.play_fullscreen_btn)
+        left_layout.addWidget(ctrl_card)
+
+        status_row = QHBoxLayout()
+        self.osd_label = QLabel("选择通道与日期后自动播放")
+        self.osd_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status_row.addWidget(self.osd_label, 1)
+        self.export_btn = QPushButton(icon("download"), "导出回放")
+        self.export_btn.setProperty("accent", True)
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(self._on_export_clicked)
+        status_row.addWidget(self.export_btn)
+        self.details_btn = QPushButton(icon("ordered-list"), "录像片段")
+        self.details_btn.setCheckable(True)
+        status_row.addWidget(self.details_btn)
+        left_layout.addLayout(status_row)
+        splitter.addWidget(left_pane)
+        self._set_transport_enabled(False)
+
+        self.details_pane = right_pane = QWidget()
+        right_pane.setMinimumWidth(300)
+        right_pane.setMaximumWidth(400)
+        self.details_btn.toggled.connect(self._on_details_toggled)
+        r_layout = QVBoxLayout(right_pane)
+        r_layout.setContentsMargins(0, 0, 0, 0)
+        r_layout.setSpacing(8)
+
+        seg_header = QHBoxLayout()
+        self.seg_count_label = QLabel("录像片段列表（双击片段可直接回放）")
+        self.seg_count_label.setStyleSheet("font-weight: 600;")
+        seg_header.addWidget(self.seg_count_label)
+        seg_header.addStretch(1)
+        r_layout.addLayout(seg_header)
+
+        self.seg_table = QTableWidget(0, 3)
+        self.seg_table.setHorizontalHeaderLabels(["开始时间", "结束时间", "大小"])
+        self.seg_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.seg_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.seg_table.setAlternatingRowColors(True)
+        self.seg_table.verticalHeader().setVisible(False)
+        self.seg_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.seg_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.seg_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.seg_table.itemDoubleClicked.connect(self._on_segment_double_clicked)
+        r_layout.addWidget(self.seg_table, 1)
+
+        splitter.addWidget(right_pane)
+        splitter.setStretchFactor(1, 1)
+        right_pane.hide()
+
+        root.addWidget(splitter, 1)
+
+    def set_directories(self, export_dir: Path, capture_dir: Path) -> None:
+        self.export_dir = export_dir
+        self.capture_dir = capture_dir
+
+    def set_active(self, active: bool, *, camera: tuple[str, int | None] | None = None) -> None:
+        changed = active != self._active
+        self._active = active
+        if not active:
+            if changed:
+                self._restore = None
+                self._user_stopped = False
+                self._day_timer.stop()
+                self._month_timer.stop()
+                self._desired_query = None
+                self._desired_month = None
+                self._pending_day_cache = None
+                self.stop_playback()
+            return
+        if camera:
+            self.select_camera(*camera)
+        if changed:
+            self._schedule_search()
+
+    def shutdown(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._active = False
+        self._day_timer.stop()
+        self._month_timer.stop()
+        self.stop_playback()
+        self._executor.shutdown(wait=True)
+        self._tile_pool.shutdown(wait=True)
+        self._search_pool.shutdown(wait=True, cancel_futures=True)
+
+    @property
+    def _play_handle(self) -> int:
+        return self._primary_tile.handle
+
+    def _submit_playback(self, action, completed=None) -> None:
+        def run() -> None:
+            try:
+                result = action()
+            except Exception as exc:
+                self._playback_finished.emit(completed, None, exc)
+            else:
+                if completed is not None:
+                    self._playback_finished.emit(completed, result, None)
+
+        self._executor.submit(run)
+
+    def _on_playback_finished(self, completed, result, error) -> None:
+        if not self._closing:
+            if completed is not None:
+                completed(result, error)
+            elif error is not None:
+                self.log_emitted.emit("WARN", f"停止录像回放失败：{error}")
+
+    def exit_zoom(self) -> bool:
+        if not self._single_view:
+            return False
+        self._set_single_view(False)
+        if self._primary_tile not in self._streams:
+            self._schedule_search(force=True)
+        return True
+
+    def _set_single_view(self, single: bool) -> None:
+        if self._single_view != single:
+            self._single_view = single
+            self._layout_playback_grid()
+
+    def _on_primary_double_clicked(self) -> None:
+        if len(self._camera_entries()) > 1:
+            if not self.exit_zoom():
+                self._set_single_view(True)
+
+    def _focus_tile(self, tile: PlaybackTile) -> None:
+        if tile.channel is not None and self._selected_device is not None:
+            snapshot = self._snapshot()
+            self._selected_channel = tile.channel
+            self._single_view = True
+            self._schedule_search(force=True)
+            if snapshot and (camera := self._camera_key()):
+                snapshot.camera = camera
+                self._restore = snapshot
+
+    def _available_cameras(self) -> tuple[tuple[int, str, str, bool], ...]:
+        model = self._camera_models.get(self._selected_device) if self._selected_device else None
+        return model[1] if model else ()
+
+    def _camera_entries(self) -> tuple[tuple[int, str, str, bool], ...]:
+        return tuple(item for item in self._available_cameras() if item[0] in self._playback_channels)
+
+    def choose_channels(self) -> None:
+        device_id = self._selected_device
+        entries = self._available_cameras()
+        if device_id is None or not entries:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("选择回放通道")
+        dialog.resize(470, 485)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.addWidget(QLabel(f"勾选要回放的通道，最多 {self.MAX_CHANNELS} 路"))
+        header.addStretch()
+        count_label = QLabel()
+        header.addWidget(count_label)
+        layout.addLayout(header)
+        cameras = QListWidget()
+        cameras.setAccessibleName("回放通道")
+        cameras.setMouseTracking(True)
+        cameras.setUniformItemSizes(True)
+        cameras.setItemDelegate(PlaybackChannelDelegate(cameras))
+        for channel, name, detail, _ in entries:
+            item = QListWidgetItem(f"{name} · {detail}", cameras)
+            item.setData(Qt.ItemDataRole.UserRole, channel)
+            item.setCheckState(Qt.CheckState.Checked if channel in self._playback_channels else Qt.CheckState.Unchecked)
+            item.setToolTip(item.text())
+        layout.addWidget(cameras)
+        buttons = QDialogButtonBox()
+        apply_button = buttons.addButton("开始回放", QDialogButtonBox.ButtonRole.AcceptRole)
+        apply_button.setProperty("accent", True)
+        apply_button.setStyleSheet("QPushButton:disabled { background: #181d25; color: #8492a4; border-color: #303b4a; }")
+        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def selected_channels() -> tuple[int, ...]:
+            items = (cameras.item(index) for index in range(cameras.count()))
+            return tuple(item.data(Qt.ItemDataRole.UserRole) for item in items if item.checkState() == Qt.CheckState.Checked)
+
+        def update_count() -> None:
+            count = len(selected_channels())
+            over_limit = count > self.MAX_CHANNELS
+            count_label.setText(f"已选 {count} / {self.MAX_CHANNELS}" + (" · 超出上限" if over_limit else ""))
+            background, foreground = ("#55282c", "#ffd1cd") if over_limit else ("#193558", "#c9e0ff")
+            count_label.setStyleSheet(
+                f"background: {background}; color: {foreground}; border-radius: 6px; padding: 5px 9px; font-weight: 600;"
+            )
+            apply_button.setEnabled(1 <= count <= self.MAX_CHANNELS)
+
+        cameras.itemChanged.connect(update_count)
+        update_count()
+        if dialog.exec() and device_id == self._selected_device:
+            self.select_channels(device_id, selected_channels())
+        dialog.deleteLater()
+
+    def select_channels(self, device_id: str, channels: tuple[int, ...]) -> None:
+        channels = tuple(dict.fromkeys(channels))
+        if device_id not in self._devices or len(channels) > self.MAX_CHANNELS:
+            return
+        self._selected_device = device_id
+        self._playback_channels = channels
+        self._selected_channel = channels[0] if channels else None
+        self._single_view = False
+        self._normalize_selection()
+        self._schedule_search(force=True)
+
+    def _layout_playback_grid(self) -> None:
+        visible = self._camera_entries()
+        key = (
+            self._single_view, self._selected_device,
+            tuple(item[0] for item in visible), self._selected_channel,
+        )
+        if key == self._grid_key:
+            names = {item[0]: item[1] for item in visible}
+            self._primary_tile.caption.setText(names.get(self._selected_channel, ""))
+            for tile in self._secondary_tiles:
+                if tile.channel is not None:
+                    tile.caption.setText(names.get(tile.channel, ""))
+            return
+        self._grid_key = key
+        self._stop_secondary_playback()
+        layout = self.video_grid_layout
+        while layout.count():
+            layout.takeAt(0)
+
+        self.return_grid_btn.setVisible(self._single_view and len(visible) > 1)
+
+        primary = self._primary_tile
+        current = next(
+            (item for item in visible if item[0] == self._selected_channel),
+            visible[0] if visible else None,
+        )
+        primary.caption.setVisible(not self._single_view and current is not None)
+        primary.caption.setText(current[1] if current else "")
+        for tile in self._secondary_tiles:
+            tile.channel = None
+            tile.hide()
+        count = 1 if self._single_view else max(1, len(visible))
+        columns = 3 if count > 4 else min(count, 2)
+        rows = (count + columns - 1) // columns
+        for index in range(3):
+            layout.setRowStretch(index, int(index < rows))
+            layout.setColumnStretch(index, int(index < columns))
+        if count == 1:
+            layout.addWidget(primary, 0, 0)
+            return
+
+        extra = iter(self._secondary_tiles)
+        for index, item in enumerate(visible):
+            tile = primary if item is current else next(extra)
+            if tile is not primary:
+                tile.channel = item[0]
+                tile.caption.setText(item[1])
+                tile.placeholder.setText("双击查看")
+            row, column = divmod(index, columns)
+            layout.addWidget(tile, row, column)
+            tile.show()
+        self._queue_secondary_playback()
+
+    def _queue_secondary_playback(self, *, start: datetime | None = None) -> None:
+        if self._active and self._play_handle >= 0 and any(
+            tile.channel is not None for tile in self._secondary_tiles
+        ):
+            self._next_tile = 0
+            self._tile_start_time = start or self._current_time or self._active_play_start
+            self._tile_timer.start()
+
+    def _start_next_tile(self) -> None:
+        if self._active_play_start is None or self._single_view or not self._active:
+            return
+        if self._control_pending is not None:
+            self._tile_timer.start()
+            return
+        tiles = [tile for tile in self._secondary_tiles if tile.channel is not None]
+        if self._next_tile >= len(tiles):
+            return
+        tile = tiles[self._next_tile]
+        self._next_tile += 1
+        if tile not in self._streams and tile.retry_due is None:
+            self._start_tile(tile, start=self._tile_start_time)
+        if self._next_tile < len(tiles):
+            self._tile_timer.start()
+
+    def _start_tile(self, tile: PlaybackTile, *, start: datetime | None = None) -> bool:
+        camera = self._camera_key()
+        start = start or self._current_time or self._active_play_start
+        end = self._desired_query[-1] if self._desired_query else self._active_play_end
+        if not camera or tile.channel not in self._playback_channels or not start or not end or start >= end:
+            return False
+        if tile.channel in self._unavailable_day_channels:
+            tile.placeholder.setText(self._unavailable_day_channels[tile.channel])
+            return False
+        self._start_stream(tile, (camera[0], camera[1], tile.channel), start, end)
+        return True
+
+    def _start_stream(
+        self, tile: PlaybackTile, camera: tuple[str, int, int], start: datetime, end: datetime,
+    ) -> None:
+        tile.stage.setCurrentWidget(tile.placeholder)
+        tile.placeholder.setText("正在定位回放…")
+        request = _PlaybackStream(camera)
+        self._streams[tile] = request
+
+        def start_stream(hwnd: int, speed: int, paused: bool) -> None:
+            if request.cancelled.is_set():
+                return
+            _, user_id, channel = request.camera
+            request.handle = self.sdk.start_playback_by_time(user_id, channel, start, end, hwnd)
+            if request.cancelled.is_set():
+                return
+            for _ in range(speed.bit_length() - 1):
+                self.sdk.playback_control(request.handle, NET_DVR_PLAYFAST)
+            if paused:
+                self.sdk.playback_control(request.handle, NET_DVR_PLAYPAUSE)
+
+        def started(_result, error) -> None:
+            if self._streams.get(tile) is not request:
+                return
+            camera_now = self._camera_key()
+            if camera_now is None or camera_now[:2] != request.camera[:2]:
+                self._stop_tile(tile)
+                return
+            if error is not None:
+                if tile is self._primary_tile:
+                    resume = self._resume
+                    self.stop_playback()
+                    if resume:
+                        self._schedule_resume(resume, str(error))
+                    else:
+                        self.video_placeholder.setText("回放启动失败")
+                        self.osd_label.setText(f"回放失败 · {error}")
+                        self.log_emitted.emit("ERROR", f"回放启动失败：{error}")
+                elif tile.retry_attempts:
+                    self._retry_tile(tile, str(error))
+                else:
+                    self._stop_tile(tile, "当前时段无法回放")
+                return
+            tile.handle = request.handle
+            tile.healthy_since = time.monotonic()
+            if tile is self._primary_tile:
+                self._set_play_time(start)
+                self._set_transport_enabled(True)
+                self._update_pause_button()
+                self._osd_timer.start()
+                self._queue_secondary_playback(start=start)
+                if self._resume:
+                    self.log_emitted.emit("INFO", f"已重新启动回放 · 录像时间 {start:%Y-%m-%d %H:%M:%S}")
+
+        def prepare(_result=None, _error=None) -> None:
+            if self._closing or self._streams.get(tile) is not request:
+                return
+            if self._control_pending is not None:
+                QTimer.singleShot(25, self, prepare)
+                return
+            tile.stage.setCurrentWidget(tile.surface)
+            try:
+                hwnd = tile.surface.decoder_hwnd()
+            except Exception as exc:
+                started(None, exc)
+                return
+            speed, paused = self._speed, self._is_paused
+            self._submit_playback(lambda: start_stream(hwnd, speed, paused), started)
+
+        # Reach the worker queue before exposing a surface that an old stream may still use.
+        self._submit_playback(lambda: None, prepare)
+
+    def _stop_tile(self, tile: PlaybackTile, text: str = "双击查看") -> None:
+        self._stop_tiles((tile,), text)
+
+    def _stop_tiles(self, tiles, text: str = "双击查看") -> None:
+        requests = []
+        for tile in tiles:
+            request = self._streams.pop(tile, None)
+            tile.handle = -1
+            if request is not None:
+                request.cancelled.set()
+                requests.append(request)
+            tile.stage.setCurrentWidget(tile.placeholder)
+            tile.placeholder.setText(text)
+
+        def stop_stream(request):
+            try:
+                if request.handle >= 0:
+                    self.sdk.stop_playback(request.handle)
+            except Exception as exc:
+                self.log_emitted.emit("WARN", f"停止回放失败：{exc}")
+
+        # The coordinator must drain every stop before the next HWND preparation.
+        if requests:
+            self._submit_playback(lambda: self._run_tiles(stop_stream, requests))
+
+    def _run_tiles(self, action, items):
+        if len(items) < 2:
+            return [action(item) for item in items]
+        return list(self._tile_pool.map(action, items))
+
+    def _stop_secondary_playback(self, *, include_primary: bool = False) -> None:
+        self._tile_timer.stop()
+        self._tile_start_time = None
+        for tile in self._secondary_tiles:
+            tile.retry_due = None
+            tile.retry_attempts = 0
+        tiles = [*self._secondary_tiles]
+        if include_primary:
+            tiles.insert(0, self._primary_tile)
+        self._stop_tiles(tiles)
+
+    def set_fullscreen(self, fullscreen: bool) -> None:
+        self.details_pane.setVisible(not fullscreen and self.details_btn.isChecked())
+        self.details_btn.setVisible(not fullscreen)
+        self.play_fullscreen_btn.setText("退出全屏" if fullscreen else "全屏")
+        self.play_fullscreen_btn.setIcon(icon("fullscreen-exit" if fullscreen else "fullscreen"))
+
+    def _snapshot(self) -> _PlaybackResume | None:
+        if self._resume and self._resume_timer.isActive():
+            return self._resume
+        camera = self._camera_key()
+        if camera and self._current_time and self._active_play_end and self._primary_tile in self._streams:
+            return _PlaybackResume(camera, self._current_time, self._active_play_end,
+                                   self._speed, self._is_paused)
+        return None
+
+    def refresh_devices(self, devices: list[DeviceConfig]) -> None:
+        self._devices = {dev.id: dev for dev in devices if dev.enabled}
+        device_ids = tuple(self._devices)
+        models = {}
+        for dev in self._devices.values():
+            session = self.device_manager.get_session(dev.id)
+            if session.status == "online" and session.user_id >= 0:
+                cameras = tuple(
+                    (ch.channel_no, dev.channel_label(ch),
+                     f"通道 {ch.display_index}" + ("" if ch.online else " · 离线"), ch.online)
+                    for ch in session.channels
+                )
+                models[dev.id] = (session.user_id, cameras)
+        if models == self._camera_models and device_ids == self._device_ids:
+            return
+        old = self._camera_key()
+        if old and models.get(old[0], (None,))[0] != old[1]:
+            self._restore = self._snapshot() or self._restore
+        self._camera_models = models
+        self._device_ids = device_ids
+        self._normalize_selection()
+        if self._restore and (self._selected_device, self._selected_channel) != self._restore.camera[::2]:
+            self._restore = None
+        self._layout_playback_grid()
+        if self._active:
+            self._schedule_search(refresh=True)
+
+    def _normalize_selection(self) -> None:
+        if self._selected_device not in self._devices:
+            self._selected_device = None
+            self._playback_channels = ()
+        if self._selected_device in self._camera_models:
+            available = {channel for channel, *_ in self._available_cameras()}
+            self._playback_channels = tuple(channel for channel in self._playback_channels if channel in available)
+        if self._selected_channel not in self._playback_channels:
+            self._selected_channel = next(iter(self._playback_channels), None)
+
+    def select_camera(self, device_id: str, channel_no: int | None = None) -> None:
+        channels = () if channel_no is None else (channel_no,)
+        if self._selected_device != device_id or channels != self._playback_channels:
+            self.select_channels(device_id, channels)
+
+    def select_device_channel(self, device_id: str, channel_no: int) -> None:
+        self.select_camera(device_id, channel_no)
+
+    def connect_device(self) -> None:
+        device = self._devices.get(self._selected_device) if self._selected_device else None
+        if device is not None:
+            self.device_manager.connect_device(device)
+
+    def _selected_device_channel(self) -> tuple[str, int, str, str] | None:
+        dev_id = self._selected_device
+        model = self._camera_models.get(dev_id) if dev_id else None
+        if model is None or self._selected_channel is None:
+            return None
+        label = next((label for channel, label, *_ in model[1] if channel == self._selected_channel), None)
+        if label is None:
+            return None
+        return dev_id, self._selected_channel, self._devices[dev_id].name, label
+
+    def _combine_selected_date(self, t: QTime) -> datetime:
+        return datetime.combine(self.calendar.selectedDate().toPython(), t.toPython())
+
+    def _camera_key(self) -> tuple[str, int, int] | None:
+        selection = self._selected_device_channel()
+        if self._active and selection:
+            dev_id, number, *_ = selection
+            return dev_id, self._camera_models[dev_id][0], number
+        return None
+
+    def _schedule_search(self, *_args, force: bool = False, try_next_channel: bool = False, refresh: bool = False) -> None:
+        if not refresh and not try_next_channel:
+            self._restore = None
+            self._user_stopped = False
+        camera = self._camera_key()
+        start = self._combine_selected_date(self.query_start_time.time())
+        end = self._combine_selected_date(self.query_end_time.time())
+        desired = (*camera, start, end) if camera and start < end else None
+        self.search_btn.setEnabled(camera is not None)
+        self.export_btn.setEnabled(camera is not None)
+        self.choose_channels_btn.setEnabled(bool(self._available_cameras()))
+        selection = self._selected_device_channel()
+        if selection:
+            _, _, device_name, channel_name = selection
+            count = len(self._playback_channels)
+            suffix = f"（{count} 路）" if count > 1 else ""
+            self.camera_title.setText(f"{device_name}  ·  {channel_name}{suffix}")
+        else:
+            self.camera_title.setText("录像回放")
+        if self._desired_month and self._desired_month[:3] != camera:
+            self._desired_month = None
+            self.calendar.set_recorded_dates(set())
+        if desired != self._desired_query or force:
+            if not try_next_channel:
+                self._unavailable_day_channels.clear()
+            self._desired_query = desired
+            self._result_query = None
+            self.stop_playback()
+            self._populate_segments([])
+            self._pending_day_cache = None
+            if desired:
+                cached = None if force else self._day_cache.get(desired)
+                if (cached is not None and time.monotonic() - cached[0] < self.DAY_CACHE_TTL
+                        and "day" not in self._inflight):
+                    # Reuse a very recent search so switching back to playback is instant.
+                    self._pending_day_cache = cached[1]
+                else:
+                    self.osd_label.setText("正在查询录像…")
+                self._day_timer.start()
+        if desired is None:
+            self._pending_day_cache = None
+            self._day_timer.stop()
+            self.timeline.set_data(start.date(), [])
+            self._show_idle_state(camera is not None)
+        else:
+            self.connect_device_btn.hide()
+            if self._play_handle < 0 and not self._resume_timer.isActive():
+                self.video_placeholder.setText("正在查询录像…")
+        self._layout_playback_grid()
+        self._month_timer.start()
+
+    def _show_idle_state(self, camera_selected: bool) -> None:
+        dev = self._devices.get(self._selected_device) if self._selected_device else None
+        session = self.device_manager.get_session(dev.id) if dev else None
+        can_connect = session is not None and session.status in ("offline", "error")
+        self.connect_device_btn.setVisible(can_connect)
+        if camera_selected:
+            message = "结束时间须晚于开始时间"
+        elif not self._devices:
+            message = "请先在左侧添加或启用设备"
+        elif self._selected_device is None:
+            message = "请选择已启用的设备与通道"
+        elif session.status == "connecting":
+            message = f"正在连接 {dev.name}…"
+        elif session.status == "error":
+            message = f"{dev.name} 连接失败 · {session.error_message}"
+        elif session.status == "offline":
+            message = f"{dev.name} 未连接"
+        else:
+            message = "请点击「选择回放通道」或双击左侧通道"
+        self.osd_label.setText(message)
+        self.video_placeholder.setText(message)
+
+    def _submit_search(self, kind: str, key: tuple) -> None:
+        if self._closing or kind in self._inflight:
+            return
+        self._inflight[kind] = key
+        _, user_id, channel, start, end = key
+
+        def run() -> None:
+            try:
+                found = self.sdk.find_recordings(user_id, channel, start, end)
+                if kind == "month":
+                    # The calendar only needs dates; build them on the worker and avoid
+                    # transferring and sorting a potentially large month result set.
+                    days = set()
+                    for segment in found:
+                        first = max(segment.start_time, start).date()
+                        last = min(segment.stop_time, end).date()
+                        days.update(first + timedelta(days=n) for n in range((last - first).days + 1))
+                    self._search_finished.emit(kind, key, days, "")
+                    return
+                result = sorted(found, key=lambda segment: segment.start_time)
+                self._search_finished.emit(kind, key, result, "")
+            except Exception as exc:
+                self._search_finished.emit(kind, key, None, str(exc))
+
+        self._search_pool.submit(run)
+
+    def _start_day_query(self) -> None:
+        self._day_timer.stop()
+        if not self._desired_query:
+            self._pending_day_cache = None
+            return
+        if "day" in self._inflight:
+            # A search for an earlier query is still running; its completion
+            # re-enters here and then consumes the cached result.
+            return
+        cached, self._pending_day_cache = self._pending_day_cache, None
+        if cached is not None:
+            self._on_search_finished("day", self._desired_query, cached, "")
+            return
+        self._submit_search("day", self._desired_query)
+
+    def _request_month(self) -> None:
+        camera = self._camera_key()
+        if camera is None:
+            self._desired_month = None
+            self.calendar.set_recorded_dates(set())
+            self.calendar_status.setText("蓝点表示当天有录像")
+            return
+        first = date(self.calendar.yearShown(), self.calendar.monthShown(), 1)
+        next_month = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+        start = datetime.combine(first, dt_time())
+        end = datetime.combine(next_month - timedelta(days=1), dt_time(23, 59, 59))
+        self._desired_month = (*camera, start, end)
+        cached = self._month_cache.get(self._desired_month)
+        if cached and time.monotonic() - cached[0] < 120:
+            self._show_month_dates(cached[1])
+            return
+        self.calendar_status.setText("正在查找本月有录像的日期…")
+        if "day" in self._inflight:
+            # Let the day query finish first: it gates first-frame latency, while
+            # the month scan only decorates the calendar.
+            self._month_timer.start(250)
+            return
+        self._show_month_dates(set())
+        self._submit_search("month", self._desired_month)
+
+    def _show_month_dates(self, days: set[date]) -> None:
+        dates = set(days)
+        if self._segments and self._result_query and self._result_query[:3] == self._camera_key():
+            dates.add(self.calendar.selectedDate().toPython())
+        self.calendar.set_recorded_dates(dates)
+        self.calendar_status.setText("蓝点表示当天有录像")
+
+    def _on_search_finished(self, kind: str, key: tuple, result: object, error: str) -> None:
+        self._inflight.pop(kind, None)
+        if self._closing:
+            return
+        if kind == "month":
+            if error:
+                if key == self._desired_month:
+                    self.calendar_status.setText("整月标记不可用，可选日期查询")
+            else:
+                if isinstance(result, set):
+                    days = result
+                else:
+                    _, _, _, start, end = key
+                    days = set()
+                    for segment in result or []:
+                        first = max(segment.start_time, start).date()
+                        last = min(segment.stop_time, end).date()
+                        days.update(first + timedelta(days=n) for n in range((last - first).days + 1))
+                if len(self._month_cache) >= 64 and key not in self._month_cache:
+                    self._month_cache.pop(next(iter(self._month_cache)))
+                self._month_cache[key] = (time.monotonic(), days)
+                if key == self._desired_month:
+                    self._show_month_dates(days)
+            if key != self._desired_month:
+                self._request_month()
+            return
+
+        segments = list(result or [])
+        if kind == "day" and not error:
+            previous = self._day_cache.get(key)
+            if previous is None or previous[1] != segments:
+                if previous is None and len(self._day_cache) >= 32:
+                    self._day_cache.pop(next(iter(self._day_cache)))
+                self._day_cache[key] = (time.monotonic(), segments)
+
+        if key != self._desired_query:
+            self._start_day_query()
+            return
+        self._pending_day_cache = None
+        _, _, channel, start, end = key
+        intervals = [seg for seg in segments if seg.stop_time > start and seg.start_time < end]
+        if (error or not intervals) and not self._single_view and not self._restore and not self._user_stopped:
+            self._unavailable_day_channels[channel] = "录像查询失败" if error else "所选时段没有录像"
+            next_channel = next(
+                (number for number in self._playback_channels if number not in self._unavailable_day_channels), None,
+            )
+            if next_channel is not None:
+                if error:
+                    self.log_emitted.emit("WARN", f"通道 {channel} 查询录像失败：{error}")
+                self._selected_channel = next_channel
+                self._schedule_search(try_next_channel=True)
+                return
+        if error:
+            self.seg_count_label.setText("查询失败")
+            self.video_placeholder.setText("录像查询失败")
+            self.osd_label.setText(f"查询失败 · {error}")
+            self.log_emitted.emit("ERROR", f"查询录像失败：{error}")
+            return
+        self._result_query = key
+        self._populate_segments(intervals)
+        if intervals:
+            days = self._month_cache.get(self._desired_month, (0, set()))[1]
+            self._show_month_dates(days)
+            last_recording_end = max(segment.stop_time for segment in intervals)
+            if self._user_stopped:
+                self.osd_label.setText("回放已停止")
+                self.video_placeholder.setText("回放已停止")
+                return
+            restore, self._restore = self._restore, None
+            if restore and restore.camera[::2] == key[:3:2]:
+                stop = min(end, restore.end, last_recording_end)
+                target = next((max(restore.position, s.start_time) for s in intervals
+                               if max(restore.position, s.start_time) < min(stop, s.stop_time)), None)
+                if target is None:
+                    self.video_placeholder.setText("当前位置之后没有可用录像")
+                    self.osd_label.setText("请在时间轴选择其他时刻")
+                    return
+                self._start_playback_range(target, stop, speed=restore.speed, paused=restore.paused)
+            else:
+                self._start_playback_range(max(start, intervals[0].start_time), min(end, last_recording_end))
+        else:
+            self.osd_label.setText("所选时段没有录像")
+            self.video_placeholder.setText("所选时段没有录像")
+
+    def _populate_segments(self, segments: list[RecordSegment]) -> None:
+        self._segments = segments
+        self._segments_dirty = True
+        self.timeline.set_data(self.calendar.selectedDate().toPython(), segments)
+        self.seek_time.setEnabled(bool(segments))
+        if self._play_handle < 0:
+            self.pause_btn.setText("播放")
+            self.pause_btn.setIcon(icon("play-circle"))
+            self.pause_btn.setEnabled(bool(segments))
+        self.seg_count_label.setText(f"共找到 {len(segments)} 条录像片段（双击直接回放）")
+        if self.details_btn.isChecked():
+            self._fill_segment_table()
+
+    def _on_details_toggled(self, checked: bool) -> None:
+        self.details_pane.setVisible(checked)
+        if checked and self._segments_dirty:
+            self._fill_segment_table()
+
+    def _fill_segment_table(self) -> None:
+        segments = self._segments
+        self._segments_dirty = False
+        table = self.seg_table
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(segments))
+            for row, seg in enumerate(segments):
+                s_item = QTableWidgetItem(seg.start_time.strftime("%H:%M:%S"))
+                e_item = QTableWidgetItem(seg.stop_time.strftime("%H:%M:%S"))
+                mb = seg.file_size / (1024 * 1024)
+                sz_item = QTableWidgetItem(f"{mb:.1f} MB")
+                sz_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(row, 0, s_item)
+                table.setItem(row, 1, e_item)
+                table.setItem(row, 2, sz_item)
+        finally:
+            table.setUpdatesEnabled(True)
+
+    def _on_segment_double_clicked(self, item: QTableWidgetItem) -> None:
+        row = item.row()
+        if 0 <= row < len(self._segments):
+            seg = self._segments[row]
+            if self._result_query:
+                start, end = self._result_query[-2:]
+                self._start_playback_range(max(start, seg.start_time), min(end, seg.stop_time))
+
+    def _start_playback_range(
+        self, start_dt: datetime, stop_dt: datetime, *, resume: _PlaybackResume | None = None,
+        speed: int = 1, paused: bool = False,
+    ) -> bool:
+        camera = self._camera_key()
+        if self._closing or camera is None or stop_dt <= start_dt:
+            return False
+
+        self.stop_playback()
+        self._user_stopped = False
+        self._restore = None
+        self._active_play_start = start_dt
+        self._active_play_end = stop_dt
+        self._resume = resume
+        self._speed, self._is_paused = speed, paused
+        self._update_speed_buttons()
+        self._set_play_time(start_dt)
+        self.osd_label.setText(f"正在定位回放 · {start_dt:%H:%M:%S}")
+        self.pause_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self._start_stream(self._primary_tile, camera, start_dt, stop_dt)
+        return True
+
+    def _set_play_time(self, target: datetime) -> None:
+        self._current_time = target
+        self.timeline.set_cursor_time(target)
+        self.osd_label.setText(target.strftime("%Y-%m-%d  %H:%M:%S"))
+        if not self.seek_time.hasFocus():
+            self._update_seek_editor(target)
+
+    def _update_seek_editor(self, target: datetime) -> None:
+        self.seek_time.blockSignals(True)
+        self.seek_time.setTime(QTime(target.hour, target.minute, target.second))
+        self.seek_time.blockSignals(False)
+
+    def _on_timeline_seek(self, target_dt: datetime, *, backwards: bool = False) -> None:
+        if not self._segments or self._result_query is None:
+            return
+        start, end = self._result_query[-2:]
+        target_dt = min(max(target_dt, start), end - timedelta(seconds=1))
+        ranges = [(max(start, seg.start_time), min(end, seg.stop_time)) for seg in self._segments]
+        if not any(first <= target_dt < last for first, last in ranges):
+            candidates = [first for first, _ in ranges if first >= target_dt]
+            previous = [last - timedelta(seconds=1) for _, last in ranges if last <= target_dt]
+            if previous and (backwards or not candidates):
+                target_dt = max(previous)
+            elif candidates:
+                target_dt = min(candidates)
+
+        stop = max(last for _, last in ranges)
+        group_visible = not self._single_view and len(self._playback_channels) > 1
+        if (not group_visible and self._play_handle >= 0 and self._active_play_start <= target_dt < self._active_play_end):
+            self._seek_single_playback(target_dt, stop)
+        else:
+            self._start_playback_range(target_dt, stop, speed=self._speed, paused=self._is_paused)
+            self._update_seek_editor(target_dt)
+
+    def _seek_single_playback(self, target: datetime, end: datetime) -> None:
+        request = self._streams[self._primary_tile]
+        if self._seek_pending is not None:
+            self._seek_pending.set()
+        pending = self._seek_pending = threading.Event()
+        self._set_play_time(target)
+        self._update_seek_editor(target)
+        self.osd_label.setText(f"正在定位回放 · {target:%H:%M:%S}")
+
+        def seek() -> None:
+            if not pending.is_set() and not request.cancelled.is_set():
+                self.sdk.playback_seek_time(request.handle, target)
+
+        def finished(_result, error) -> None:
+            if self._seek_pending is not pending or self._streams.get(self._primary_tile) is not request:
+                return
+            self._seek_pending = None
+            if error is not None:
+                if not isinstance(error, NotImplementedError):
+                    self.log_emitted.emit("WARN", f"重新定位回放：{error}")
+                self._start_playback_range(target, end, speed=self._speed, paused=self._is_paused)
+            else:
+                self._resume = None
+                self._set_play_time(target)
+
+        self._submit_playback(seek, finished)
+
+    def _skip_seconds(self, seconds: int) -> None:
+        if self._current_time is not None:
+            self._on_timeline_seek(self._current_time + timedelta(seconds=seconds), backwards=seconds < 0)
+
+    def stop_by_user(self, device_id: str | None = None) -> None:
+        if device_id is not None and self._selected_device != device_id:
+            return
+        self._user_stopped = True
+        self._restore = None
+        self.stop_playback()
+
+    def _on_stop_clicked(self) -> None:
+        self.stop_by_user()
+        self.osd_label.setText("回放已停止")
+        self.video_placeholder.setText("回放已停止")
+
+    def _on_pause_clicked(self) -> None:
+        if not any(tile.handle >= 0 for tile in self._streams):
+            if self._segments and self._result_query:
+                self._on_timeline_seek(self._current_time or self._result_query[-2])
+            return
+        command = NET_DVR_PLAYRESTART if self._is_paused else NET_DVR_PLAYPAUSE
+        self._send_controls((command,))
+
+    def _update_pause_button(self) -> None:
+        self.pause_btn.setText("继续" if self._is_paused else "暂停")
+        self.pause_btn.setIcon(icon("play-circle" if self._is_paused else "pause"))
+
+    def _send_controls(self, commands: tuple[int, ...]) -> None:
+        if self._control_pending is not None:
+            return
+        streams = tuple(self._streams.items())
+        primary = next(((tile, stream) for tile, stream in streams if tile.handle >= 0), None)
+        if primary is None:
+            return
+        pending = self._control_pending = object()
+        _, anchor = primary
+
+        def control():
+            applied, failures = [], []
+            if anchor.cancelled.is_set():
+                return applied, failures
+            for command in commands:
+                try:
+                    self.sdk.playback_control(anchor.handle, command)
+                except Exception as exc:
+                    failures.append((*primary, exc))
+                    break
+                applied.append(command)
+
+            def apply_secondary(item):
+                tile, request = item
+                try:
+                    for command in applied:
+                        if request.cancelled.is_set():
+                            break
+                        self.sdk.playback_control(request.handle, command)
+                except Exception as exc:
+                    return tile, request, exc
+
+            secondary = [(tile, request) for tile, request in streams
+                         if request is not anchor and request.handle >= 0]
+            if applied:
+                failures.extend(filter(None, self._run_tiles(apply_secondary, secondary)))
+            return applied, failures
+
+        def finished(result, error) -> None:
+            if self._control_pending is not pending:
+                return
+            self._control_pending = None
+            if error is not None:
+                self.log_emitted.emit("WARN", f"回放控制失败：{error}")
+                return
+            applied, failures = result
+            for command in applied:
+                if command == NET_DVR_PLAYNORMAL:
+                    self._speed = 1
+                elif command == NET_DVR_PLAYFAST:
+                    self._speed *= 2
+                else:
+                    self._is_paused = command == NET_DVR_PLAYPAUSE
+            self._update_pause_button()
+            self._update_speed_buttons()
+            for tile, request, error in failures:
+                if self._streams.get(tile) is request:
+                    if request is anchor:
+                        self.osd_label.setText(f"回放控制失败 · {error}")
+                    else:
+                        self._stop_tile(tile, "回放控制失败")
+                    self.log_emitted.emit("WARN", f"回放控制失败：{error}")
+
+        self._submit_playback(control, finished)
+
+    def _set_speed(self, speed: int) -> None:
+        if speed != self._speed:
+            self._send_controls((NET_DVR_PLAYNORMAL,) + (NET_DVR_PLAYFAST,) * (speed.bit_length() - 1))
+
+    def _update_speed_buttons(self) -> None:
+        for speed, button in self.speed_buttons.items():
+            button.setProperty("accent", speed == self._speed)
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+    def _poll_osd_time(self) -> None:
+        if self._poll_pending or self._seek_pending is not None:
+            return
+        if self._control_pending is None:
+            now = time.monotonic()
+            for tile in self._secondary_tiles:
+                if tile.retry_due is not None and now >= tile.retry_due:
+                    tile.retry_due = None
+                    tile.retry_attempts += 1
+                    if not self._start_tile(tile):
+                        self._retry_tile(tile, "续播失败")
+        streams = [(tile, request) for tile, request in self._streams.items() if tile.handle >= 0]
+        if not streams:
+            self._finish_playback_if_idle()
+            return
+        self._poll_pending = True
+        primary = self._primary_tile
+
+        def read_status(item):
+            tile, request = item
+            if request.cancelled.is_set():
+                return None
+            try:
+                progress = self.sdk.playback_progress(request.handle)
+                position = self.sdk.playback_osd_time(request.handle) if tile is primary and 0 <= progress < 100 else None
+                return tile, request, progress, position, ""
+            except Exception as exc:
+                return tile, request, 200, None, str(exc)
+
+        def poll():
+            return [status for status in self._run_tiles(read_status, streams) if status is not None]
+
+        def finished(statuses, error) -> None:
+            self._poll_pending = False
+            if self._seek_pending is not None or error is not None:
+                return
+            for tile, request, progress, position, error in statuses:
+                if self._streams.get(tile) is not request:
+                    continue
+                if 0 <= progress < 100 and tile.healthy_since is not None and time.monotonic() - tile.healthy_since >= 10:
+                    tile.retry_attempts = 0
+                if progress < 0 or progress > 100:
+                    reason = error or f"SDK 回放状态 {progress}"
+                    if tile is self._primary_tile:
+                        self._on_playback_interrupted(reason)
+                        return
+                    self._retry_tile(tile, reason)
+                elif progress == 100:
+                    self._stop_tile(tile, "回放已结束")
+                    if tile is self._primary_tile:
+                        self.cap_btn.setEnabled(False)
+                        self.osd_label.setText("主画面回放已结束")
+                elif position is not None:
+                    self._set_play_time(position)
+                    if self._resume and position >= self._resume.position + timedelta(seconds=10):
+                        self._resume = None
+            self._finish_playback_if_idle()
+
+        self._submit_playback(poll, finished)
+
+    def _finish_playback_if_idle(self) -> None:
+        if (self._active_play_start is not None and not self._streams and not self._tile_timer.isActive()
+                and not any(tile.retry_due is not None for tile in self._secondary_tiles)):
+            self.stop_playback()
+            self.osd_label.setText("回放已结束")
+            self.video_placeholder.setText("回放已结束")
+
+    def _retry_tile(self, tile: PlaybackTile, reason: str) -> None:
+        self.log_emitted.emit("WARN", f"分屏回放中断 [{tile.caption.text()}]：{reason}")
+        if tile.retry_attempts >= len(self.RETRY_DELAYS):
+            self._stop_tile(tile, "回放中断，双击手动播放")
+            return
+        tile.retry_due = time.monotonic() + self.RETRY_DELAYS[tile.retry_attempts]
+        self._stop_tile(tile, "回放中断，正在准备续播…")
+
+    def _on_playback_interrupted(self, reason: str) -> None:
+        camera = self._camera_key()
+        start, end = self._active_play_start, self._active_play_end
+        position = self._current_time or start
+        if camera and start and end and position:
+            position = max(start, min(position, end - timedelta(seconds=1)))
+            attempts = self._resume.attempts if self._resume else 0
+            resume = _PlaybackResume(camera, position, end, self._speed, self._is_paused, attempts)
+            self.stop_playback()
+            self._schedule_resume(resume, reason)
+        else:
+            self.stop_playback()
+            self.osd_label.setText("设备回放中断")
+            self.video_placeholder.setText("设备回放中断")
+            self.log_emitted.emit("WARN", f"设备回放中断：{reason}")
+
+    def _schedule_resume(self, resume: _PlaybackResume, reason: str) -> None:
+        self._set_play_time(resume.position)
+        if resume.attempts < len(self.RETRY_DELAYS):
+            delay = self.RETRY_DELAYS[resume.attempts]
+            self._resume = resume
+            self._resume_timer.start(delay * 1000)
+            self.stop_btn.setEnabled(True)
+            message = f"回放中断，{delay} 秒后续播"
+        else:
+            message = "回放中断，点击播放可从中断处重试"
+        self.osd_label.setText(message)
+        self.video_placeholder.setText(message)
+        self.log_emitted.emit("WARN", f"{message} · 录像时间 {resume.position:%Y-%m-%d %H:%M:%S} · {reason}")
+
+    def _retry_playback(self) -> None:
+        resume = self._resume
+        if resume is None or self._camera_key() != resume.camera:
+            self.stop_playback()
+            return
+        resume.attempts += 1
+        if not self._start_playback_range(
+            resume.position, resume.end, resume=resume, speed=resume.speed, paused=resume.paused,
+        ):
+            self._schedule_resume(resume, "重新取流失败")
+        else:
+            self._update_seek_editor(resume.position)
+
+    def _on_capture_playback(self) -> None:
+        if self._play_handle < 0:
+            return
+        request = self._streams[self._primary_tile]
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        recorded = self._current_time.strftime("%Y%m%d_%H%M%S") if self._current_time else "unknown"
+        out_path = self.capture_dir / f"playback_CH{request.camera[2]}_{recorded}_{ts}.bmp"
+
+        def capture() -> bool:
+            if request.cancelled.is_set():
+                return False
+            self.sdk.capture_playback_bmp(request.handle, out_path)
+            return True
+
+        def finished(saved, error) -> None:
+            if error is not None:
+                self.log_emitted.emit("ERROR", f"回放抓图失败：{error}")
+            elif saved:
+                self.log_emitted.emit("INFO", f"回放抓图已保存：{out_path}")
+
+        self._submit_playback(capture, finished)
+
+    def stop_playback(self) -> None:
+        self._resume_timer.stop()
+        self._resume = None
+        self._osd_timer.stop()
+        if self._seek_pending is not None:
+            self._seek_pending.set()
+            self._seek_pending = None
+        self._control_pending = None
+        self._stop_secondary_playback(include_primary=True)
+        self._is_paused = False
+        self._current_time = None
+        self._active_play_start = None
+        self._active_play_end = None
+        self._speed = 1
+        self._set_transport_enabled(False)
+        self._update_speed_buttons()
+        self.pause_btn.setText("播放")
+        self.pause_btn.setIcon(icon("play-circle"))
+        self.timeline.set_cursor_time(None)
+
+    def _set_transport_enabled(self, playing: bool) -> None:
+        self.pause_btn.setEnabled(playing or bool(self._segments))
+        for btn in (self.stop_btn, self.back_btn, self.forward_btn, self.cap_btn, *self.speed_buttons.values()):
+            btn.setEnabled(playing)
+
+    def _export_range(self) -> tuple[datetime, datetime]:
+        row = self.seg_table.currentRow()
+        if self.details_pane.isVisible() and 0 <= row < len(self._segments):
+            segment = self._segments[row]
+            return segment.start_time, segment.stop_time
+        start = self._current_time or self._combine_selected_date(self.query_start_time.time())
+        end = start + timedelta(minutes=5)
+        for segment in self._segments:
+            if segment.start_time <= start < segment.stop_time:
+                end = min(end, segment.stop_time)
+                break
+        return start, end
+
+    def _on_export_clicked(self) -> None:
+        selection = self._selected_device_channel()
+        if selection is None:
+            return
+        dev_id, channel_no, device_name, channel_name = selection
+        session = self.device_manager.get_session(dev_id)
+        if session.status != "online" or session.user_id < 0:
+            return
+
+        start, end = self._export_range()
+        additional_channels = tuple(
+            (number, f"{device_name} · {label}")
+            for number, label, *_ in self._camera_entries() if number != channel_no
+        )
+        dialog = ExportDialog(
+            self.sdk, session.user_id, channel_no, f"{device_name} · {channel_name}",
+            start, end, self.export_dir, self, additional_channels=additional_channels,
+        )
+        dialog.log_emitted.connect(self.log_emitted)
+        dialog.exec()
+        if dialog.output_path is not None:
+            self.export_dir = dialog.output_path.parent
+            self.export_btn.setToolTip(f"上次保存位置：{dialog.output_path}")
+            message = f"已导出 {dialog.output_count} 路录像" if additional_channels else f"已导出 {dialog.output_path.name}"
+            self.osd_label.setText(message)
+        dialog.deleteLater()

@@ -1,0 +1,10 @@
+/.idea/
+/.venv/
+/AGENTS.md
+/[Dd]ata/
+/build/
+/dist/
+__pycache__/
+*.py[cod]
+
+/migrate_site_remarks.py
