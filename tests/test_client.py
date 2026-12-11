@@ -69,7 +69,7 @@ from app.ui.video_grid import SlotAssignment, VideoGridWidget
 from app.ui.video_surface import VideoSurface
 from app.ui.wall_dialog import WallEditor
 from app.ui.wall_window import WallWindow
-from main import data_directory, load_session
+from main import check_runtime, data_directory, load_session
 
 
 def simulate_remux(source, destination, **kwargs):
@@ -1921,6 +1921,30 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertEqual(legacy.config_path.read_bytes(), old_content)
                 portable.save(AppConfig(devices=[device]))
                 self.assertEqual(portable.load().devices, [device])
+
+    def test_release_self_test_accepts_bundled_ffmpeg_through_path_alias(self) -> None:
+        """CI starts the EXE through an 8.3 path such as C:\\Users\\RUNNER~1; resolve both sides."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "QuickReplay" / "_internal"
+            ffmpeg = bundle / "tools" / "ffmpeg.exe"
+            ffmpeg.parent.mkdir(parents=True)
+            ffmpeg.write_bytes(b"MZ")
+            alias = root / "QUICKR~1"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(bundle)],
+                           check=True, capture_output=True)
+            try:
+                completed = subprocess.CompletedProcess([], 0, "", "")
+                with (patch.object(sys, "frozen", True, create=True),
+                      patch.object(sys, "_MEIPASS", str(bundle), create=True),
+                      patch("main.find_ffmpeg_executable", return_value=str(alias / "tools" / "ffmpeg.exe")),
+                      patch("main.app_icon") as app_icon, patch("main.icon") as icon,
+                      patch("main.subprocess.run", return_value=completed)):
+                    app_icon.return_value.pixmap.return_value.isNull.return_value = False
+                    icon.return_value.pixmap.return_value.isNull.return_value = False
+                    check_runtime(Mock(), lambda message: None)
+            finally:
+                alias.rmdir()
 
     def test_hik_preview_retries_502_without_reopening_replaced_stream(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

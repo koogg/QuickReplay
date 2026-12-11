@@ -29,6 +29,23 @@ DEPENDENCIES = {
 }
 
 
+def emit(text: str) -> None:
+    """Write UTF-8 so CI logs keep the Chinese self-test messages readable."""
+    data = (text + "\n").encode("utf-8", "replace")
+    try:
+        sys.stderr.buffer.write(data)
+        sys.stderr.buffer.flush()
+    except (AttributeError, OSError):
+        print(text, file=sys.stderr)
+
+
+def emit_self_test_logs(root: Path) -> None:
+    logs = root / "Data" / "logs"
+    for path in sorted(logs.glob("*.log")) if logs.is_dir() else ():
+        emit(f"[build] {path.name}")
+        emit(path.read_text(encoding="utf-8", errors="replace").rstrip())
+
+
 def run(*command: str) -> None:
     print(f"[build] > {subprocess.list2cmdline(command)}", flush=True)
     subprocess.run(command, cwd=ROOT, check=True)
@@ -119,9 +136,19 @@ def build() -> None:
             data = extracted / "Data"
             if not data.is_dir() or any(data.iterdir()):
                 raise ValueError("发布包必须包含空 Data 目录")
-            subprocess.run([str(extracted / executable.name), "--self-test"],
-                           cwd=extracted, check=True, timeout=90,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+            command = [str(extracted / executable.name), "--self-test"]
+            print(f"[build] > {subprocess.list2cmdline(command)}", flush=True)
+            try:
+                subprocess.run(command, cwd=extracted, check=True, timeout=90,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            except subprocess.CalledProcessError as exc:
+                emit(f"[build] 自检退出码 {exc.returncode}，解压目录：{extracted}")
+                emit_self_test_logs(extracted)
+                raise
+            except subprocess.TimeoutExpired:
+                emit(f"[build] 自检超时，解压目录：{extracted}")
+                emit_self_test_logs(extracted)
+                raise
             print("[build] ZIP 解压自检通过")
         temporary.replace(archive)
     finally:
@@ -144,7 +171,7 @@ def main() -> int:
         else:
             build()
     except (OSError, ValueError, BadZipFile, subprocess.SubprocessError) as exc:
-        print(f"[build] 失败：{exc}", file=sys.stderr)
+        emit(f"[build] 失败：{exc}")
         return 1
     return 0
 

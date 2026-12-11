@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import traceback
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -29,17 +31,28 @@ def data_directory() -> Path:
     return Path(entry).resolve().parent / "Data"
 
 
-def check_runtime(dahua: DahuaSDK) -> None:
+def check_runtime(dahua: DahuaSDK, log: Callable[[str], None]) -> None:
+    log("正在初始化大华 SDK")
     dahua.init()
+    log("正在加载程序图标")
     if app_icon().pixmap(32, 32).isNull() or icon("play-circle").pixmap(16, 16).isNull():
         raise RuntimeError("无法加载程序或菜单图标")
+    log("正在查找 FFmpeg")
     ffmpeg = find_ffmpeg_executable()
     if ffmpeg is None:
         raise RuntimeError("未找到 FFmpeg")
-    if getattr(sys, "frozen", False) and not Path(ffmpeg).is_relative_to(Path(__file__).resolve().parent):
-        raise RuntimeError("未找到内置 FFmpeg")
-    subprocess.run([ffmpeg, "-version"], check=True, capture_output=True,
-                   timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+    if getattr(sys, "frozen", False) and not Path(ffmpeg).resolve().is_relative_to(Path(sys._MEIPASS).resolve()):
+        raise RuntimeError(f"未找到内置 FFmpeg：{ffmpeg}")
+    log(f"正在运行 FFmpeg：{ffmpeg}")
+    try:
+        result = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=15,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError(f"无法运行 FFmpeg：{ffmpeg}：{exc}") from exc
+    if result.returncode:
+        detail = " ".join((result.stderr or result.stdout).strip().splitlines()[:3])
+        raise RuntimeError(f"FFmpeg 自检失败（退出码 {result.returncode}）：{ffmpeg}：{detail}")
 
 
 def load_session(store: ConfigStore) -> tuple[AppConfig | None, WallLayout | None, int]:
@@ -60,7 +73,30 @@ def load_session(store: ConfigStore) -> tuple[AppConfig | None, WallLayout | Non
     return config, wall, 0
 
 
+def record_startup_failure(data_dir: Path) -> None:
+    """Keep unexpected startup crashes in the client log; the release EXE has no console."""
+    try:
+        log_dir = data_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / f"client-{datetime.now():%Y-%m-%d}.log").open("a", encoding="utf-8") as log:
+            log.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} [ERROR] 启动失败" + chr(10))
+            traceback.print_exc(file=log)
+    except OSError:
+        pass
+
+
 def main() -> int:
+    data_dir = data_directory()
+    try:
+        return start(data_dir)
+    except Exception:
+        record_startup_failure(data_dir)
+        if sys.stderr is not None:
+            traceback.print_exc()
+        return 1
+
+
+def start(data_dir: Path) -> int:
     # Keep native decoder windows from turning adjacent Qt controls into HWNDs.
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     app = QApplication(sys.argv)
@@ -72,7 +108,7 @@ def main() -> int:
     app.setStyleSheet(DARK_QSS)
 
     self_test = "--self-test" in sys.argv[1:]
-    store = ConfigStore(data_directory())
+    store = ConfigStore(data_dir)
     if self_test:
         return run_client(app, store, self_test=True)
 
@@ -119,7 +155,7 @@ def run_client(
     try:
         if self_test:
             try:
-                check_runtime(dahua)
+                check_runtime(dahua, lambda message: logs.write("INFO", message))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 logs.write("ERROR", f"运行环境自检失败：{exc}")
                 return 1
