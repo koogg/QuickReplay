@@ -97,7 +97,13 @@ jobs:
       - name: Run Windows regression tests
         if: steps.version.outputs.build == 'true'
         timeout-minutes: 8
-        run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+        run: |
+          .\.venv\Scripts\python.exe -X faulthandler -u -m unittest discover -s tests -v
+          $testExit = $LASTEXITCODE
+          Write-Host "Windows unittest process exit code: $testExit"
+          if ($testExit -ne 0) {
+            throw "Windows regression process failed (exit code $testExit)."
+          }
 
       - name: Verify the packaged executable
         id: verify

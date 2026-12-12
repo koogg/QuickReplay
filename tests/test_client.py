@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import gc
 import os
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QLineEdit, QListWidget, QMenu, QMessageBox, QScrollArea, QSystemTrayIcon,
@@ -149,7 +150,20 @@ class TestSurveillanceClient(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
+        cls._owns_app = QApplication.instance() is None
         cls.qapp = QApplication.instance() or QApplication([])
+        if cls._owns_app:
+            cls.addClassCleanup(cls._shutdown_application)
+
+    @classmethod
+    def _shutdown_application(cls) -> None:
+        # Dispose native windows on the GUI thread while Python and Qt are
+        # still fully initialized. Cleanup failures must precede unittest's OK.
+        cls.qapp.closeAllWindows()
+        gc.collect()
+        cls.qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        cls.qapp.shutdown()
+        cls.qapp = None
 
     def test_main_window_closes_to_tray_and_exits_from_tray_menu(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
