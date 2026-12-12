@@ -117,6 +117,11 @@ class DeviceManager(QObject):
             self._timer.start()
         self._check_devices()
 
+    def update_metadata(self, device: DeviceConfig) -> None:
+        watch = self._watches.get(device.id)
+        if watch is not None:
+            watch.device = device
+
     def is_requested(self, device_id: str) -> bool:
         return device_id in self._watches
 
@@ -124,9 +129,11 @@ class DeviceManager(QObject):
         watch = self._watches.get(device_id)
         return watch is not None and watch.login is None and watch.due is not None
 
-    def refresh_connections(self) -> None:
+    def refresh_connections(self, device_ids: set[str] | None = None) -> None:
         now = monotonic()
         for device_id, watch in self._watches.items():
+            if device_ids is not None and device_id not in device_ids:
+                continue
             if device_id not in self._jobs:
                 watch.due = now
                 watch.retry_count = 0
@@ -189,11 +196,14 @@ class DeviceManager(QObject):
             if self._closing or self._watches.get(device_id) is not watch:
                 self._job_finished.emit(device_id, watch, kind, None, None)
                 return
+            started = monotonic()
             try:
                 result = action()
             except Exception as exc:
                 self._job_finished.emit(device_id, watch, kind, None, exc)
             else:
+                if kind == "login":
+                    self.log_emitted.emit("INFO", f"设备 [{watch.device.name}] 登录及基础通道查询 {(monotonic() - started)*1000:.0f} ms")
                 self._job_finished.emit(device_id, watch, kind, result, None)
 
         self._executor.submit(run)
@@ -250,7 +260,8 @@ class DeviceManager(QObject):
         watch.login = result
         watch.retry_count = 0
         watch.missed_checks = 0
-        watch.due = monotonic() + self.CHECK_INTERVAL
+        # Publish basic channel status first. The next background probe fills names.
+        watch.due = monotonic() + (0 if result.names_pending else self.CHECK_INTERVAL)
         sess.status = "online"
         sess.user_id = result.user_id
         if not result.serial_number or result.serial_number != sess.serial_number:

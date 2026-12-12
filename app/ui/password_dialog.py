@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import (
-    AUTO_STREAM,
+    AUTO_STREAM, AUTO_STREAM_GRIDS, GRID_SIZES,
     LOG_RETENTION_RANGE,
     AppConfig,
     ConfigStore,
@@ -174,7 +174,7 @@ class SecurityDialog(QDialog):
         self.setWindowTitle("配置管理")
         self.setObjectName("SecuritySettings")
         self.setModal(True)
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(610)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 16)
@@ -248,6 +248,7 @@ class SecurityDialog(QDialog):
         wall_layout.addWidget(self.wall_status)
         wall_layout.addStretch(1)
         self._add_startup_tab(tabs, config)
+        self._add_storage_tab(tabs, config)
         if self._store is not None:
             self._add_migration_tab(tabs)
 
@@ -276,12 +277,31 @@ class SecurityDialog(QDialog):
         for value, label in (
             (0, "主码流（清晰，占用带宽高）"),
             (1, "子码流（流畅，适合多画面）"),
-            (AUTO_STREAM, "自动（32/64 画面使用子码流）"),
+            (AUTO_STREAM, "自动（按分屏数量选择）"),
         ):
             self.stream_choice.addItem(label, value)
         self.stream_choice.setCurrentIndex(max(0, self.stream_choice.findData(config.stream_type)))
         form.addRow("默认码流", self.stream_choice)
 
+        self.grid_choice = QComboBox()
+        for size in GRID_SIZES:
+            self.grid_choice.addItem(f"{size} 画面", size)
+        self.grid_choice.setCurrentIndex(self.grid_choice.findData(config.grid_size))
+        form.addRow("默认分屏", self.grid_choice)
+        self.threshold_choice = QComboBox()
+        for size in AUTO_STREAM_GRIDS:
+            self.threshold_choice.addItem(f"{size} 画面及以上使用子码流", size)
+        self.threshold_choice.setCurrentIndex(self.threshold_choice.findData(config.auto_stream_grid))
+        form.addRow("自动码流规则", self.threshold_choice)
+
+        self.preview_choice = QComboBox()
+        for value, label in (("compatible", "兼容（每屏 4 路，单台 2 路）"),
+                             ("balanced", "均衡（每屏 6 路，单台 4 路）"),
+                             ("fast", "高性能（每屏 8 路，单台 4 路）")):
+            self.preview_choice.addItem(label, value)
+        self.preview_choice.setCurrentIndex(self.preview_choice.findData(config.preview_mode))
+        self.preview_choice.setToolTip("限制同一窗口内同时启动的预览数，不限制已播放的画面数量。")
+        form.addRow("预览启动并发", self.preview_choice)
         self.startup_choice = QComboBox()
         for value, label in (
             ("first", "只打开第一台启用的录像机"),
@@ -305,13 +325,59 @@ class SecurityDialog(QDialog):
         layout.addLayout(form)
 
         hint = QLabel(
-            "默认码流决定进入实时监控时每路画面使用主码流还是子码流。设备输出带宽或连接数有限时，"
-            "选择子码流可减少黑屏和取流失败。日志超过保留天数后由程序自动清理。"
+            "分屏和码流保存后立即生效。自动码流规则同时适用于选择自动模式的大屏，放大时使用主码流。"
+            "启动连接方式在下次登录时生效。"
         )
         hint.setWordWrap(True)
         hint.setProperty("muted", True)
         layout.addWidget(hint)
         layout.addStretch(1)
+
+    def _add_storage_tab(self, tabs: QTabWidget, config: AppConfig) -> None:
+        page = QWidget()
+        tabs.addTab(page, "下载与抓图")
+        form = QFormLayout(page)
+        form.setContentsMargins(14, 14, 14, 14)
+        form.setSpacing(12)
+        self.download_choice = QComboBox()
+        self.download_choice.addItem("1 路（降低录像机负载）", 1)
+        self.download_choice.addItem("2 路（并行下载）", 2)
+        self.download_choice.setCurrentIndex(self.download_choice.findData(config.download_workers))
+        form.addRow("同时下载", self.download_choice)
+
+        def directory(label: str, current: str) -> QLineEdit:
+            row = QHBoxLayout()
+            field = QLineEdit(current)
+            field.setReadOnly(True)
+            field.setToolTip(current)
+            field.textChanged.connect(field.setToolTip)
+            row.addWidget(field, 1)
+            browse = QPushButton("选择…")
+
+            def choose():
+                path = QFileDialog.getExistingDirectory(self, label, field.text())
+                if path:
+                    field.setText(str(Path(path)))
+
+            browse.clicked.connect(choose)
+            row.addWidget(browse)
+            form.addRow(label, row)
+            return field
+
+        self.export_path = directory("录像导出目录", config.export_dir)
+        self.capture_path = directory("抓图目录", config.capture_dir)
+        if self._store is not None:
+            reset = QPushButton("恢复默认目录")
+            reset.clicked.connect(self._reset_directories)
+            form.addRow("", reset)
+        hint = QLabel("目录仅在本机生效，修改不会移动已有文件。批量下载时，MP4 封装与下载可同时进行。")
+        hint.setWordWrap(True)
+        hint.setProperty("muted", True)
+        form.addRow(hint)
+
+    def _reset_directories(self) -> None:
+        self.export_path.setText(str(self._store.default_export_dir()))
+        self.capture_path.setText(str(self._store.default_capture_dir()))
 
     def _add_migration_tab(self, tabs: QTabWidget) -> None:
         page = QWidget()
@@ -385,9 +451,14 @@ class SecurityDialog(QDialog):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "导入配置失败", str(exc))
             return
+        enabled_ids = {dev.id for dev in imported.devices if dev.enabled}
+        missing = sum(ref.device_id not in enabled_ids for wall in imported.wall_layouts for ref in wall.channels)
+        warning = f"其中 {missing} 个大屏位置关联了已停用或缺失的设备。\n" if missing else ""
+        mode = "管理员及大屏密码" if imported.wall_access_enabled else ("打开密码" if imported.open_password else "无需打开密码")
         answer = QMessageBox.question(
             self, "替换当前配置",
             f"备份包含 {len(imported.devices)} 台设备、{len(imported.wall_layouts)} 个大屏。\n"
+            f"导入后登录方式为{mode}。\n{warning}"
             "导入将替换当前配置及访问密码，关闭当前会话，并按导入的密码设置重新登录。是否继续？",
             defaultButton=QMessageBox.StandardButton.No,
         )
@@ -550,6 +621,12 @@ class SecurityDialog(QDialog):
         self.config.wall_access_enabled = wall_access_enabled
         self.config.wall_layouts = self._wall_layouts
         self.config.stream_type = int(self.stream_choice.currentData())
+        self.config.auto_stream_grid = self.threshold_choice.currentData()
+        self.config.grid_size = self.grid_choice.currentData()
+        self.config.download_workers = self.download_choice.currentData()
+        self.config.preview_mode = self.preview_choice.currentData()
+        self.config.export_dir = self.export_path.text()
+        self.config.capture_dir = self.capture_path.text()
         self.config.set_startup_connect_mode(str(self.startup_choice.currentData()))
         self.config.suspend_live_on_playback = self.suspend_live.isChecked()
         self.config.log_retention_days = int(self.retention_spin.value())

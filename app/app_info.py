@@ -9,7 +9,7 @@ def load_app_info(path: Path | None = None) -> tuple[str, str]:
 
         return TITLE, VERSION
 
-    defaults = ("QuickReplay 快速回放", "1.4.4")
+    defaults = ("QuickReplay快速回放_by KOOGG", "开发版")
     if path is None:
         path = Path(__file__).resolve().parent.parent / "app_info.json"
     try:

@@ -7,8 +7,8 @@ from threading import Lock
 class DeviceSDK:
     """Routes app handles to the vendor that created them."""
 
-    # One lane per live-preview worker keeps different channels from serializing
-    # behind each other; stop/start/capture of the same channel stay ordered.
+    # Keep stop/start/capture on the same channel ordered. Metadata, month/day
+    # searches and PTZ each have an independent lane drained by logout.
     STREAM_LANES = 4
 
     def __init__(self, hikvision, dahua):
@@ -19,10 +19,12 @@ class DeviceSDK:
         self._ids = count(1)
         self._lock = Lock()
 
-    def _register(self, backend, native):
+    def _register(self, backend, native, *, session=True):
         with self._lock:
             handle = next(self._ids)
             self._handles[handle] = (backend, native)
+            if session:
+                self._session_locks[handle] = tuple(Lock() for _ in range(self.STREAM_LANES + 4))
             return handle
 
     def _target(self, handle):
@@ -39,7 +41,7 @@ class DeviceSDK:
     def _start(self, method, session, *args, **kwargs):
         backend, native = self._target(session)
         result = getattr(backend, method)(native, *args, **kwargs)
-        return self._register(backend, result)
+        return self._register(backend, result, session=False)
 
     def _stop(self, method, handle):
         with self._lock:
@@ -52,9 +54,6 @@ class DeviceSDK:
         backend = self._backends[vendor]
         result = backend.login(host, port, username, password)
         handle = self._register(backend, result.user_id)
-        with self._lock:
-            # Reserve a separate lock for PTZ so stop commands never queue behind video.
-            self._session_locks[handle] = tuple(Lock() for _ in range(self.STREAM_LANES + 3))
         return replace(result, user_id=handle)
 
     def logout(self, handle):
@@ -80,33 +79,52 @@ class DeviceSDK:
             if stop_error is not None:
                 raise stop_error
 
+    def _metadata(self, method, handle, *args, **kwargs):
+        with self._session_lock(handle, -4):
+            return self._call(method, handle, *args, **kwargs)
+
     def get_device_time(self, handle):
-        return self._call("get_device_time", handle)
+        return self._metadata("get_device_time", handle)
 
     def set_device_time(self, handle, local_time):
-        self._call("set_device_time", handle, local_time)
+        self._metadata("set_device_time", handle, local_time)
 
     def refresh_channels(self, handle, login):
-        backend, native = self._target(handle)
-        refresh = getattr(backend, "refresh_channels", None)
-        return refresh(native, login) if refresh is not None else login.channels
+        with self._session_lock(handle, -4):
+            backend, native = self._target(handle)
+            refresh = getattr(backend, "refresh_channels", None)
+            return refresh(native, login) if refresh is not None else login.channels
 
     def get_channel_motion(self, handle, channel_no):
-        return self._call("get_channel_motion", handle, channel_no)
+        return self._metadata("get_channel_motion", handle, channel_no)
 
     def set_channel_motion(self, handle, channel_no, *, enable_motion, enable_display):
-        return self._call(
+        return self._metadata(
             "set_channel_motion", handle, channel_no,
             enable_motion=enable_motion, enable_display=enable_display,
         )
 
     def cleanup(self):
+        with self._lock:
+            sessions = tuple(self._session_locks)
+        errors = []
+        for session in sessions:
+            try:
+                self.logout(session)
+            except Exception as exc:
+                errors.append(exc)
         for backend in self._backends.values():
-            backend.cleanup()
+            if backend is not None:
+                try:
+                    backend.cleanup()
+                except Exception as exc:
+                    errors.append(exc)
         with self._lock:
             self._handles.clear()
             self._session_locks.clear()
             self._streams.clear()
+        if errors:
+            raise ExceptionGroup("SDK 清理失败", errors)
 
     def _session_lock(self, handle, lane):
         with self._lock:
@@ -171,9 +189,10 @@ class DeviceSDK:
         self._call_stream("set_preview_sound", handle, enabled)
 
     def preview_audio_config(self, handle, channel):
-        backend, native = self._target(handle)
-        query = getattr(backend, "preview_audio_config", None)
-        return query(native, channel) if query is not None else (None, None)
+        with self._session_lock(handle, -4):
+            backend, native = self._target(handle)
+            query = getattr(backend, "preview_audio_config", None)
+            return query(native, channel) if query is not None else (None, None)
 
     def capture_realplay_bmp(self, handle, path):
         self._call_stream("capture_realplay_bmp", handle, path)
@@ -193,11 +212,18 @@ class DeviceSDK:
                 raise RuntimeError("当前通道明确不支持 3D 定位。")
             self._call("ptz_3d_zoom", handle, channel_no, x_top, y_top, x_bottom, y_bottom)
 
-    def find_recordings(self, handle, *args):
+    supports_search_cancel = True
+
+    def find_recordings(self, handle, *args, cancelled=None):
         # Separate day and month searches without blocking live channels.
         lane = -2 if args[1].date() == args[2].date() else -3
         with self._session_lock(handle, lane):
-            return self._call("find_recordings", handle, *args)
+            if cancelled and cancelled():
+                return []
+            backend, native = self._target(handle)
+            if getattr(backend, "supports_search_cancel", False):
+                return backend.find_recordings(native, *args, cancelled=cancelled)
+            return backend.find_recordings(native, *args)
 
     def start_playback_by_time(self, handle, *args):
         return self._start_stream("start_playback_by_time", "stop_playback", handle, *args)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -107,6 +107,8 @@ class MainWindow(QMainWindow):
             self,
         )
 
+        self.playback_panel.download_workers = self.config.download_workers
+
         # Center splitter: shared device tree on the left, workspace on the right
         main_split = QSplitter(Qt.Orientation.Horizontal)
 
@@ -208,7 +210,6 @@ class MainWindow(QMainWindow):
         lt_layout.addSpacing(8)
         self.stream_pref_btn = QPushButton(icon("swap"), "")
         self.stream_pref_btn.clicked.connect(self._on_toggle_default_stream)
-        self.stream_pref_btn.setToolTip("点击切换主/子码流，右键可选择自动码流（32/64 画面使用子码流，放大使用主码流）")
         self.stream_pref_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.stream_pref_btn.customContextMenuRequested.connect(self._stream_menu)
         lt_layout.addWidget(self.stream_pref_btn)
@@ -243,8 +244,9 @@ class MainWindow(QMainWindow):
         live_layout.addWidget(live_toolbar)
 
         self.video_grid = VideoGridWidget(self.sdk, Path(self.config.capture_dir), self)
+        self.video_grid.set_preview_mode(self.config.preview_mode)
         self.video_grid.set_grid_size(self.config.grid_size)
-        self.video_grid.set_default_stream(self.config.stream_type)
+        self.video_grid.set_default_stream(self.config.stream_type, self.config.auto_stream_grid)
         self.prev_page_btn.clicked.connect(self.video_grid.prev_page)
         self.next_page_btn.clicked.connect(self.video_grid.next_page)
         live_layout.addWidget(self.video_grid, 1)
@@ -272,6 +274,12 @@ class MainWindow(QMainWindow):
         self.log_label.setProperty("muted", True)
         status.addWidget(self.status_label, 1)
         status.addPermanentWidget(self.log_label)
+        self.download_button = QPushButton(icon("download"), "下载任务")
+        self.download_button.clicked.connect(self.playback_panel.exports.show)
+        self.playback_panel.exports.count_changed.connect(
+            lambda count: self.download_button.setText(f"下载任务 ({count})" if count else "下载任务")
+        )
+        status.addPermanentWidget(self.download_button)
 
         self.fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
         self.fullscreen_shortcut.activated.connect(self._toggle_fullscreen)
@@ -496,11 +504,14 @@ class MainWindow(QMainWindow):
         self.grid_combo.setCurrentIndex(self.grid_combo.findData(self.video_grid.grid_size))
 
     def _update_stream_button(self) -> None:
+        self.stream_pref_btn.setToolTip(
+            f"点击切换主/子码流，右键可选自动码流（{self.config.auto_stream_grid} 画面及以上用子码流，放大用主码流）"
+        )
         self.stream_pref_btn.setText(("主码流", "子码流", "自动码流")[self.config.stream_type])
 
     def _stream_menu(self, pos) -> None:
         menu = QMenu(self)
-        for mode, text in ((0, "主码流"), (1, "子码流"), (AUTO_STREAM, "自动码流（32/64 画面使用子码流）")):
+        for mode, text in ((0, "主码流"), (1, "子码流"), (AUTO_STREAM, f"自动码流（{self.config.auto_stream_grid} 画面及以上用子码流）")):
             action = menu.addAction(text)
             action.setCheckable(True)
             action.setChecked(mode == self.config.stream_type)
@@ -531,7 +542,7 @@ class MainWindow(QMainWindow):
             return
         if not self._commit_settings(stream_type=mode):
             return
-        self.video_grid.set_default_stream(self.config.stream_type)
+        self.video_grid.set_default_stream(self.config.stream_type, self.config.auto_stream_grid)
         self._update_stream_button()
 
     def _rebuild_device_tree(self) -> None:
@@ -674,23 +685,24 @@ class MainWindow(QMainWindow):
             if dialog.config_imported:
                 self._switch_login()
                 return
-            try:
-                self.store.save(updated)
-            except OSError as exc:
-                QMessageBox.warning(self, "保存配置管理失败", str(exc))
+            changes = {field.name: getattr(updated, field.name) for field in fields(updated)
+                       if getattr(updated, field.name) != getattr(self.config, field.name)}
+            if not changes or not self._commit_settings(**changes):
                 return
-            self.config.open_password = updated.open_password
-            self.config.manage_password = updated.manage_password
-            self.config.wall_layouts = updated.wall_layouts
-            self.config.wall_access_enabled = updated.wall_access_enabled
-            self.config.stream_type = updated.stream_type
-            self.config.auto_connect_on_start = updated.auto_connect_on_start
-            self.config.connect_all_on_start = updated.connect_all_on_start
-            self.config.log_retention_days = updated.log_retention_days
-            self.config.suspend_live_on_playback = updated.suspend_live_on_playback
+            self.video_grid.set_preview_mode(updated.preview_mode)
+            self.playback_panel.download_workers = updated.download_workers
+            if "export_dir" in changes:
+                self.playback_panel.export_dir = Path(updated.export_dir)
+                self.playback_panel.export_btn.setToolTip(f"保存位置：{updated.export_dir}")
+            if "capture_dir" in changes:
+                self.video_grid.set_capture_dir(Path(updated.capture_dir))
+                self.playback_panel.capture_dir = Path(updated.capture_dir)
+            if "grid_size" in changes:
+                self.video_grid.set_grid_size(updated.grid_size)
+                self._update_grid_choice()
             if updated.suspend_live_on_playback and self.workspace_stack.currentIndex() == 1:
                 self.video_grid.suspend_live_streams()
-            self.video_grid.set_default_stream(self.config.stream_type)
+            self.video_grid.set_default_stream(self.config.stream_type, self.config.auto_stream_grid)
             self._update_stream_button()
             if self.logs is not None:
                 self.logs.set_retention(self.config.log_retention_days)
@@ -704,7 +716,10 @@ class MainWindow(QMainWindow):
             self._on_security_settings()
             if not self.config.manage_password:
                 return
-        elif not self._require_manage_password():
+        elif self.config.manage_password:
+            if not self._require_manage_password():
+                return
+        elif not request_manage_password(self, self.config.open_password, using_open_password=True):
             return
         dialog = WallManagerDialog(self.config, self.store, self.device_manager, self)
         dialog.exec()
@@ -902,6 +917,13 @@ class MainWindow(QMainWindow):
             devices = [updated if item.id == dev_id else item for item in self.config.devices]
             if not self._commit_settings(devices=devices, groups=self.config.group_names()):
                 return
+            connection_fields = ("host", "port", "vendor", "username", "password", "enabled")
+            if all(getattr(updated, field) == getattr(dev, field) for field in connection_fields):
+                self.device_manager.update_metadata(updated)
+                if updated.name != dev.name:
+                    self.video_grid.rename_device(dev_id, updated.name)
+                self._rebuild_device_tree()
+                return
             self.video_grid.stop_device_streams(dev_id)
             self.device_manager.disconnect_device(dev_id)
             self._rebuild_device_tree()
@@ -963,6 +985,15 @@ class MainWindow(QMainWindow):
         if dev is None:
             return
         if not self._require_manage_password():
+            return
+        usage = self.config.wall_usage(dev_id)
+        if usage:
+            details = "\n".join(f"• {name}（{count} 路）" for name, count in usage)
+            QMessageBox.warning(
+                self, "设备正在被大屏使用",
+                f"“{dev.name}”关联 {len(usage)} 个大屏，暂不能删除。\n{details}\n"
+                "请在大屏管理中替换或移除这些通道。若要保留位置，可在设备设置中取消启用。",
+            )
             return
         reply = QMessageBox.question(
             self,

@@ -4,7 +4,7 @@ from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
-from app.config import GRID_SIZES, AppConfig, WallLayout
+from app.config import AppConfig, WallLayout
 from app.device_manager import DeviceManager
 from app.ui.video_grid import VideoGridWidget
 
@@ -12,16 +12,29 @@ from app.ui.video_grid import VideoGridWidget
 class WallWindow(QMainWindow):
     """View-only session for a single authenticated layout."""
 
-    def __init__(self, sdk, config: AppConfig, wall: WallLayout, parent=None):
+    def __init__(self, sdk, config: AppConfig, wall: WallLayout, parent=None, *, admin_manager: DeviceManager | None = None):
         super().__init__(parent, Qt.WindowType.Window)
         self.switch_login = False
         self._closing = False
         self._wall = wall
+        self._positions = wall.positions
+        self._indices = {}
+        for i, ref in enumerate(self._positions):
+            if ref:
+                self._indices.setdefault(ref.device_id, []).append(i)
+        self._items = [("", "", -1, -1, "")] * len(self._positions)
+        self._unknown = set()
         self._authorized = frozenset((channel.device_id, channel.channel_no) for channel in wall.channels)
         self._devices = {device.id: device for device in config.devices
-                         if device.enabled and any(ref.device_id == device.id for ref in wall.channels)}
+                         if device.enabled and device.id in self._indices}
         self.device_manager = DeviceManager(sdk, self)
         self.device_manager.device_updated.connect(self._refresh)
+        # Admin previews borrow existing logins only. The preview owns all other
+        # connections and every video handle it opens.
+        self._admin = admin_manager if parent is not None else None
+        self._borrowed = {key for key in self._devices if self._admin and self._admin.is_requested(key)}
+        if self._borrowed:
+            self._admin.device_updated.connect(self._refresh)
         self.setWindowTitle(f"{wall.name} · QuickReplay")
         self.resize(1200, 760)
         central = QWidget()
@@ -34,6 +47,14 @@ class WallWindow(QMainWindow):
         name.setTextFormat(Qt.TextFormat.PlainText)
         toolbar.addWidget(name)
         toolbar.addStretch()
+        self.online_label = QLabel()
+        toolbar.addWidget(self.online_label)
+        self.rotation = QTimer(self, interval=wall.rotation_seconds * 1000)
+        self.rotation.timeout.connect(self._rotate_page)
+        self.rotation_button = QPushButton("暂停轮巡")
+        self.rotation_button.clicked.connect(self._toggle_rotation)
+        self.rotation_button.setVisible(bool(wall.rotation_seconds and wall.page_count > 1))
+        toolbar.addWidget(self.rotation_button)
         self.page_label = QLabel()
         self.prev_page = QPushButton("上一页")
         self.next_page = QPushButton("下一页")
@@ -46,12 +67,13 @@ class WallWindow(QMainWindow):
 
         self.grid = VideoGridWidget(sdk, Path(config.capture_dir), self, authorize_preview=self._can_preview)
         root.addWidget(self.grid, 1)
-        size = wall.grid_size or next((size for size in GRID_SIZES if size >= len(wall.channels)), GRID_SIZES[-1])
-        self.grid.set_grid_size(size)
-        self.grid.set_default_stream(config.stream_type)
+        self.grid.set_preview_mode(config.preview_mode)
+        self.grid.set_grid_size(wall.page_size)
+        stream = config.stream_type if wall.stream_type == -1 else wall.stream_type
+        self.grid.set_default_stream(stream, config.auto_stream_grid)
         self.grid.page_state_changed.connect(self._page_changed)
-        self.prev_page.clicked.connect(self.grid.prev_page)
-        self.next_page.clicked.connect(self.grid.next_page)
+        self.prev_page.clicked.connect(lambda: self._turn_page(False))
+        self.next_page.clicked.connect(lambda: self._turn_page(True))
         retry.clicked.connect(self._reconnect)
         self.fullscreen.clicked.connect(self._toggle_fullscreen)
         logout.clicked.connect(self._logout)
@@ -60,12 +82,45 @@ class WallWindow(QMainWindow):
         self._toolbar_timer = QTimer(self, interval=100)
         self._toolbar_timer.timeout.connect(self._update_toolbar)
         self._refresh()
+        if wall.start_fullscreen and parent is None:
+            QTimer.singleShot(0, self, self._enter_fullscreen)
         QTimer.singleShot(0, self, self._connect)
+        if wall.rotation_seconds and wall.page_count > 1:
+            self.rotation.start()
+
+    def _enter_fullscreen(self) -> None:
+        if not self._closing and not self.isFullScreen():
+            self._toggle_fullscreen()
+
+    def _turn_page(self, forward: bool) -> None:
+        if forward:
+            self.grid.next_page()
+        else:
+            self.grid.prev_page()
+        if self.rotation.isActive():
+            self.rotation.start()
+
+    def _rotate_page(self) -> None:
+        if (self.rotation.isActive() and not self._closing and self.isVisible()
+                and not self.isMinimized() and not self.grid.is_zoomed):
+            self.grid.next_page()
+
+    def _toggle_rotation(self) -> None:
+        if self.rotation.isActive():
+            self.rotation.stop()
+            self.rotation_button.setText("继续轮巡")
+        elif self._wall.rotation_seconds and self.grid.total_pages() > 1:
+            self.rotation.start()
+            self.rotation_button.setText("暂停轮巡")
+
+    def _session(self, device_id: str):
+        manager = self._admin if device_id in self._borrowed else self.device_manager
+        return manager.get_session(device_id)
 
     def _can_preview(self, device_id: str, user_id: int, channel_no: int) -> bool:
         if self._closing or device_id not in self._devices or (device_id, channel_no) not in self._authorized:
             return False
-        session = self.device_manager.get_session(device_id)
+        session = self._session(device_id)
         return (
             session.status == "online" and user_id >= 0 and session.user_id == user_id
             and any(channel.channel_no == channel_no and channel.online for channel in session.channels)
@@ -73,33 +128,43 @@ class WallWindow(QMainWindow):
 
     def _connect(self) -> None:
         if not self._closing:
-            self.device_manager.connect_all(list(self._devices.values()))
+            # Layout order puts the first page ahead of later recorders.
+            self.device_manager.connect_all([self._devices[key] for key in self._indices
+                                             if key in self._devices and key not in self._borrowed])
 
     def _reconnect(self) -> None:
         self.device_manager.refresh_connections()
+        if self._borrowed:
+            self._admin.refresh_connections(self._borrowed)
         self.grid.retry_failed_previews()
 
     def _refresh(self, _device_id: str = "") -> None:
-        if self._closing:
+        if self._closing or (_device_id and _device_id not in self._devices):
             return
-        items = []
-        channels_by_device = {
-            device_id: {channel.channel_no: channel for channel in self.device_manager.get_session(device_id).channels}
-            for device_id in self._devices
-        }
-        for ref in self._wall.channels:
-            device = self._devices.get(ref.device_id)
-            label = ref.label or f"通道 {ref.channel_no}"
-            device_name = device.name if device is not None else "设备停用或已移除"
-            channel = channels_by_device.get(ref.device_id, {}).get(ref.channel_no)
-            user_id = -1
-            if device is not None and channel is not None:
-                label = device.channel_label(channel)
-                session = self.device_manager.get_session(device.id)
-                if session.status == "online" and channel.online:
-                    user_id = session.user_id
-            items.append((ref.device_id, device_name, user_id, ref.channel_no, label))
-        self.grid.set_playlist_and_play(items, reset_page=False)
+        for key in ([_device_id] if _device_id else self._indices):
+            device = self._devices.get(key)
+            session = self._session(key) if device else None
+            channels = {ch.channel_no: ch for ch in session.channels} if session else {}
+            for index in self._indices[key]:
+                ref = self._positions[index]
+                name = device.name if device else "设备停用或已移除"
+                channel = channels.get(ref.channel_no)
+                user = -1
+                label = ref.label or f"通道 {ref.channel_no}"
+                self._unknown.discard(index)
+                if channel and device:
+                    label = device.channel_label(channel)
+                    if session.status == "online" and channel.online:
+                        user = session.user_id
+                        if not channel.status_known:
+                            self._unknown.add(index)
+                self._items[index] = (key, name, user, ref.channel_no, label)
+        unknown = len(self._unknown)
+        online = sum(item[2] >= 0 for item in self._items) - unknown
+        suffix = f" · 未知 {unknown}" if unknown else ""
+        self.online_label.setText(f"通道在线 {online}/{len(self._wall.channels)}{suffix}")
+        self.online_label.setToolTip("按录像机报告的通道状态统计，状态未知时尝试取流。")
+        self.grid.set_playlist_and_play(self._items, reset_page=False)
 
     def _page_changed(self, label: str) -> None:
         self.page_label.setText(label)
@@ -143,6 +208,7 @@ class WallWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._closing = True
+        self.rotation.stop()
         self._toolbar_timer.stop()
         self.grid.shutdown()
         self.device_manager.shutdown()

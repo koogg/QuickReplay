@@ -217,7 +217,7 @@ class DeviceDialog(QDialog):
         for other in self._existing_devices:
             if self._editing is not None and other.id == self._editing.id:
                 continue
-            if other.vendor == self._vendor and other.host.strip().casefold() == host and other.port == port:
+            if other.endpoint == (self._vendor, host, port):
                 return other
         return None
 

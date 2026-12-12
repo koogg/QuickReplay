@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -37,6 +38,7 @@ from app.hcnetsdk import (
     NET_DVR_FINDDATA_V40,
     NET_DVR_GET_STREAM_UNION,
     NET_DVR_IPPARACFG_V40,
+    NET_DVR_ISFINDING,
     NET_DVR_PICCFG_V30,
     NET_DVR_PLAYCOND,
     NET_DVR_POINT_FRAME,
@@ -67,7 +69,7 @@ from app.ui.single_instance import SingleInstance
 from app.ui.theme import DARK_QSS
 from app.ui.video_grid import SlotAssignment, VideoGridWidget
 from app.ui.video_surface import VideoSurface
-from app.ui.wall_dialog import WallEditor
+from app.ui.wall_dialog import WallEditor, WallManagerDialog
 from app.ui.wall_window import WallWindow
 from main import check_runtime, data_directory, load_session
 
@@ -478,7 +480,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "无法加密"):
                     store.save(AppConfig(devices=[DeviceConfig(name="新设备")]))
             self.assertEqual(store.config_path.read_bytes(), previous)
-            self.assertEqual(list(Path(tmp).iterdir()), [store.config_path])
+            self.assertEqual(list(Path(tmp).resolve().iterdir()), [store.config_path])
             self.assertEqual(store.load().devices, [saved])
 
     def test_portable_configuration_can_be_opened_in_another_data_directory(self) -> None:
@@ -979,9 +981,11 @@ class TestSurveillanceClient(unittest.TestCase):
                 sdk.playback_starts.clear()
                 panel._on_timeline_seek(target)
                 panel._poll_osd_time()
-                self._wait_until(lambda: len(sdk.playback_starts) == 9)
+                self._wait_until(lambda: len(sdk.playback_starts) == 8)
+                self.assertEqual(sdk.seeks, [target])
+                self.assertEqual(panel._play_handle, primary)
                 self.assertCountEqual([(channel, start) for channel, start, _ in sdk.playback_starts],
-                                      [(channel, target) for channel in chosen])
+                                      [(channel, target) for channel in chosen if channel != panel._selected_channel])
             finally:
                 sdk.release_search.set()
                 win.close()
@@ -1166,7 +1170,8 @@ class TestSurveillanceClient(unittest.TestCase):
                 self._wait_until(lambda: all(tile.handle >= 0 for tile in [panel._primary_tile, *panel._secondary_tiles]))
                 first = hik.playback_starts[0][1]
                 hik.playback_starts.clear()
-                with patch.object(hik, "stop_playback", side_effect=delayed_stop):
+                with (patch.object(hik, "playback_seek_time", side_effect=NotImplementedError),
+                      patch.object(hik, "stop_playback", side_effect=delayed_stop)):
                     panel._on_timeline_seek(first + timedelta(minutes=10))
                     self._wait_until(entered_stop.is_set)
                     self.assertIs(panel.video_stage.currentWidget(), panel.video_placeholder)
@@ -1615,7 +1620,10 @@ class TestSurveillanceClient(unittest.TestCase):
             grid.exit_zoom()
             self._wait_until(lambda: modes() == [1, 0, 1])
             self.assertEqual(grid.slots[2].assignment.real_handle, other)
-            grid.set_grid_size(16)
+            for size in (16, 9):
+                grid.set_grid_size(size)
+                self.assertEqual(modes(), [1, 0, 1])
+            grid.set_grid_size(4)
             self._wait_until(lambda: modes() == [0, 0, 0])
             self.assertEqual(len(sdk.live), 3)
         finally:
@@ -1916,7 +1924,7 @@ class TestSurveillanceClient(unittest.TestCase):
                   patch.object(sys, "executable", str(executable)),
                   patch.dict(os.environ, LOCALAPPDATA=str(legacy.data_dir.parent))):
                 portable = ConfigStore(data_directory())
-                self.assertEqual(portable.data_dir, executable.parent / "Data")
+                self.assertEqual(portable.data_dir, (executable.parent / "Data").resolve())
                 self.assertEqual(portable.load().devices, [])
                 self.assertEqual(legacy.config_path.read_bytes(), old_content)
                 portable.save(AppConfig(devices=[device]))
@@ -1930,7 +1938,8 @@ class TestSurveillanceClient(unittest.TestCase):
             ffmpeg = bundle / "tools" / "ffmpeg.exe"
             ffmpeg.parent.mkdir(parents=True)
             ffmpeg.write_bytes(b"MZ")
-            alias = root / "QUICKR~1"
+            # QUICKR~1 may already be the system-generated short name for QuickReplay.
+            alias = root / "bundle-junction"
             subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(bundle)],
                            check=True, capture_output=True)
             try:
@@ -2326,6 +2335,175 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertTrue(store.load().wall_access_enabled)
             finally:
                 admin.close()
+
+    def test_wall_copy_filter_and_replace_keep_positions_and_require_new_password(self):
+        dev = DeviceConfig(name="仓库", channel_remarks={"34": "东门"})
+        manager = DeviceManager(SimulatedSDK())
+        self.addCleanup(manager.shutdown)
+        session = manager.get_session(dev.id)
+        session.status = "online"
+        session.channels = [ChannelInfo(n, f"IPC-{n}", display_index=n - 32) for n in (33, 34, 35)]
+        wall = WallLayout("a", "生产", hash_password("first-password", iterations=10),
+                          (WallChannel(dev.id, 33, "a"), WallChannel(dev.id, 35, "b")), 1, 1, 15)
+        cfg = AppConfig(devices=[dev], wall_layouts=[wall], manage_password=hash_password("admin", iterations=10))
+        editor = WallEditor(cfg, manager, None, template=wall)
+        self.addCleanup(editor.close)
+        self.assertEqual(editor.password.text(), "")
+        self.assertEqual(editor.stream.currentData(), 1)
+        self.assertTrue(editor.rotate.isChecked())
+        self.assertEqual(editor.interval.value(), 15)
+        editor.selected.setCurrentRow(0)
+        editor.available.setCurrentRow(2)
+        with patch.object(QMessageBox, "warning") as warning:
+            editor._replace_selected()
+            warning.assert_called_once()
+        for term in ("东门", "ipc-34", "34"):
+            editor.search.setText(term)
+            self.assertTrue(editor.available.item(2).isHidden())
+            self.assertFalse(editor.available.item(1).isHidden())
+        editor.available.setCurrentRow(1)
+        editor.replace_button.click()
+        self.assertEqual([r.channel_no for r in editor._ordered_channels()], [34, 35])
+        editor.password.setText("first-password")
+        editor.confirm.setText("first-password")
+        with patch.object(QMessageBox, "warning") as warning:
+            editor._save()
+            warning.assert_called_once()
+            self.assertIsNone(editor.result_layout)
+        editor.password.setText("second-password")
+        editor.confirm.setText("second-password")
+        editor._save()
+        copied = editor.result_layout
+        self.assertNotEqual(copied.id, wall.id)
+        self.assertTrue(verify_password("second-password", copied.password_hash))
+        self.assertEqual((copied.page_count, copied.rotation_seconds, copied.stream_type), (2, 15, 1))
+        self.assertEqual(wall.channels[0].channel_no, 33)
+
+    def test_wall_admin_preview_reuses_login_and_rotates_only_when_not_zoomed(self):
+        sdk = SimulatedSDK()
+        dev = DeviceConfig(name="NVR", host="one")
+        cfg = AppConfig(devices=[dev], grid_size=1, auto_connect_on_start=False, auto_stream_grid=4)
+        win = MainWindow(sdk, Mock(), cfg)
+        self.addCleanup(win.close)
+        win._connect_initial_recorder()
+        self._wait_until(lambda: len(sdk.live) == 1)
+        before = dict(sdk.live)
+        wall = WallLayout("w", "预览", "unused",
+                          tuple(WallChannel(dev.id, n, str(n)) for n in range(33, 38)), 4, AUTO_STREAM, 30)
+        preview = WallWindow(sdk, cfg, wall, parent=win, admin_manager=win.device_manager)
+        self.addCleanup(preview.close)
+        preview.show()
+        self._wait_until(lambda: len(sdk.live) == 5)
+        self.assertEqual(sdk.logins, ["one"])
+        self.assertEqual(preview.online_label.text(), "通道在线 5/5")
+        self.assertEqual(preview.grid.slots[0].assignment.stream_type, 1)
+        self.assertFalse(preview._can_preview(dev.id, 1, 38))
+        self.assertTrue(preview.rotation.isActive())
+        preview.grid.toggle_zoom(0)
+        preview._rotate_page()
+        self.assertEqual(preview.grid._current_page, 0)
+        preview.grid.exit_zoom()
+        preview.rotation_button.click()
+        preview._rotate_page()
+        self.assertEqual(preview.grid._current_page, 0)
+        preview.rotation_button.click()
+        preview._rotate_page()
+        self._wait_until(lambda: preview.grid.slots[0].assignment is not None
+                         and preview.grid.slots[0].assignment.channel_no == 37)
+        preview.close()
+        self.assertFalse(preview.rotation.isActive())
+        self.assertEqual(sdk.live, before)
+        self.assertTrue(win.device_manager.is_requested(dev.id))
+
+    def test_wall_deletion_guard_and_last_wall_login(self):
+        dev = DeviceConfig(name="网络录像机")
+        wall = WallLayout("id", "生产大屏", "unused", (WallChannel(dev.id, 33, "门口"),))
+        store = Mock()
+        cfg = AppConfig(devices=[dev], auto_connect_on_start=False, wall_layouts=[wall],
+                        wall_access_enabled=True, manage_password="configured")
+        win = MainWindow(SimulatedSDK(), store, cfg, admin_authenticated=True)
+        self.addCleanup(win.close)
+        with (patch.object(win, "_selected_device_id", return_value=dev.id),
+              patch.object(QMessageBox, "warning") as warning):
+            win._on_delete_selected_device()
+            self.assertIn("生产大屏", warning.call_args.args[2])
+            store.save.assert_not_called()
+        manager = WallManagerDialog(cfg, store, win.device_manager, win)
+        self.addCleanup(manager.close)
+        with (patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as confirm,
+              patch.object(QMessageBox, "warning")):
+            store.save.side_effect = OSError("unavailable")
+            manager._delete()
+            self.assertEqual(cfg.wall_layouts, [wall])
+            self.assertIn("管理密码", confirm.call_args.args[2])
+            store.save.side_effect = None
+            manager._delete()
+        self.assertEqual(cfg.wall_layouts, [])
+        self.assertTrue(cfg.wall_access_enabled)
+        self.assertTrue(store.save.call_args.args[0].wall_access_enabled)
+
+    def test_settings_only_apply_after_storage_succeeds(self):
+        cfg = AppConfig(grid_size=1, auto_connect_on_start=False)
+        store = Mock()
+        win = MainWindow(SimulatedSDK(), store, cfg)
+        self.addCleanup(win.close)
+
+        def submit(dialog):
+            dialog.grid_choice.setCurrentIndex(dialog.grid_choice.findData(9))
+            dialog.stream_choice.setCurrentIndex(dialog.stream_choice.findData(AUTO_STREAM))
+            dialog.threshold_choice.setCurrentIndex(dialog.threshold_choice.findData(16))
+            dialog.download_choice.setCurrentIndex(dialog.download_choice.findData(1))
+            dialog.export_path.setText("D:/video")
+            dialog.capture_path.setText("D:/images")
+            dialog._save()
+            return dialog.result()
+
+        with patch.object(SecurityDialog, "exec", submit), patch.object(QMessageBox, "warning"):
+            store.save.side_effect = OSError("unavailable")
+            win._on_security_settings()
+            self.assertEqual((cfg.grid_size, cfg.download_workers, cfg.capture_dir), (1, 2, ""))
+            self.assertEqual(win.video_grid.grid_size, 1)
+            store.save.side_effect = None
+            win._on_security_settings()
+        self.assertEqual(win.video_grid.grid_size, 9)
+        self.assertEqual(win.video_grid.default_stream, AUTO_STREAM)
+        self.assertEqual(win.video_grid._stream_for(0), 0)
+        win.video_grid.set_grid_size(16)
+        self.assertEqual(win.video_grid._stream_for(0), 1)
+        self.assertEqual(win.playback_panel.download_workers, 1)
+        self.assertEqual(win.playback_panel.export_dir, Path("D:/video"))
+        self.assertEqual(win.playback_panel.capture_dir, Path("D:/images"))
+        self.assertEqual(win.video_grid.capture_dir, Path("D:/images"))
+
+    def test_wall_and_display_options_migrate_with_legacy_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            dev = DeviceConfig(host="NVR")
+            wall = WallLayout("id", "大屏", hash_password("wall-pass", iterations=10),
+                              (WallChannel(dev.id, 33, "门口"),), 4, AUTO_STREAM, 60)
+            cfg = AppConfig(devices=[dev], wall_layouts=[wall], auto_stream_grid=32, download_workers=1,
+                            capture_dir="D:/images", export_dir="D:/recordings")
+            path = Path(tmp) / "migration.qrconfig"
+            store.export_portable(path, cfg, "test-password")
+            saved = store.read_portable(path, "test-password")
+            self.assertEqual(saved.wall_layouts, [wall])
+            self.assertEqual((saved.auto_stream_grid, saved.download_workers), (32, 1))
+            self.assertEqual(saved.capture_dir, str(store.default_capture_dir()))
+            self.assertEqual(saved.export_dir, str(store.default_export_dir()))
+            self.assertFalse(saved.wall_access_enabled)
+            legacy = store._decode_config(b"{}")
+            self.assertEqual((legacy.auto_stream_grid, legacy.download_workers), (9, 2))
+            for payload in (b'{"download_workers":3}', b'{"auto_stream_grid":true}'):
+                with self.assertRaises(ValueError):
+                    store._decode_config(payload)
+            for bad in (replace(wall, rotation_seconds=1), replace(wall, stream_type=5)):
+                with self.assertRaises(ValueError):
+                    store._decode_config(store._encode_config(replace(cfg, wall_layouts=[bad]), include_local_paths=True))
+            duplicate = replace(dev, id="new", host=" nvr ")
+            with self.assertRaisesRegex(ValueError, "重复"):
+                replace(cfg, devices=[dev, duplicate]).validate_migration()
+            with self.assertRaisesRegex(ValueError, "重复"):
+                replace(cfg, wall_layouts=[wall, replace(wall, id="new")]).validate_migration()
 
     def test_wall_only_connects_and_plays_authorized_channels(self) -> None:
         hik, dahua = SimulatedSDK(), SimulatedSDK()
@@ -2725,19 +2903,28 @@ class TestSurveillanceClient(unittest.TestCase):
             ))
             try:
                 win.show()
-                first_frames = []
-                start_live = sdk.start_realplay
+                # Sample both Qt and Win32 geometry together on the UI thread.
+                # The SDK worker can otherwise see two different layout passes.
+                prepared = {}
+                decoder_hwnd = VideoSurface.decoder_hwnd
 
-                def capture_live(user, channel, hwnd, *, stream_type):
-                    surface = win.video_grid.slots[channel - 33].surface
-                    first_frames.append(self._video_bounds(win, surface, hwnd))
-                    return start_live(user, channel, hwnd, stream_type=stream_type)
+                def capture_hwnd(surface):
+                    hwnd = decoder_hwnd(surface)
+                    prepared[surface] = (hwnd, self._video_bounds(win, surface, hwnd))
+                    return hwnd
 
-                with patch.object(sdk, "start_realplay", side_effect=capture_live):
+                with (patch.object(VideoSurface, "decoder_hwnd", capture_hwnd),
+                      patch.object(sdk, "start_realplay", wraps=sdk.start_realplay) as start_live):
                     win._on_connect_all()
                     self._wait_until(lambda: len(sdk.live) == 16)
-                for bounds in first_frames:
+                self.assertCountEqual([call.args[1] for call in start_live.call_args_list], range(33, 49))
+                for call in start_live.call_args_list:
+                    _, channel, hwnd = call.args
+                    surface = win.video_grid.slots[channel - 33].surface
+                    expected_hwnd, bounds = prepared[surface]
+                    self.assertEqual(hwnd, expected_hwnd)
                     self._assert_video_bounds(bounds)
+                    self._assert_video_bounds(self._video_bounds(win, surface, hwnd))
                 self.assertFalse(win.video_grid.testAttribute(Qt.WidgetAttribute.WA_NativeWindow))
                 surface = win.video_grid.slots[0].surface
                 is_visible = ctypes.windll.user32.IsWindowVisible
@@ -3052,6 +3239,199 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual(config.log_retention_days, 3650)
         self.assertTrue(config.suspend_live_on_playback)
 
+    def test_preview_before_names_and_metadata_edit_reuses_session(self):
+        sdk = SimulatedSDK()
+        dev = DeviceConfig(name="original", host="example", channel_remarks={"33": "custom"})
+        login = sdk.login
+        sdk.login = lambda *args: replace(login(*args), names_pending=True)
+        entered, release = threading.Event(), threading.Event()
+
+        def refresh(user, info):
+            entered.set()
+            release.wait(5)
+            return [replace(ch, name=f"camera-{ch.channel_no}") for ch in info.channels]
+
+        sdk.refresh_channels = refresh
+        win = MainWindow(sdk, Mock(), AppConfig(devices=[dev], grid_size=4, auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        self.addCleanup(release.set)
+        win._connect_initial_recorder()
+        self._wait_until(lambda: entered.is_set() and len(sdk.live) == 4)
+        handles = dict(sdk.live)
+        release.set()
+        grid = win.video_grid
+        self._wait_until(lambda: grid.slots[1].title_label.text() == "camera-34")
+        self.assertEqual(grid.slots[0].title_label.text(), "custom")
+        updated = replace(dev, name="renamed", group="floor", remark="east", web_url="https://example")
+        with (patch.object(win, "_selected_device_id", return_value=dev.id),
+              patch.object(DeviceDialog, "exec", return_value=True),
+              patch.object(DeviceDialog, "build_config", return_value=updated),
+              patch.object(win.device_manager, "disconnect_device") as disconnect):
+            win._on_edit_selected_device()
+            disconnect.assert_not_called()
+        self.assertIs(win.device_manager._watches[dev.id].device, updated)
+        self.assertEqual(grid.slots[0].assignment.device_name, updated.name)
+        self.assertEqual(sdk.live, handles)
+        self.assertEqual(sdk.logins, ["example"])
+
+    def test_cancelled_recording_search_closes_hik_and_stops_dahua_split(self):
+        start = datetime(2026, 1, 1)
+        end = start + timedelta(days=30)
+        token = threading.Event()
+        hik, dahua = HikSDK(), DahuaSDK()
+        dll = Mock()
+        dll.NET_DVR_FindFile_V40.return_value = 13
+        def next_file(*args):
+            token.set()
+            return NET_DVR_ISFINDING
+
+        dll.NET_DVR_FindNextFile_V40.side_effect = next_file
+        with patch.object(hik, "_require_dll", return_value=dll):
+            self.assertEqual(hik.find_recordings(1, 33, start, end, cancelled=token.is_set), [])
+        dll.NET_DVR_FindClose_V30.assert_called_once_with(13)
+        token.clear()
+        dahua._dll = Mock()
+
+        def query(user, channel, kind, first, last, unused, records, size, count, *args):
+            count._obj.value = len(records)
+            token.set()
+            return True
+
+        dahua._dll.CLIENT_QueryRecordFile.side_effect = query
+        self.assertEqual(dahua.find_recordings(1, 0, start, end, cancelled=token.is_set), [])
+        dahua._dll.CLIENT_QueryRecordFile.assert_called_once()
+
+    def test_hik_quick_enumeration_skips_name_calls(self):
+        sdk = HikSDK()
+        with (patch.object(sdk, "_require_dll", return_value=Mock()),
+              patch.object(sdk, "_query_isapi_channel_names") as names,
+              patch.object(sdk, "_get_piccfg_channel_name") as pictures):
+            channels = sdk.enumerate_channels(1, 8, 1, 0, 33, retry_names=False)
+            self.assertEqual(len(channels), 8)
+            names.assert_not_called()
+            pictures.assert_not_called()
+
+    def test_cached_day_bypasses_blocked_query_and_refresh_renews_timestamp(self):
+        dev, sdk = DeviceConfig(), SimulatedSDK()
+        win = MainWindow(sdk, Mock(), AppConfig(devices=[dev], auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        self.addCleanup(sdk.release_search.set)
+        win._on_connect_all()
+        self._wait_until(lambda: win.device_manager.get_session(dev.id).status == "online")
+        panel = win.playback_panel
+        win._jump_to_playback(dev.id, 35)
+        self._wait_until(lambda: panel._play_handle >= 0)
+        key = panel._result_query
+        panel._day_cache[key] = (0, panel._day_cache[key][1])
+        panel.search_btn.click()
+        self._wait_until(lambda: panel._play_handle >= 0)
+        stamp = panel._day_cache[key][0]
+        self.assertGreater(stamp, 0)
+        panel.select_camera(dev.id, 34)
+        self._wait_until(sdk.first_search.is_set)
+        token = panel._inflight["day"]
+        panel.select_camera(dev.id, 35)
+        self.assertTrue(token.is_set())
+        self._wait_until(lambda: panel._play_handle >= 0, timeout=1)
+        self.assertEqual(panel._day_cache[key][0], stamp)
+        self.assertEqual(panel._result_query, key)
+
+    def test_parallel_playback_seek_restarts_only_failed_channel(self):
+        backend = SimulatedSDK()
+        dev = DeviceConfig()
+        win = MainWindow(DeviceSDK(backend, SimulatedSDK()), Mock(), AppConfig(devices=[dev], auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        win._on_connect_all()
+        self._wait_until(lambda: win.device_manager.get_session(dev.id).status == "online")
+        win._switch_tab(1, camera=(dev.id, None))
+        panel = win.playback_panel
+        barrier = threading.Barrier(3)
+        original = backend.start_playback_by_time
+
+        def start(user, channel, *args):
+            if channel != 33:
+                barrier.wait(2)
+            return original(user, channel, *args)
+
+        tiles = [panel._primary_tile, *panel._secondary_tiles[:3]]
+        with patch.object(backend, "start_playback_by_time", side_effect=start):
+            panel.select_channels(dev.id, (33, 34, 35, 36))
+            self._wait_until(lambda: all(tile.handle >= 0 for tile in tiles))
+        handles = [tile.handle for tile in tiles]
+        target = panel._current_time + timedelta(minutes=5)
+        panel._on_timeline_seek(target)
+        self._wait_until(lambda: panel._seek_pending is None)
+        self.assertEqual(backend.seeks, [target] * 4)
+        self.assertEqual([tile.handle for tile in tiles], handles)
+        self.assertEqual(len(backend.playback_starts), 4)
+        bad = win.device_manager.sdk._target(handles[1])[1]
+
+        def seek(handle, target):
+            if handle == bad:
+                raise RuntimeError("seek failed")
+
+        backend.playback_seek_time = seek
+        panel._on_timeline_seek(target + timedelta(minutes=1))
+        self._wait_until(lambda: tiles[1].handle >= 0 and tiles[1].handle != handles[1])
+        self.assertEqual([tiles[i].handle for i in (0, 2, 3)], [handles[i] for i in (0, 2, 3)])
+        self.assertEqual(len(backend.playback_starts), 5)
+        self.assertEqual(backend.playback_starts[-1][0], 34)
+
+    def test_download_stall_checks_file_growth(self):
+        sdk = Mock()
+        start = datetime(2026, 1, 1)
+        end = start + timedelta(hours=8)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "raw.mp4"
+            dialog = ExportDialog(sdk, 1, 33, "camera", start, end, Path(tmp))
+            sdk.get_download_pos.side_effect = [5, 5, 5, 100]
+            clock = [0]
+
+            def grow(_):
+                clock[0] += 60
+                with raw.open("ab") as f:
+                    f.write(b"data")
+
+            with (patch("app.ui.export_dialog.time") as timer,
+                  patch.object(dialog._cancel, "wait", side_effect=grow)):
+                timer.monotonic.side_effect = lambda: clock[0]
+                dialog._download(33, start, end, raw)
+            sdk.get_download_pos.side_effect = [5, 5]
+            with (patch("app.ui.export_dialog.time") as timer,
+                  patch.object(dialog._cancel, "wait"), self.assertRaises(TimeoutError)):
+                timer.monotonic.side_effect = [0, 0, 91]
+                dialog._download(33, start, end, raw)
+            self.assertEqual(sdk.stop_download.call_count, 2)
+
+    def test_batch_download_continues_during_remux(self):
+        start = datetime(2026, 1, 1)
+        end = start + timedelta(hours=1)
+        remux_started, third_download = threading.Event(), threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dialog = ExportDialog(SimulatedSDK(), 1, 33, "camera", start, end, root,
+                                  additional_channels=((34, "b"), (35, "c")))
+
+            def download(channel, first, last, raw):
+                if channel == 34:
+                    third_download.wait(2)
+                if channel == 35 and remux_started.wait(2):
+                    third_download.set()
+                raw.write_bytes(b"data")
+
+            def remux(source, destination, **kwargs):
+                remux_started.set()
+                if not third_download.wait(2):
+                    raise TimeoutError()
+                return simulate_remux(source, destination)
+
+            with (patch.object(dialog, "_download", side_effect=download),
+                  patch("app.ui.export_dialog.find_ffmpeg_executable", return_value="ffmpeg"),
+                  patch("app.ui.export_dialog.remux_to_mp4", side_effect=remux)):
+                dialog._run(start, end, {n: root / f"{n}.mp4" for n in (33, 34, 35)}, False)
+            self.assertEqual(len(list(root.glob("*.mp4"))), 3)
+            self.assertFalse(list(root.glob(".qr-*")))
+
     def test_explicit_offline_and_unknown_status(self):
         offline = ChannelInfo(1, "offline", False)
         unknown = ChannelInfo(2, "unknown", False, status_known=False)
@@ -3115,6 +3495,208 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertIsNone(result)
             self.assertFalse(dest.exists())
             self.assertIn(".raw", message)
+
+    def test_preview_limits_and_retry_budget(self):
+        sdk = SimulatedSDK()
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()))
+        grid.set_preview_mode("compatible")
+        grid.set_grid_size(9)
+        grid.select_slot(4)
+        items = [("a" if i < 5 else "b", "device", int(i >= 5), i+33, str(i)) for i in range(9)]
+        release = threading.Event()
+        original = sdk.start_realplay
+        calls = []
+
+        def blocked(user, channel, *args, **kwargs):
+            calls.append((user, channel))
+            release.wait(5)
+            return original(user, channel, *args, **kwargs)
+
+        sdk.start_realplay = blocked
+        try:
+            grid.set_playlist_and_play(items)
+            self._wait_until(lambda: len(calls) >= 4)
+            self.assertEqual(sorted(user for user, _ in calls), [0, 0, 1, 1])
+            self.assertIn((0, 37), calls)
+            release.set()
+            self._wait_until(lambda: len(sdk.live) == 9)
+            grid.stop_all()
+            for idx, item in enumerate(items):
+                grid._schedule_preview_retry(idx, item, 0, 0)
+            with patch.object(grid, "play_in_slot", return_value=True) as play:
+                grid.retry_failed_previews()
+                self.assertEqual(sorted(call.args[1] for call in play.call_args_list), ["a", "a", "b", "b"])
+        finally:
+            release.set()
+            grid.shutdown()
+
+    def test_logout_drains_config_reads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        backend = Mock()
+        sdk = DeviceSDK(backend, None)
+        handle = sdk._register(backend, 7)
+        entered, release = threading.Event(), threading.Event()
+        backend.get_channel_motion.side_effect = lambda *_: (entered.set(), release.wait(4))
+        with ThreadPoolExecutor(2) as pool:
+            read = pool.submit(sdk.get_channel_motion, handle, 33)
+            try:
+                self.assertTrue(entered.wait(2))
+                closed = pool.submit(sdk.logout, handle)
+                self._wait_until(lambda: handle not in sdk._session_locks)
+                backend.logout.assert_not_called()
+                with self.assertRaises(RuntimeError):
+                    sdk.get_device_time(handle)
+            finally:
+                release.set()
+            read.result()
+            closed.result()
+        backend.logout.assert_called_once_with(7)
+
+    def test_ffmpeg_concatenates_aac_parts(self):
+        exe = find_ffmpeg_executable()
+        self.assertIsNotNone(exe)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "recording.mp4"
+            part = src.with_name("recording_1.mp4")
+            out = src.with_name("output.mp4")
+            subprocess.run([exe, "-loglevel", "error", "-f", "lavfi", "-i", "color=s=160x120:d=1",
+                            "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=1", "-c:v", "libx264",
+                            "-c:a", "aac", str(src)], check=True, capture_output=True)
+            part.write_bytes(src.read_bytes())
+            ok, detail = remux_to_mp4(src, out)
+            self.assertTrue(ok, detail)
+            self.assertIn("直接保留 AAC", detail)
+            ok, detail = remux_to_mp4(src, out, parts=(part,), cancelled=lambda: False)
+            self.assertTrue(ok, detail)
+            self.assertIn("AAC", detail)
+            subprocess.run([exe, "-loglevel", "error", "-xerror", "-i", str(out), "-map", "0:a",
+                            "-map", "0:v", "-f", "null", "-"], capture_output=True, check=True)
+
+    def test_split_export_retains_unmergeable_parts(self):
+        start = datetime(2026, 1, 1)
+        end = start + timedelta(minutes=65)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "saved.mp4"
+            path.write_bytes(b"old")
+            job = ExportDialog(SimulatedSDK(), 1, 33, "camera", start, end, path.parent)
+            job._split_minutes = 30
+            windows = []
+
+            def download(ch, first, last, raw):
+                windows.append((first, last))
+                raw.write_bytes(b"raw")
+                raw.with_name("recording_3.mp4").write_bytes(b"unknown")
+
+            with patch.object(job, "_download", side_effect=download):
+                output, message = job._export_one(33, start, end, path, True)
+            self.assertIsNone(output)
+            self.assertIn("编号不连续", message)
+            self.assertEqual(path.read_bytes(), b"old")
+            self.assertEqual(len(list(next(path.parent.glob("*.parts")).rglob("*.mp4"))), 6)
+            times = [start + timedelta(minutes=n) for n in (0, 30, 60, 65)]
+            self.assertEqual(windows, list(zip(times, times[1:])))
+
+    def test_background_queue_cancels_waiting_job(self):
+        from app.ui.export_center import ExportCenter
+        sdk = SimulatedSDK()
+        manager = DeviceManager(sdk)
+        session = manager.get_session("device")
+        session.status, session.user_id = "online", 1
+        center = ExportCenter(manager, None)
+        start = datetime(2026, 1, 1)
+        release, entered = threading.Event(), threading.Event()
+
+        def download(ch, first, last, raw):
+            entered.set()
+            release.wait(5)
+            raw.write_bytes(b"data")
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("app.ui.export_dialog.find_ffmpeg_executable", return_value="ffmpeg"),
+              patch("app.ui.export_dialog.remux_to_mp4", side_effect=simulate_remux)):
+            try:
+                jobs = [ExportDialog(sdk, 1, ch, str(ch), start, start+timedelta(minutes=2), Path(tmp))
+                        for ch in (33, 34)]
+                for job in jobs:
+                    job.center, job.device_id = center, "device"
+                    job._download = Mock(side_effect=download)
+                    QTimer.singleShot(0, job.export_button.click)
+                    QTimer.singleShot(10, job.background.click)
+                    job.exec()
+                self.assertTrue(entered.wait(1))
+                center.cancel.click()
+                self.assertTrue(jobs[1].future.cancelled())
+                release.set()
+                self._wait_until(lambda: not jobs[0]._running)
+                self.assertEqual(jobs[0].output_path.read_bytes(), b"data")
+                jobs[1]._download.assert_not_called()
+                center._clear()
+                self.assertEqual(center.list.topLevelItemCount(), 0)
+            finally:
+                release.set()
+                center.shutdown()
+
+    def test_wall_reserved_positions_are_never_started(self):
+        sdk = SimulatedSDK()
+        dev = DeviceConfig(name="cam", host="test")
+        data = dict(id="w", name="wall", password_hash="test", empty_slots=[0, 2], start_fullscreen=True,
+                    channels=[dict(device_id=dev.id, channel_no=i) for i in (33, 34)])
+        with self.assertRaises(ValueError):
+            WallLayout.from_dict({**data, "empty_slots": [0, 0]})
+        wall = WallLayout.from_dict(data)
+        window = WallWindow(sdk, AppConfig(devices=[dev]), wall)
+        try:
+            window.show()
+            self._wait_until(lambda: window.isFullScreen() and window.grid.slots[1].assignment
+                             and window.grid.slots[3].assignment)
+            self.assertEqual([s.assignment.channel_no if s.assignment else None for s in window.grid.slots[:4]],
+                             [None, 33, None, 34])
+            self.assertEqual(len(sdk.live), 2)
+            self.assertFalse(window._can_preview(dev.id, 1, -1))
+        finally:
+            window.close()
+
+    def test_wall_template_resolves_only_local_ids(self):
+        wall = WallLayout("layout", "test", "sensitive-hash",
+                          (WallChannel("a", 33, "private-label"), WallChannel("b", 34, "hidden")),
+                          4, AUTO_STREAM, 15, (1,), True)
+        data = wall.template_bytes()
+        self.assertNotIn(b"sensitive-hash", data)
+        self.assertNotIn(b"private-label", data)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wall.qrwall"
+            path.write_bytes(data)
+            draft = WallLayout.read_template(path, {"a"})
+            self.assertEqual(draft.positions, (WallChannel("a", 33, ""), None, None))
+            self.assertEqual((draft.id, draft.password_hash), ("", ""))
+            self.assertTrue(draft.start_fullscreen)
+            self.assertEqual(draft.rotation_seconds, 15)
+            editor = WallEditor(AppConfig(), DeviceManager(SimulatedSDK()), None, template=draft)
+            self.assertEqual(editor._positions(), draft.positions)
+            self.assertFalse(editor.password.text())
+            editor.close()
+            path.write_bytes(data.replace(b"QuickReplay.wall.v1", b"other"))
+            with self.assertRaises(ValueError):
+                WallLayout.read_template(path, {"a"})
+
+    def test_queued_export_preserves_changed_destination(self):
+        start = datetime(2026, 1, 1)
+        end = start + timedelta(minutes=5)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("app.ui.export_dialog.find_ffmpeg_executable", return_value="ffmpeg"),
+              patch("app.ui.export_dialog.remux_to_mp4", side_effect=simulate_remux)):
+            root = Path(tmp)
+            path = root / "file.mp4"
+            path.write_bytes(b"old")
+            job = ExportDialog(SimulatedSDK(), 1, 33, "camera", start, end, root)
+            job._overwrite_stat = path.stat()
+            path.write_bytes(b"updated")
+            job._download = lambda ch, first, last, raw: raw.write_bytes(b"new")
+            result, detail = job._export_one(33, start, end, path, True)
+            self.assertIsNone(result)
+            self.assertIn("目标文件已变更", detail)
+            self.assertEqual(path.read_bytes(), b"updated")
+            self.assertEqual(next(root.glob("*.parts/converted.mp4")).read_bytes(), b"new")
 
     def test_ui_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

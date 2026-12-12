@@ -1,45 +1,76 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QIODevice, QSaveFile, Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QVBoxLayout,
 )
 
-from app.config import GRID_SIZES, AppConfig, ConfigStore, WallChannel, WallLayout
+from app.config import AUTO_STREAM, GRID_SIZES, AppConfig, ConfigStore, WallChannel, WallLayout
 from app.device_manager import DeviceManager
 from app.security import MIN_WALL_PASSWORD_LENGTH, hash_password, wall_password_error
 from app.ui.wall_window import WallWindow
 
 
 class WallEditor(QDialog):
-    def __init__(self, config: AppConfig, manager: DeviceManager, wall: WallLayout | None, parent=None):
+    def __init__(self, config: AppConfig, manager: DeviceManager, wall: WallLayout | None, parent=None, *, template: WallLayout | None = None):
         super().__init__(parent)
         self.config = config
         self.manager = manager
         self.wall = wall
         self.result_layout = None
         self.devices = {device.id: device for device in config.devices if device.enabled}
-        self.setWindowTitle("编辑大屏" if wall else "新建大屏")
-        self.resize(760, 530)
+        source_wall = wall or template
+        importing = template is not None and not template.id
+        self.setWindowTitle("导入大屏模板" if importing else "编辑大屏" if wall else "复制大屏" if template else "新建大屏")
+        self.resize(850, 630)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
-        self.name = QLineEdit(wall.name if wall else "")
+        self.name = QLineEdit(source_wall.name if source_wall else "")
+        if importing:
+            layout.addWidget(QLabel("仅按本机已启用设备的 ID 匹配，未匹配的位置保留为空位。请核对通道并设置新密码。"))
+        elif template:
+            self.name.setText(f"{template.name} 副本")
         self.grid_size = QComboBox()
         self.grid_size.addItem("自动选择分屏", 0)
         for size in GRID_SIZES:
             self.grid_size.addItem(f"{size} 画面", size)
-        self.grid_size.setCurrentIndex(self.grid_size.findData(wall.grid_size if wall else 0))
+        self.grid_size.setCurrentIndex(self.grid_size.findData(source_wall.grid_size if source_wall else 0))
         self.password = QLineEdit(self)
         self.confirm = QLineEdit(self)
         for field in (self.password, self.confirm):
             field.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("大屏名称", self.name)
-        form.addRow("分屏布局", self.grid_size)
+        display = QHBoxLayout()
+        display.addWidget(self.grid_size, 1)
+        self.stream = QComboBox()
+        for value, label in ((-1, "跟随全局码流"), (0, "主码流"), (1, "子码流"), (AUTO_STREAM, "自动码流")):
+            self.stream.addItem(label, value)
+        self.stream.setCurrentIndex(self.stream.findData(source_wall.stream_type if source_wall else -1))
+        display.addWidget(self.stream, 1)
+        form.addRow("分屏与码流", display)
+        rotation = QHBoxLayout()
+        self.rotate = QCheckBox("多页时自动轮巡")
+        self.interval = QSpinBox()
+        self.interval.setRange(5, 3600)
+        self.interval.setSuffix(" 秒")
+        seconds = source_wall.rotation_seconds if source_wall else 0
+        self.interval.setValue(seconds or 30)
+        self.rotate.setChecked(bool(seconds))
+        self.interval.setEnabled(bool(seconds))
+        self.rotate.toggled.connect(self.interval.setEnabled)
+        rotation.addWidget(self.rotate)
+        rotation.addWidget(self.interval)
+        self.fullscreen = QCheckBox("观看登录后全屏")
+        self.fullscreen.setChecked(bool(source_wall and source_wall.start_fullscreen))
+        rotation.addWidget(self.fullscreen)
+        rotation.addStretch()
+        form.addRow("翻页间隔", rotation)
         if wall is None:
             self.password.setPlaceholderText(f"至少 {MIN_WALL_PASSWORD_LENGTH} 个字符")
             form.addRow("初始查看密码", self.password)
@@ -64,33 +95,54 @@ class WallEditor(QDialog):
         source.addLayout(device_row)
         self.source_status = QLabel()
         source.addWidget(self.source_status)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索通道号、名称或备注")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter_channels)
+        self.search.returnPressed.connect(self._add_selected)
+        source.addWidget(self.search)
         self.available = QListWidget()
         self.available.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.available.itemDoubleClicked.connect(self._add_channel)
         source.addWidget(self.available, 1)
         add_button = QPushButton("添加所选通道")
         add_button.clicked.connect(self._add_selected)
-        source.addWidget(add_button)
+        actions = QHBoxLayout()
+        actions.addWidget(add_button)
+        self.replace_button = QPushButton("替换右侧所选位置")
+        self.replace_button.clicked.connect(self._replace_selected)
+        actions.addWidget(self.replace_button)
+        source.addLayout(actions)
         columns.addLayout(source, 1)
 
         target = QVBoxLayout()
-        target.addWidget(QLabel("大屏通道（拖动排序）"))
+        self.summary = QLabel()
+        target.addWidget(self.summary)
         self.selected = QListWidget()
         self.selected.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.selected.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.selected.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         target.addWidget(self.selected, 1)
-        remove_button = QPushButton("移除所选通道")
+        tools = QHBoxLayout()
+        blank = QPushButton("添加空位")
+        blank.setToolTip("空位可拖动排序，之后可选中并替换为通道。")
+        blank.clicked.connect(lambda: self._append_channel(None))
+        remove_button = QPushButton("移除所选位置")
         remove_button.clicked.connect(self._remove_selected)
-        target.addWidget(remove_button)
+        tools.addWidget(blank)
+        tools.addWidget(remove_button)
+        target.addLayout(tools)
         columns.addLayout(target, 1)
         layout.addLayout(columns, 1)
-        if wall:
-            for channel in wall.channels:
+        self.selected.itemSelectionChanged.connect(self._update_actions)
+        self.available.itemSelectionChanged.connect(self._update_actions)
+        self.grid_size.currentIndexChanged.connect(self._update_actions)
+        if source_wall:
+            for channel in source_wall.positions:
                 self._append_channel(channel)
 
         buttons = QDialogButtonBox()
-        buttons.addButton("保存", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("保存", QDialogButtonBox.ButtonRole.AcceptRole).setProperty("accent", True)
         buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
@@ -98,10 +150,46 @@ class WallEditor(QDialog):
         self.device_combo.currentIndexChanged.connect(self._show_channels)
         self.manager.device_updated.connect(self._on_device_updated)
         self._show_channels()
+        self._update_actions()
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+
+    def _update_actions(self, *_args) -> None:
+        count = self.selected.count()
+        size = self.grid_size.currentData() or GRID_SIZES[-1]
+        self.summary.setText(f"大屏布局 · {count} 格 · {(count + size - 1) // size} 页（拖动排序）")
+        self.replace_button.setEnabled(len(self.available.selectedItems()) == len(self.selected.selectedItems()) == 1)
+
+    def _filter_channels(self) -> None:
+        text = self.search.text().strip().casefold()
+        for row in range(self.available.count()):
+            item = self.available.item(row)
+            hidden = text not in item.toolTip().casefold()
+            if hidden:
+                item.setSelected(False)
+            item.setHidden(hidden)
+        self._update_actions()
+
+    def _replace_selected(self) -> None:
+        incoming, outgoing = self.available.selectedItems(), self.selected.selectedItems()
+        if len(incoming) != 1 or len(outgoing) != 1:
+            return
+        channel = incoming[0].data(Qt.ItemDataRole.UserRole)
+        index = self.selected.row(outgoing[0])
+        if any(ref and i != index and (ref.device_id, ref.channel_no) == (channel.device_id, channel.channel_no)
+               for i, ref in enumerate(self._positions())):
+            QMessageBox.warning(self, "替换通道", "该通道已在大屏中，请拖动已有通道调整位置。")
+            return
+        self._set_channel(outgoing[0], channel)
 
     def _on_device_updated(self, device_id: str) -> None:
         if device_id == self.device_combo.currentData():
             self._show_channels()
+        for row in range(self.selected.count()):
+            item = self.selected.item(row)
+            ref = item.data(Qt.ItemDataRole.UserRole)
+            if ref and ref.device_id == device_id:
+                self._set_channel(item, ref)
 
     def _connect_device(self) -> None:
         device = self.devices.get(self.device_combo.currentData())
@@ -109,6 +197,8 @@ class WallEditor(QDialog):
             self.manager.connect_device(device)
 
     def _show_channels(self) -> None:
+        selected = {item.data(Qt.ItemDataRole.UserRole).channel_no for item in self.available.selectedItems()
+                    if item.data(Qt.ItemDataRole.UserRole).device_id == self.device_combo.currentData()}
         self.available.clear()
         device = self.devices.get(self.device_combo.currentData())
         self.connect_button.setEnabled(device is not None)
@@ -126,14 +216,37 @@ class WallEditor(QDialog):
             label = device.channel_label(channel)
             item = QListWidgetItem(label if channel.online else f"{label}（离线）", self.available)
             item.setData(Qt.ItemDataRole.UserRole, WallChannel(device.id, channel.channel_no, label))
+            item.setToolTip(f"通道 {channel.display_index} · SDK {channel.channel_no} · {channel.name} · {label}")
+            item.setSelected(channel.channel_no in selected)
+        self._filter_channels()
 
-    def _ordered_channels(self) -> tuple[WallChannel, ...]:
+    def _positions(self) -> tuple[WallChannel | None, ...]:
         return tuple(self.selected.item(row).data(Qt.ItemDataRole.UserRole) for row in range(self.selected.count()))
 
-    def _append_channel(self, channel: WallChannel) -> None:
+    def _ordered_channels(self) -> tuple[WallChannel, ...]:
+        return tuple(ref for ref in self._positions() if ref is not None)
+
+    def _append_channel(self, channel: WallChannel | None) -> None:
+        self._set_channel(QListWidgetItem(self.selected), channel)
+        self._update_actions()
+
+    def _set_channel(self, item: QListWidgetItem, channel: WallChannel | None) -> None:
+        if channel is None:
+            item.setText("预留空位")
+            return
         device = next((device for device in self.config.devices if device.id == channel.device_id), None)
         label = channel.label or f"通道 {channel.channel_no}"
-        item = QListWidgetItem(f"{device.name if device else '已移除设备'} · {label}", self.selected)
+        name = device.name if device else "已移除设备"
+        if device and not device.enabled:
+            name += "（已停用）"
+        if device:
+            session = self.manager.get_session(device.id)
+            live = next((ch for ch in session.channels if ch.channel_no == channel.channel_no), None)
+            if live:
+                label = device.channel_label(live)
+                channel = replace(channel, label=label)
+        item.setText(f"{name} · {label}")
+        item.setToolTip(f"{name} · SDK {channel.channel_no} · {label}")
         item.setData(Qt.ItemDataRole.UserRole, channel)
 
     def _add_channel(self, item: QListWidgetItem) -> None:
@@ -150,6 +263,7 @@ class WallEditor(QDialog):
         rows = sorted((self.selected.row(item) for item in self.selected.selectedItems()), reverse=True)
         for row in rows:
             self.selected.takeItem(row)
+        self._update_actions()
 
     def _save(self) -> None:
         name = self.name.text().strip()
@@ -172,7 +286,9 @@ class WallEditor(QDialog):
             self.result_layout = WallLayout(
                 self.wall.id if self.wall else uuid4().hex,
                 name, self.wall.password_hash if self.wall else hash_password(password),
-                channels, self.grid_size.currentData(),
+                channels, self.grid_size.currentData(), self.stream.currentData(),
+                self.interval.value() if self.rotate.isChecked() else 0,
+                tuple(i for i, ref in enumerate(self._positions()) if ref is None), self.fullscreen.isChecked(),
             )
             self.accept()
             return
@@ -186,32 +302,63 @@ class WallManagerDialog(QDialog):
         self.store = store
         self.manager = manager
         self.setWindowTitle("大屏管理")
-        self.resize(480, 360)
+        self.resize(660, 400)
         layout = QVBoxLayout(self)
+        self.status = QLabel()
+        layout.addWidget(self.status)
         self.list = QListWidget()
         layout.addWidget(self.list)
         self.list.itemDoubleClicked.connect(self._edit_current)
         row = QHBoxLayout()
+        create = QPushButton("新建大屏")
+        create.setProperty("accent", True)
         self.edit_button = QPushButton("编辑")
+        self.copy_button = QPushButton("复制布局")
         self.delete_button = QPushButton("删除")
         self.view_button = QPushButton("预览大屏")
         for button, handler in (
-            (QPushButton("新建大屏"), self._new), (self.edit_button, self._edit_current),
-            (self.delete_button, self._delete), (self.view_button, self._preview),
+            (create, self._new), (self.edit_button, self._edit_current),
+            (self.copy_button, self._copy), (self.delete_button, self._delete), (self.view_button, self._preview),
         ):
             button.clicked.connect(handler)
             row.addWidget(button)
         layout.addLayout(row)
         close = QPushButton("关闭")
         close.clicked.connect(self.accept)
-        layout.addWidget(close)
+        files = QHBoxLayout()
+        self.export_button = QPushButton("导出模板")
+        self.export_button.setToolTip("明文保存布局名称、设备 ID、通道号和显示选项，不含密码及通道备注。")
+        self.export_button.clicked.connect(self._export_template)
+        load = QPushButton("导入模板")
+        load.clicked.connect(self._import_template)
+        files.addWidget(load)
+        files.addWidget(self.export_button)
+        files.addStretch()
+        files.addWidget(close)
+        layout.addLayout(files)
         self.list.currentItemChanged.connect(self._update_buttons)
         self._refresh()
 
     def _refresh(self, wall_id: str = "") -> None:
         self.list.clear()
+        login = "已启用大屏密码登录" if self.config.wall_access_enabled else "未启用大屏密码登录"
+        if self.config.wall_access_enabled and not self.config.wall_layouts:
+            login = "仅管理员可登录，可在配置管理中恢复普通登录"
+        self.status.setText(f"{len(self.config.wall_layouts)} 个大屏 · {login}")
+        enabled = {dev.id for dev in self.config.devices if dev.enabled}
         for wall in self.config.wall_layouts:
-            item = QListWidgetItem(f"{wall.name} · {len(wall.channels)} 路", self.list)
+            stream = {-1: "跟随全局", 0: "主码流", 1: "子码流", AUTO_STREAM: "自动码流"}[wall.stream_type]
+            text = f"{wall.name} · {len(wall.channels)} 路 · {wall.page_size} 画面 · {wall.page_count} 页 · {stream}"
+            if wall.empty_slots:
+                text += f" · {len(wall.empty_slots)} 空位"
+            if wall.start_fullscreen:
+                text += " · 全屏"
+            if wall.rotation_seconds and wall.page_count > 1:
+                text += f" · 轮巡 {wall.rotation_seconds} 秒"
+            missing = sum(ref.device_id not in enabled for ref in wall.channels)
+            if missing:
+                text += f" · {missing} 路设备停用或缺失"
+            item = QListWidgetItem(text, self.list)
             item.setData(Qt.ItemDataRole.UserRole, wall)
             if wall.id == wall_id:
                 self.list.setCurrentItem(item)
@@ -224,7 +371,7 @@ class WallManagerDialog(QDialog):
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
     def _update_buttons(self, *_args) -> None:
-        for button in (self.edit_button, self.delete_button, self.view_button):
+        for button in (self.edit_button, self.copy_button, self.delete_button, self.view_button, self.export_button):
             button.setEnabled(self._current() is not None)
 
     def _commit(self, walls: list[WallLayout], wall_id: str = "") -> None:
@@ -240,6 +387,35 @@ class WallManagerDialog(QDialog):
         self.config.wall_access_enabled = enabled
         self._refresh(wall_id)
 
+    def _export_template(self) -> None:
+        wall = self._current()
+        if not wall:
+            return
+        picker = QFileDialog(self, "导出明文大屏模板", "layout.qrwall", "大屏模板 (*.qrwall)")
+        picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        picker.setDefaultSuffix("qrwall")
+        if not picker.exec():
+            return
+        path = picker.selectedFiles()[0]
+        if Path(path).suffix.lower() != ".qrwall":
+            QMessageBox.warning(self, "导出模板", "请使用 .qrwall 扩展名。")
+            return
+        output = QSaveFile(path)
+        data = wall.template_bytes()
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly) or output.write(data) != len(data) or not output.commit():
+            QMessageBox.warning(self, "导出模板失败", output.errorString())
+
+    def _import_template(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "导入大屏模板", "", "大屏模板 (*.qrwall)")
+        if not path:
+            return
+        try:
+            draft = WallLayout.read_template(Path(path), {dev.id for dev in self.config.devices if dev.enabled})
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "导入模板失败", str(exc))
+            return
+        self._edit(None, template=draft)
+
     def _new(self) -> None:
         self._edit(None)
 
@@ -247,8 +423,12 @@ class WallManagerDialog(QDialog):
         if (wall := self._current()) is not None:
             self._edit(wall)
 
-    def _edit(self, wall: WallLayout | None) -> None:
-        dialog = WallEditor(self.config, self.manager, wall, self)
+    def _copy(self) -> None:
+        if (wall := self._current()) is not None:
+            self._edit(None, template=wall)
+
+    def _edit(self, wall: WallLayout | None, *, template=None) -> None:
+        dialog = WallEditor(self.config, self.manager, wall, self, template=template)
         if dialog.exec() and (updated := dialog.result_layout) is not None:
             walls = [updated if item == wall else item for item in self.config.wall_layouts]
             if wall is None:
@@ -258,12 +438,17 @@ class WallManagerDialog(QDialog):
 
     def _delete(self) -> None:
         wall = self._current()
-        if wall and QMessageBox.question(self, "删除大屏", f"确定删除“{wall.name}”及其查看密码？") == QMessageBox.StandardButton.Yes:
+        if wall is None:
+            return
+        message = f"确定删除“{wall.name}”及其查看密码？"
+        if len(self.config.wall_layouts) == 1 and self.config.wall_access_enabled:
+            message += "\n删除后仍需使用管理密码登录。可在配置管理中关闭大屏密码登录。"
+        if QMessageBox.question(self, "删除大屏", message, defaultButton=QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
             self._commit([item for item in self.config.wall_layouts if item.id != wall.id])
 
     def _preview(self) -> None:
         if (wall := self._current()) is not None:
-            preview = WallWindow(self.manager.sdk, self.config, wall, parent=self)
+            preview = WallWindow(self.manager.sdk, self.config, wall, parent=self, admin_manager=self.manager)
             preview.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             preview.setWindowModality(Qt.WindowModality.WindowModal)
             preview.show()

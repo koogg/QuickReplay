@@ -603,6 +603,7 @@ class LoginResult:
     channels: list[ChannelInfo]
     name_refresh_due: float = 0.0
     name_refresh_offset: int = 0
+    names_pending: bool = False
 
 
 @dataclass
@@ -993,7 +994,7 @@ class HikSDK:
         ip_start = int(v30.byStartDChan) or 33
 
         try:
-            channels = self.enumerate_channels(user_id, analog_num, analog_start, ip_num, ip_start)
+            channels = self.enumerate_channels(user_id, analog_num, analog_start, ip_num, ip_start, retry_names=False)
         except Exception:
             self.logout(user_id)
             raise
@@ -1004,7 +1005,7 @@ class HikSDK:
             analog_start_chan=analog_start,
             ip_chan_num=ip_num,
             ip_start_chan=ip_start,
-            channels=channels,
+            channels=channels, names_pending=True,
         )
 
     def logout(self, user_id: int) -> None:
@@ -1199,7 +1200,7 @@ class HikSDK:
     ) -> list[ChannelInfo]:
         dll = self._require_dll()
         expected_names = frozenset(range(1, max(analog_num, ip_num) + 1))
-        isapi_names = self._query_isapi_channel_names(user_id, expected_names) if previous is None else None
+        isapi_names = self._query_isapi_channel_names(user_id, expected_names) if previous is None and retry_names else None
         known_names = {channel.channel_no: channel.name for channel in previous or []}
 
         def channel_name(ch_no: int, display_idx: int, fallback: str) -> str:
@@ -1211,7 +1212,7 @@ class HikSDK:
                 and not is_suspicious_channel_name(name)
             ):
                 return name
-            if ch_no in known_names and not retry_names:
+            if not retry_names:
                 return fallback
             if isapi_names is None:
                 isapi_names = self._query_isapi_channel_names(user_id, expected_names)
@@ -1378,7 +1379,12 @@ class HikSDK:
         now = time.monotonic()
         retry_names = bool(pending) and now >= login.name_refresh_due
         retry_picture_names = frozenset()
-        if retry_names:
+        if login.names_pending:
+            # Preserve the original full name lookup, off the first-frame path.
+            login.names_pending = False
+            retry_picture_names = frozenset(pending)
+            login.name_refresh_due = now + 60
+        elif retry_names:
             # Keep repeated per-channel reads bounded even on large recorders.
             offset = login.name_refresh_offset % len(pending)
             retry_picture_names = frozenset((pending[offset:] + pending[:offset])[:4])
@@ -1561,12 +1567,15 @@ class HikSDK:
                 err = int(dll.NET_DVR_GetLastError())
                 raise HikSDKError("实时抓图失败", err)
 
+    supports_search_cancel = True
+
     def find_recordings(
         self,
         user_id: int,
         channel_no: int,
         start_dt: datetime,
         stop_dt: datetime,
+        *, cancelled: Callable[[], bool] | None = None,
     ) -> list[RecordSegment]:
         dll = self._require_dll()
         cond = NET_DVR_FILECOND_V40()
@@ -1586,6 +1595,8 @@ class HikSDK:
         last_progress = time.monotonic()
         try:
             while True:
+                if cancelled and cancelled():
+                    return []
                 res = int(dll.NET_DVR_FindNextFile_V40(find_handle, ctypes.byref(data)))
                 if res == NET_DVR_ISFINDING:
                     if time.monotonic() - last_progress > 15:

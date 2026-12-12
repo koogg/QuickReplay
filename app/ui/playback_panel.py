@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
@@ -46,6 +46,7 @@ from app.hcnetsdk import (
 )
 
 from app.ui.export_dialog import ExportDialog
+from app.ui.export_center import ExportCenter
 from app.ui.icons import icon
 from app.ui.video_surface import VideoSurface
 
@@ -306,6 +307,8 @@ class _PlaybackResume:
 @dataclass
 class _PlaybackStream:
     camera: tuple[str, int, int]
+    start: datetime
+    end: datetime
     cancelled: threading.Event = field(default_factory=threading.Event)
     handle: int = -1
 
@@ -354,11 +357,12 @@ class PlaybackPanel(QWidget):
     log_emitted = Signal(str, str)
     fullscreen_requested = Signal()
     live_requested = Signal()
-    _search_finished = Signal(str, object, object, str)
+    _search_finished = Signal(str, object, object, object, str)
     _playback_finished = Signal(object, object, object)
     RETRY_DELAYS = (1, 3, 6)
     MAX_CHANNELS = 9
     DAY_CACHE_TTL = 20.0
+    HISTORY_CACHE_TTL = 900.0
 
     def __init__(
         self,
@@ -370,6 +374,7 @@ class PlaybackPanel(QWidget):
     ):
         super().__init__(parent)
         self.sdk = sdk
+        self.download_workers = 2
         self.device_manager = device_manager
         self.export_dir = export_dir
         self.capture_dir = capture_dir
@@ -391,7 +396,7 @@ class PlaybackPanel(QWidget):
         self._camera_models: dict[str, tuple[int, tuple[tuple[int, str, str, bool], ...]]] = {}
         self._desired_query: tuple | None = None
         self._desired_month: tuple | None = None
-        self._inflight: dict[str, tuple] = {}
+        self._inflight: dict[str, threading.Event] = {}
         self._search_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recordings")
         self._closing = False
         self._month_cache: dict[tuple, tuple[float, set[date]]] = {}
@@ -400,28 +405,29 @@ class PlaybackPanel(QWidget):
         self._result_query: tuple | None = None
         self._single_view = False
         self._grid_key: tuple | None = None
-        self._next_tile = 0
         self._tile_start_time: datetime | None = None
         self._resume: _PlaybackResume | None = None
         self._restore: _PlaybackResume | None = None
         self._user_stopped = False
         self._tile_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="playback-tile")
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recording-playback")
+        self._starting: list[Future] = []
         self._streams: dict[PlaybackTile, _PlaybackStream] = {}
         self._poll_pending = False
         self._seek_pending: threading.Event | None = None
         self._control_pending = None
 
         self._build_ui()
+        self.exports = ExportCenter(device_manager, self.window())
+        self.exports.saved.connect(self._remember_export)
         self._search_finished.connect(self._on_search_finished)
         self._playback_finished.connect(self._on_playback_finished, Qt.ConnectionType.QueuedConnection)
         self._day_timer = QTimer(self)
         self._day_timer.setSingleShot(True)
-        self._day_timer.setInterval(150)
         self._day_timer.timeout.connect(self._start_day_query)
         self._month_timer = QTimer(self)
         self._month_timer.setSingleShot(True)
-        self._month_timer.setInterval(300)
+        self._month_timer.setInterval(650)
         self._month_timer.timeout.connect(self._request_month)
 
         self._osd_timer = QTimer(self)
@@ -432,7 +438,7 @@ class PlaybackPanel(QWidget):
         self._tile_timer = QTimer(self)
         self._tile_timer.setSingleShot(True)
         self._tile_timer.setInterval(30)
-        self._tile_timer.timeout.connect(self._start_next_tile)
+        self._tile_timer.timeout.connect(self._start_secondary_tiles)
         self._layout_playback_grid()
 
     def _build_ui(self) -> None:
@@ -482,7 +488,7 @@ class PlaybackPanel(QWidget):
         filters.addLayout(time_row)
 
         self.search_btn = QPushButton(icon("reload"), "刷新录像")
-        self.search_btn.clicked.connect(lambda: self._schedule_search(force=True))
+        self.search_btn.clicked.connect(lambda: self._schedule_search(force=True, bypass_cache=True))
         filters.addWidget(self.search_btn)
         filters.addStretch(1)
 
@@ -640,6 +646,8 @@ class PlaybackPanel(QWidget):
                 self._user_stopped = False
                 self._day_timer.stop()
                 self._month_timer.stop()
+                self._cancel_search("day")
+                self._cancel_search("month")
                 self._desired_query = None
                 self._desired_month = None
                 self._pending_day_cache = None
@@ -658,6 +666,9 @@ class PlaybackPanel(QWidget):
         self._day_timer.stop()
         self._month_timer.stop()
         self.stop_playback()
+        self._cancel_search("day")
+        self._cancel_search("month")
+        self.exports.shutdown()
         self._executor.shutdown(wait=True)
         self._tile_pool.shutdown(wait=True)
         self._search_pool.shutdown(wait=True, cancel_futures=True)
@@ -666,7 +677,7 @@ class PlaybackPanel(QWidget):
     def _play_handle(self) -> int:
         return self._primary_tile.handle
 
-    def _submit_playback(self, action, completed=None) -> None:
+    def _submit_playback(self, action, completed=None, *, parallel_start=False) -> None:
         def run() -> None:
             try:
                 result = action()
@@ -676,7 +687,18 @@ class PlaybackPanel(QWidget):
                 if completed is not None:
                     self._playback_finished.emit(completed, result, None)
 
-        self._executor.submit(run)
+        def coordinate() -> None:
+            # Only the coordinator touches this list. Drain all native starts
+            # before a stop, HWND reuse, seek, control or status poll.
+            if parallel_start:
+                self._starting.append(self._tile_pool.submit(run))
+                return
+            if self._starting:
+                wait(self._starting)
+                self._starting.clear()
+            run()
+
+        self._executor.submit(coordinate)
 
     def _on_playback_finished(self, completed, result, error) -> None:
         if not self._closing:
@@ -781,12 +803,13 @@ class PlaybackPanel(QWidget):
         channels = tuple(dict.fromkeys(channels))
         if device_id not in self._devices or len(channels) > self.MAX_CHANNELS:
             return
+        reselected = device_id == self._selected_device and channels == self._playback_channels
         self._selected_device = device_id
         self._playback_channels = channels
         self._selected_channel = channels[0] if channels else None
         self._single_view = False
         self._normalize_selection()
-        self._schedule_search(force=True)
+        self._schedule_search(force=True, bypass_cache=reselected)
 
     def _layout_playback_grid(self) -> None:
         visible = self._camera_entries()
@@ -845,25 +868,18 @@ class PlaybackPanel(QWidget):
         if self._active and self._play_handle >= 0 and any(
             tile.channel is not None for tile in self._secondary_tiles
         ):
-            self._next_tile = 0
             self._tile_start_time = start or self._current_time or self._active_play_start
             self._tile_timer.start()
 
-    def _start_next_tile(self) -> None:
+    def _start_secondary_tiles(self) -> None:
         if self._active_play_start is None or self._single_view or not self._active:
             return
-        if self._control_pending is not None:
+        if self._control_pending is not None or self._seek_pending is not None:
             self._tile_timer.start()
             return
-        tiles = [tile for tile in self._secondary_tiles if tile.channel is not None]
-        if self._next_tile >= len(tiles):
-            return
-        tile = tiles[self._next_tile]
-        self._next_tile += 1
-        if tile not in self._streams and tile.retry_due is None:
-            self._start_tile(tile, start=self._tile_start_time)
-        if self._next_tile < len(tiles):
-            self._tile_timer.start()
+        for tile in self._secondary_tiles:
+            if tile.channel is not None and tile not in self._streams and tile.retry_due is None:
+                self._start_tile(tile, start=self._tile_start_time)
 
     def _start_tile(self, tile: PlaybackTile, *, start: datetime | None = None) -> bool:
         camera = self._camera_key()
@@ -882,8 +898,9 @@ class PlaybackPanel(QWidget):
     ) -> None:
         tile.stage.setCurrentWidget(tile.placeholder)
         tile.placeholder.setText("正在定位回放…")
-        request = _PlaybackStream(camera)
+        request = _PlaybackStream(camera, start, end)
         self._streams[tile] = request
+        submitted = time.monotonic()
 
         def start_stream(hwnd: int, speed: int, paused: bool) -> None:
             if request.cancelled.is_set():
@@ -922,6 +939,7 @@ class PlaybackPanel(QWidget):
             tile.handle = request.handle
             tile.healthy_since = time.monotonic()
             if tile is self._primary_tile:
+                self.log_emitted.emit("INFO", f"通道 {camera[2]} 回放句柄就绪 {(time.monotonic() - submitted)*1000:.0f} ms")
                 self._set_play_time(start)
                 self._set_transport_enabled(True)
                 self._update_pause_button()
@@ -943,7 +961,9 @@ class PlaybackPanel(QWidget):
                 started(None, exc)
                 return
             speed, paused = self._speed, self._is_paused
-            self._submit_playback(lambda: start_stream(hwnd, speed, paused), started)
+            self._submit_playback(
+                lambda: start_stream(hwnd, speed, paused), started, parallel_start=tile is not self._primary_tile,
+            )
 
         # Reach the worker queue before exposing a surface that an old stream may still use.
         self._submit_playback(lambda: None, prepare)
@@ -1005,6 +1025,7 @@ class PlaybackPanel(QWidget):
         return None
 
     def refresh_devices(self, devices: list[DeviceConfig]) -> None:
+        previous = self._devices.get(self._selected_device)
         self._devices = {dev.id: dev for dev in devices if dev.enabled}
         device_ids = tuple(self._devices)
         models = {}
@@ -1017,7 +1038,8 @@ class PlaybackPanel(QWidget):
                     for ch in session.channels
                 )
                 models[dev.id] = (session.user_id, cameras)
-        if models == self._camera_models and device_ids == self._device_ids:
+        if (models == self._camera_models and device_ids == self._device_ids
+                and previous == self._devices.get(self._selected_device)):
             return
         old = self._camera_key()
         if old and models.get(old[0], (None,))[0] != old[1]:
@@ -1074,7 +1096,7 @@ class PlaybackPanel(QWidget):
             return dev_id, self._camera_models[dev_id][0], number
         return None
 
-    def _schedule_search(self, *_args, force: bool = False, try_next_channel: bool = False, refresh: bool = False) -> None:
+    def _schedule_search(self, *_args, force: bool = False, bypass_cache: bool = False, try_next_channel: bool = False, refresh: bool = False) -> None:
         if not refresh and not try_next_channel:
             self._restore = None
             self._user_stopped = False
@@ -1094,9 +1116,11 @@ class PlaybackPanel(QWidget):
         else:
             self.camera_title.setText("录像回放")
         if self._desired_month and self._desired_month[:3] != camera:
+            self._cancel_search("month")
             self._desired_month = None
             self.calendar.set_recorded_dates(set())
         if desired != self._desired_query or force:
+            self._cancel_search("day")
             if not try_next_channel:
                 self._unavailable_day_channels.clear()
             self._desired_query = desired
@@ -1105,14 +1129,14 @@ class PlaybackPanel(QWidget):
             self._populate_segments([])
             self._pending_day_cache = None
             if desired:
-                cached = None if force else self._day_cache.get(desired)
-                if (cached is not None and time.monotonic() - cached[0] < self.DAY_CACHE_TTL
-                        and "day" not in self._inflight):
+                cached = None if bypass_cache else self._day_cache.get(desired)
+                ttl = self.DAY_CACHE_TTL if start.date() >= date.today() else self.HISTORY_CACHE_TTL
+                if cached is not None and time.monotonic() - cached[0] < ttl:
                     # Reuse a very recent search so switching back to playback is instant.
                     self._pending_day_cache = cached[1]
                 else:
                     self.osd_label.setText("正在查询录像…")
-                self._day_timer.start()
+                self._day_timer.start(0 if self._pending_day_cache is not None else 150)
         if desired is None:
             self._pending_day_cache = None
             self._day_timer.stop()
@@ -1123,7 +1147,7 @@ class PlaybackPanel(QWidget):
             if self._play_handle < 0 and not self._resume_timer.isActive():
                 self.video_placeholder.setText("正在查询录像…")
         self._layout_playback_grid()
-        self._month_timer.start()
+        self._month_timer.start(650)
 
     def _show_idle_state(self, camera_selected: bool) -> None:
         dev = self._devices.get(self._selected_device) if self._selected_device else None
@@ -1147,29 +1171,45 @@ class PlaybackPanel(QWidget):
         self.osd_label.setText(message)
         self.video_placeholder.setText(message)
 
+    def _cancel_search(self, kind: str) -> None:
+        token = self._inflight.pop(kind, None)
+        if token is not None:
+            token.set()
+
     def _submit_search(self, kind: str, key: tuple) -> None:
         if self._closing or kind in self._inflight:
             return
-        self._inflight[kind] = key
+        token = self._inflight[kind] = threading.Event()
         _, user_id, channel, start, end = key
+        submitted = time.monotonic()
 
         def run() -> None:
             try:
-                found = self.sdk.find_recordings(user_id, channel, start, end)
+                if token.is_set():
+                    return
+                options = {"cancelled": token.is_set} if getattr(self.sdk, "supports_search_cancel", False) else {}
+                found = self.sdk.find_recordings(user_id, channel, start, end, **options)
+                if token.is_set():
+                    return
+                elapsed = (time.monotonic() - submitted) * 1000
+                query = "日" if kind == "day" else "月"
+                self.log_emitted.emit("INFO", f"通道 {channel} {query}录像查询 {elapsed:.0f} ms，共 {len(found)} 段")
                 if kind == "month":
                     # The calendar only needs dates; build them on the worker and avoid
                     # transferring and sorting a potentially large month result set.
                     days = set()
                     for segment in found:
+                        if token.is_set():
+                            return
                         first = max(segment.start_time, start).date()
                         last = min(segment.stop_time, end).date()
                         days.update(first + timedelta(days=n) for n in range((last - first).days + 1))
-                    self._search_finished.emit(kind, key, days, "")
+                    self._search_finished.emit(kind, token, key, days, "")
                     return
                 result = sorted(found, key=lambda segment: segment.start_time)
-                self._search_finished.emit(kind, key, result, "")
+                self._search_finished.emit(kind, token, key, result, "")
             except Exception as exc:
-                self._search_finished.emit(kind, key, None, str(exc))
+                self._search_finished.emit(kind, token, key, None, str(exc))
 
         self._search_pool.submit(run)
 
@@ -1179,12 +1219,10 @@ class PlaybackPanel(QWidget):
             self._pending_day_cache = None
             return
         if "day" in self._inflight:
-            # A search for an earlier query is still running; its completion
-            # re-enters here and then consumes the cached result.
             return
         cached, self._pending_day_cache = self._pending_day_cache, None
         if cached is not None:
-            self._on_search_finished("day", self._desired_query, cached, "")
+            self._apply_day_result(self._desired_query, cached, "")
             return
         self._submit_search("day", self._desired_query)
 
@@ -1199,13 +1237,16 @@ class PlaybackPanel(QWidget):
         next_month = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
         start = datetime.combine(first, dt_time())
         end = datetime.combine(next_month - timedelta(days=1), dt_time(23, 59, 59))
+        if self._desired_month != (*camera, start, end):
+            self._cancel_search("month")
         self._desired_month = (*camera, start, end)
         cached = self._month_cache.get(self._desired_month)
-        if cached and time.monotonic() - cached[0] < 120:
+        ttl = 1800 if next_month <= date.today() else 120
+        if cached and time.monotonic() - cached[0] < ttl:
             self._show_month_dates(cached[1])
             return
         self.calendar_status.setText("正在查找本月有录像的日期…")
-        if "day" in self._inflight:
+        if self._day_timer.isActive() or "day" in self._inflight:
             # Let the day query finish first: it gates first-frame latency, while
             # the month scan only decorates the calendar.
             self._month_timer.start(250)
@@ -1220,10 +1261,10 @@ class PlaybackPanel(QWidget):
         self.calendar.set_recorded_dates(dates)
         self.calendar_status.setText("蓝点表示当天有录像")
 
-    def _on_search_finished(self, kind: str, key: tuple, result: object, error: str) -> None:
-        self._inflight.pop(kind, None)
-        if self._closing:
+    def _on_search_finished(self, kind: str, token: threading.Event, key: tuple, result: object, error: str) -> None:
+        if self._closing or self._inflight.get(kind) is not token:
             return
+        self._inflight.pop(kind)
         if kind == "month":
             if error:
                 if key == self._desired_month:
@@ -1248,15 +1289,14 @@ class PlaybackPanel(QWidget):
             return
 
         segments = list(result or [])
-        if kind == "day" and not error:
-            previous = self._day_cache.get(key)
-            if previous is None or previous[1] != segments:
-                if previous is None and len(self._day_cache) >= 32:
-                    self._day_cache.pop(next(iter(self._day_cache)))
-                self._day_cache[key] = (time.monotonic(), segments)
+        if not error:
+            if key not in self._day_cache and len(self._day_cache) >= 32:
+                self._day_cache.pop(next(iter(self._day_cache)))
+            self._day_cache[key] = (time.monotonic(), segments)
+        self._apply_day_result(key, segments, error)
 
-        if key != self._desired_query:
-            self._start_day_query()
+    def _apply_day_result(self, key: tuple, segments: list[RecordSegment], error: str) -> None:
+        if key != self._desired_query or self._closing:
             return
         self._pending_day_cache = None
         _, _, channel, start, end = key
@@ -1399,39 +1439,60 @@ class PlaybackPanel(QWidget):
                 target_dt = min(candidates)
 
         stop = max(last for _, last in ranges)
-        group_visible = not self._single_view and len(self._playback_channels) > 1
-        if (not group_visible and self._play_handle >= 0 and self._active_play_start <= target_dt < self._active_play_end):
-            self._seek_single_playback(target_dt, stop)
+        if self._play_handle >= 0 and self._active_play_start <= target_dt < self._active_play_end:
+            self._seek_playback(target_dt, stop)
         else:
             self._start_playback_range(target_dt, stop, speed=self._speed, paused=self._is_paused)
             self._update_seek_editor(target_dt)
 
-    def _seek_single_playback(self, target: datetime, end: datetime) -> None:
-        request = self._streams[self._primary_tile]
+    def _seek_playback(self, target: datetime, end: datetime) -> None:
+        primary = self._streams[self._primary_tile]
+        streams = tuple(self._streams.items())
         if self._seek_pending is not None:
             self._seek_pending.set()
         pending = self._seek_pending = threading.Event()
+        self._tile_timer.stop()
         self._set_play_time(target)
         self._update_seek_editor(target)
         self.osd_label.setText(f"正在定位回放 · {target:%H:%M:%S}")
 
-        def seek() -> None:
-            if not pending.is_set() and not request.cancelled.is_set():
+        def seek(item):
+            tile, request = item
+            if pending.is_set() or request.cancelled.is_set():
+                return None
+            if request.handle < 0 or not request.start <= target < request.end:
+                return item
+            try:
                 self.sdk.playback_seek_time(request.handle, target)
+            except Exception as exc:
+                if not isinstance(exc, NotImplementedError):
+                    self.log_emitted.emit("WARN", f"通道 {request.camera[2]} 重新定位回放：{exc}")
+                return item
 
-        def finished(_result, error) -> None:
-            if self._seek_pending is not pending or self._streams.get(self._primary_tile) is not request:
+        def finished(results, error) -> None:
+            if self._seek_pending is not pending:
                 return
             self._seek_pending = None
-            if error is not None:
-                if not isinstance(error, NotImplementedError):
-                    self.log_emitted.emit("WARN", f"重新定位回放：{error}")
+            if self._streams.get(self._primary_tile) is not primary:
+                return
+            failures = list(filter(None, results or ()))
+            if error is not None or len(failures) == len(streams):
                 self._start_playback_range(target, end, speed=self._speed, paused=self._is_paused)
-            else:
-                self._resume = None
-                self._set_play_time(target)
+                return
+            self._resume = None
+            self._set_play_time(target)
+            for tile, request in failures:
+                if self._streams.get(tile) is not request:
+                    continue
+                self._stop_tile(tile)
+                if tile is self._primary_tile:
+                    self._active_play_start = target
+                    self._start_stream(tile, request.camera, target, end)
+                else:
+                    self._start_tile(tile, start=target)
+            self._queue_secondary_playback(start=target)
 
-        self._submit_playback(seek, finished)
+        self._submit_playback(lambda: self._run_tiles(seek, streams), finished)
 
     def _skip_seconds(self, seconds: int) -> None:
         if self._current_time is not None:
@@ -1714,6 +1775,10 @@ class PlaybackPanel(QWidget):
                 break
         return start, end
 
+    def _remember_export(self, output: Path) -> None:
+        self.export_dir = output.parent
+        self.export_btn.setToolTip(f"上次保存位置：{self.export_dir}")
+
     def _on_export_clicked(self) -> None:
         selection = self._selected_device_channel()
         if selection is None:
@@ -1730,13 +1795,14 @@ class PlaybackPanel(QWidget):
         )
         dialog = ExportDialog(
             self.sdk, session.user_id, channel_no, f"{device_name} · {channel_name}",
-            start, end, self.export_dir, self, additional_channels=additional_channels,
+            start, end, self.export_dir, self.window(), additional_channels=additional_channels, download_workers=self.download_workers,
         )
+        dialog.center = self.exports
+        dialog.device_id = dev_id
         dialog.log_emitted.connect(self.log_emitted)
         dialog.exec()
-        if dialog.output_path is not None:
-            self.export_dir = dialog.output_path.parent
-            self.export_btn.setToolTip(f"上次保存位置：{dialog.output_path}")
+        if dialog.output_path is not None and not dialog._running:
             message = f"已导出 {dialog.output_count} 路录像" if additional_channels else f"已导出 {dialog.output_path.name}"
             self.osd_label.setText(message)
-        dialog.deleteLater()
+        if dialog.future is None:
+            dialog.deleteLater()

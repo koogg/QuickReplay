@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Lock
 from time import monotonic
+from typing import Callable
 
 from app.hcnetsdk import (
     ChannelInfo, LoginResult, RecordSegment, decode_device_text, is_default_channel_name,
@@ -216,16 +217,15 @@ class DahuaSDK:
             # Query both recorded stream types, with all recording reasons enabled.
             self._dll.CLIENT_SetDeviceMode(handle, 6, c.byref(Int(0)))
             self._dll.CLIENT_SetDeviceMode(handle, 8, c.byref(Int(RECORD_ALL)))
-            names = self._channel_names(handle)
             states = self._channel_states(handle, count)
             channels = [
                 ChannelInfo(
-                    n, names.get(n) or f"通道{n + 1}", states.get(n, 2) in (0, 2),
+                    n, f"通道{n + 1}", states.get(n, 2) in (0, 2),
                     display_index=n + 1, status_known=n in states,
                 )
                 for n in range(count) if states.get(n) != 4
             ]
-            return LoginResult(handle, _decode_device_text(result.info.serial), 0, 0, count, 0, channels)
+            return LoginResult(handle, _decode_device_text(result.info.serial), 0, 0, count, 0, channels, names_pending=True)
         except Exception:
             self.logout(handle)
             raise
@@ -298,6 +298,7 @@ class DahuaSDK:
         names = {}
         if missing_names and (now >= login.name_refresh_due or missing_names.difference(known)):
             names = self._channel_names(handle)
+            login.names_pending = False
             login.name_refresh_due = now + 60
         return [
             ChannelInfo(
@@ -352,7 +353,14 @@ class DahuaSDK:
         if not self._dll.CLIENT_DHPTZControlEx2(handle, channel, PTZ[command], 0, speed, 0, int(stop), None):
             raise self._error("大华云台控制失败")
 
-    def find_recordings(self, handle: int, channel: int, start: datetime, end: datetime) -> list[RecordSegment]:
+    supports_search_cancel = True
+
+    def find_recordings(
+        self, handle: int, channel: int, start: datetime, end: datetime,
+        *, cancelled: Callable[[], bool] | None = None,
+    ) -> list[RecordSegment]:
+        if cancelled and cancelled():
+            return []
         records = (_Record * 4096)()
         count = Int()
         if not self._dll.CLIENT_QueryRecordFile(
@@ -362,12 +370,14 @@ class DahuaSDK:
             if (self._dll.CLIENT_GetLastError() & 0x7fffffff) in (24, 31):
                 return []
             raise self._error("查询大华录像失败")
+        if cancelled and cancelled():
+            return []
         if count.value >= len(records):
             if (end - start).total_seconds() < 2:
                 raise RuntimeError("录像片段超过单次查询上限，请缩短时间范围")
             middle = start + timedelta(seconds=int((end - start).total_seconds() // 2))
-            left = self.find_recordings(handle, channel, start, middle)
-            right = self.find_recordings(handle, channel, middle, end)
+            left = self.find_recordings(handle, channel, start, middle, cancelled=cancelled)
+            right = self.find_recordings(handle, channel, middle, end, cancelled=cancelled)
             return list({(r.start_time, r.stop_time, r.file_name): r for r in left + right}.values())
         results = []
         for record in records[:max(0, min(len(records), count.value))]:

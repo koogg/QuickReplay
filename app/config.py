@@ -99,6 +99,10 @@ def _dpapi(data: bytes, *, protect: bool) -> bytes:
 
 GRID_SIZES = (1, 4, 9, 16, 32, 64)
 DEFAULT_GRID_SIZE = 16
+AUTO_STREAM_GRIDS = GRID_SIZES[1:]
+DEFAULT_AUTO_GRID = 9
+# (global starts per grid, starts per recorder)
+PREVIEW_LIMITS = {"compatible": (4, 2), "balanced": (6, 4), "fast": (8, 4)}
 AUTO_STREAM = 2  # UI preference only. Vendor calls always receive 0 or 1.
 DEFAULT_GROUP = "默认分组"
 STARTUP_CONNECT_MODES = ("first", "all", "none")
@@ -122,6 +126,10 @@ class DeviceConfig:
     vendor: str = "hikvision"
     web_url: str = ""
     channel_order: tuple[int, ...] = ()
+
+    @property
+    def endpoint(self) -> tuple[str, str, int]:
+        return self.vendor, self.host.strip().casefold(), self.port
 
     def ordered_channels(self, channels: list[ChannelInfo]) -> list[ChannelInfo]:
         if not self.channel_order:
@@ -177,15 +185,79 @@ class WallLayout:
     password_hash: str
     channels: tuple[WallChannel, ...]
     grid_size: int = 0
+    stream_type: int = -1  # -1 follows the global setting
+    rotation_seconds: int = 0
+    empty_slots: tuple[int, ...] = ()
+    start_fullscreen: bool = False
+
+    @property
+    def positions(self) -> tuple[WallChannel | None, ...]:
+        empty = set(self.empty_slots)
+        channels = iter(self.channels)
+        return tuple(None if i in empty else next(channels)
+                     for i in range(len(self.channels) + len(empty)))
+
+    @property
+    def page_size(self) -> int:
+        return self.grid_size or next((n for n in GRID_SIZES if n >= len(self.channels) + len(self.empty_slots)), GRID_SIZES[-1])
+
+    @property
+    def page_count(self) -> int:
+        return (len(self.channels) + len(self.empty_slots) + self.page_size - 1) // self.page_size
 
     @classmethod
     def from_dict(cls, data: dict) -> "WallLayout":
         layout_id, name, password_hash = (data.get(key) for key in ("id", "name", "password_hash"))
         if not all(isinstance(value, str) and value.strip() for value in (layout_id, name, password_hash)):
             raise ValueError("大屏布局缺少标识、名称或密码")
+        return cls._parse_layout(data, layout_id, password_hash)
+
+    def template_bytes(self) -> bytes:
+        # Explicit allowlist. Templates are plaintext and contain no credentials or channel labels.
+        payload = {
+            "format": "QuickReplay.wall.v1", "name": self.name,
+            "grid_size": self.grid_size, "stream_type": self.stream_type,
+            "rotation_seconds": self.rotation_seconds, "empty_slots": self.empty_slots,
+            "start_fullscreen": self.start_fullscreen,
+            "channels": [{"device_id": ref.device_id, "channel_no": ref.channel_no} for ref in self.channels],
+        }
+        return json.dumps(payload, ensure_ascii=False).encode()
+
+    @classmethod
+    def read_template(cls, path: Path, device_ids: set[str]) -> "WallLayout":
+        with path.open("rb") as stream:
+            data = stream.read(2_097_153)
+        if len(data) > 2_097_152:
+            raise ValueError("模板不能超过 2 MiB")
+        try:
+            raw = json.loads(data.decode("utf-8-sig"))
+            if (not isinstance(raw, dict) or raw.get("format") != "QuickReplay.wall.v1"
+                    or not isinstance(raw.get("name"), str) or not raw["name"].strip()
+                    or not isinstance(raw.get("channels"), list)
+                    or not isinstance(raw.get("empty_slots", []), list)
+                    or len(raw["channels"]) + len(raw.get("empty_slots", [])) > 8192):
+                raise ValueError("模板格式错误或超过 8192 格")
+            draft = cls._parse_layout(raw, "", "")
+        except (KeyError, TypeError, AttributeError, RecursionError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError("大屏模板格式错误") from exc
+        positions = [WallChannel(ref.device_id, ref.channel_no, "")
+                     if ref and ref.device_id in device_ids else None for ref in draft.positions]
+        return cls("", draft.name, "", tuple(ref for ref in positions if ref), draft.grid_size,
+                   draft.stream_type, draft.rotation_seconds, tuple(i for i, ref in enumerate(positions) if not ref),
+                   draft.start_fullscreen)
+
+    @classmethod
+    def _parse_layout(cls, data: dict, layout_id: str, password_hash: str) -> "WallLayout":
+        name = data["name"]
         grid_size = data.get("grid_size", 0)
         if type(grid_size) is not int or grid_size not in (0, *GRID_SIZES):
             raise ValueError("大屏布局分屏数无效")
+        stream = data.get("stream_type", -1)
+        rotation = data.get("rotation_seconds", 0)
+        if type(stream) is not int or stream not in (-1, 0, 1, AUTO_STREAM):
+            raise ValueError("大屏码流选项无效")
+        if type(rotation) is not int or (rotation != 0 and not 5 <= rotation <= 3600):
+            raise ValueError("大屏轮巡间隔无效")
         channels = []
         seen = set()
         for raw in data["channels"]:
@@ -198,7 +270,15 @@ class WallLayout:
             channels.append(WallChannel(device_id, channel_no, str(raw.get("label") or "")))
         if not channels:
             raise ValueError("大屏布局至少需要一个通道")
-        return cls(layout_id, name, password_hash, tuple(channels), grid_size)
+        empty = data.get("empty_slots", [])
+        fullscreen = data.get("start_fullscreen", False)
+        if (not isinstance(empty, list) or any(type(i) is not int or not 0 <= i < len(channels) + len(empty)
+                                               for i in empty) or len(set(empty)) != len(empty)):
+            raise ValueError("大屏预留位置无效")
+        if type(fullscreen) is not bool:
+            raise ValueError("大屏全屏设置无效")
+        return cls(layout_id, name.strip(), password_hash, tuple(channels), grid_size, stream, rotation,
+                   tuple(sorted(empty)), fullscreen)
 
 
 @dataclass
@@ -218,6 +298,27 @@ class AppConfig:
     wall_layouts: list[WallLayout] = field(default_factory=list)
     connect_all_on_start: bool = False
     log_retention_days: int = DEFAULT_LOG_RETENTION_DAYS
+    auto_stream_grid: int = DEFAULT_AUTO_GRID
+    download_workers: int = 2
+    preview_mode: str = "balanced"
+
+    def wall_usage(self, device_id: str) -> list[tuple[str, int]]:
+        return [(wall.name, count) for wall in self.wall_layouts
+                if (count := sum(ref.device_id == device_id for ref in wall.channels))]
+
+    def validate_migration(self) -> None:
+        # Old local configurations must remain accessible for repair.
+        endpoints = {}
+        for dev in self.devices:
+            if dev.endpoint in endpoints:
+                raise ValueError(f"设备“{dev.name}”与“{endpoints[dev.endpoint]}”的品牌、地址和端口重复。")
+            endpoints[dev.endpoint] = dev.name
+        names = {"管理员"}
+        for wall in self.wall_layouts:
+            name = wall.name.strip().casefold()
+            if name in names:
+                raise ValueError(f"大屏名称“{wall.name}”重复或与管理员名称冲突。")
+            names.add(name)
 
     def group_names(self) -> list[str]:
         names = [*self.groups, *(device.group for device in self.devices)]
@@ -346,6 +447,15 @@ class ConfigStore:
             log_retention_days = DEFAULT_LOG_RETENTION_DAYS
         log_retention_days = max(LOG_RETENTION_RANGE[0], min(LOG_RETENTION_RANGE[1], log_retention_days))
 
+        auto_grid = raw.get("auto_stream_grid", DEFAULT_AUTO_GRID)
+        workers = raw.get("download_workers", 2)
+        mode = raw.get("preview_mode", "balanced")
+        if not isinstance(mode, str) or mode not in PREVIEW_LIMITS:
+            raise ValueError("预览性能模式无效")
+        if type(auto_grid) is not int or auto_grid not in AUTO_STREAM_GRIDS:
+            raise ValueError("自动码流分屏设置无效")
+        if type(workers) is not int or workers not in (1, 2):
+            raise ValueError("下载并发设置无效")
         export_dir = str(raw.get("export_dir") or self.default_export_dir())
         capture_dir = str(raw.get("capture_dir") or self.default_capture_dir())
         saved_groups = raw.get("groups")
@@ -356,7 +466,7 @@ class ConfigStore:
             devices=devices,
             groups=groups,
             default_group=default_group,
-            grid_size=grid_size,
+            grid_size=grid_size, auto_stream_grid=auto_grid, download_workers=workers, preview_mode=mode,
             suspend_live_on_playback=raw.get("suspend_live_on_playback", False),
             stream_type=stream_type,
             auto_connect_on_start=bool(raw.get("auto_connect_on_start", True)),
@@ -374,6 +484,9 @@ class ConfigStore:
     def _encode_config(cfg: AppConfig, *, include_local_paths: bool) -> bytes:
         payload = {
             "grid_size": cfg.grid_size,
+            "auto_stream_grid": cfg.auto_stream_grid,
+            "download_workers": cfg.download_workers,
+            "preview_mode": cfg.preview_mode,
             "suspend_live_on_playback": cfg.suspend_live_on_playback,
             "groups": cfg.group_names(),
             "default_group": cfg.default_group,
@@ -406,6 +519,7 @@ class ConfigStore:
     def export_portable(self, path: Path, cfg: AppConfig, password: str) -> None:
         if path.suffix.lower() != PORTABLE_CONFIG_SUFFIX:
             raise ValueError(f"配置备份文件须使用 {PORTABLE_CONFIG_SUFFIX} 扩展名。")
+        cfg.validate_migration()
         payload = self._encode_config(cfg, include_local_paths=False)
         salt = os.urandom(_PORTABLE_SALT_SIZE)
         nonce = os.urandom(_PORTABLE_NONCE_SIZE)
@@ -436,6 +550,7 @@ class ConfigStore:
             cfg = self._decode_config(payload)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("备份中的配置数据无效。") from exc
+        cfg.validate_migration()
         cfg.export_dir = str(self.default_export_dir())
         cfg.capture_dir = str(self.default_capture_dir())
         return cfg

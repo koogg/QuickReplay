@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QDateTime, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QDateTimeEdit, QDialog, QFileDialog, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDateTimeEdit, QDialog, QFileDialog, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -23,16 +25,23 @@ class ExportDialog(QDialog):
     log_emitted = Signal(str, str)
     _progress = Signal(int, int, str)
     _finished = Signal(object)
+    changed = Signal(object)
+    completed = Signal(object)
 
     def __init__(
         self, sdk: HikSDK, user_id: int, channel_no: int, camera_label: str,
         start: datetime, end: datetime, directory: Path, parent=None,
-        *, additional_channels: tuple[tuple[int, str], ...] = (),
+        *, additional_channels: tuple[tuple[int, str], ...] = (), download_workers: int = 2,
     ):
         super().__init__(parent)
         self.sdk = sdk
         self.user_id = user_id
+        self.download_workers = download_workers
         self.directory = directory
+        self.destination = directory
+        self.center = None
+        self.device_id = ""
+        self.future = None
         self.channels = {channel_no: camera_label}
         self.channels.update(additional_channels)
         self.batch = len(self.channels) > 1
@@ -40,8 +49,11 @@ class ExportDialog(QDialog):
         self.channel_status: dict[int, QLabel] = {}
         self._percent: dict[int, int] = {}
         self.output_count = 0
+        self._overwrite_stat = None
         self._cancel = threading.Event()
         self._running = False
+        self._split_minutes = 0
+        self._part_progress = {}
         self._custom_path = False
         self.output_path: Path | None = None
 
@@ -95,6 +107,12 @@ class ExportDialog(QDialog):
             time_row.addWidget(caption)
             time_row.addWidget(editor)
         time_row.addStretch()
+        self.split = QComboBox()
+        self.split.addItem("按原时段下载", 0)
+        self.split.addItem("每 30 分钟分段", 30)
+        self.split.addItem("每 1 小时分段", 60)
+        self.split.setToolTip("分段下载后尝试合并为 MP4。无法确认格式或时长时保留原始分片。")
+        time_row.addWidget(self.split)
         root.addLayout(time_row)
 
         path_label = QLabel("保存目录" if self.batch else "保存位置")
@@ -123,6 +141,10 @@ class ExportDialog(QDialog):
         root.addWidget(self.progress)
 
         actions = QHBoxLayout()
+        self.background = QPushButton("后台运行")
+        self.background.clicked.connect(self.hide)
+        self.background.hide()
+        actions.addWidget(self.background)
         actions.addStretch()
         self.cancel_button = QPushButton(icon("close"), "取消")
         self.cancel_button.clicked.connect(self.reject)
@@ -205,11 +227,24 @@ class ExportDialog(QDialog):
                 path = path.with_name(path.name + ".mp4")
             overwrite = path.is_file()
             if overwrite:
+                try:
+                    self._overwrite_stat = path.stat()
+                except OSError as exc:
+                    self._show_status(f"无法检查原文件：{exc}")
+                    return
                 answer = QMessageBox.question(self, "覆盖文件", f"确认覆盖 {path.name}？")
                 if answer != QMessageBox.StandardButton.Yes:
                     return
             jobs = {channels[0]: path}
 
+        if self.center is not None:
+            session = self.center.manager.get_session(self.device_id)
+            if session.status != "online" or session.user_id != self.user_id:
+                self._show_status("设备会话已变更，请从当前回放重新导出。")
+                return
+        self.output_path = None
+        self.destination = path if self.batch else path.parent
+        self._split_minutes = self.split.currentData()
         self._cancel.clear()
         self._percent = dict.fromkeys(channels, 0)
         self._set_running(True)
@@ -220,9 +255,12 @@ class ExportDialog(QDialog):
         if self.batch:
             for channel in channels:
                 self.channel_status[channel].setText("等待导出")
-        threading.Thread(
-            target=self._run, args=(start, end, jobs, overwrite), daemon=True, name="recording-export",
-        ).start()
+        if self.center is not None:
+            self.center.submit(self, start, end, jobs, overwrite)
+        else:
+            threading.Thread(
+                target=self._run, args=(start, end, jobs, overwrite), daemon=True, name="recording-export",
+            ).start()
 
     def _update_export_button(self) -> None:
         self.export_button.setEnabled(not self._running and (not self.batch or any(
@@ -231,7 +269,8 @@ class ExportDialog(QDialog):
 
     def _set_running(self, running: bool) -> None:
         self._running = running
-        for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, *self.channel_checks.values()):
+        self.background.setVisible(running and self.center is not None)
+        for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, *self.channel_checks.values()):
             widget.setEnabled(not running)
         self._update_export_button()
         self.cancel_button.setEnabled(True)
@@ -248,8 +287,9 @@ class ExportDialog(QDialog):
         if self.batch:
             self.channel_status[channel].setText(message)
             self.channel_status[channel].setToolTip(message)
-        elif not self._cancel.is_set():
-            self._show_status(message)
+        if not self._cancel.is_set():
+            self._show_status(f"通道 {channel} · {message}" if self.batch else message)
+        self.changed.emit(self)
 
     def _on_finished(self, results: list[tuple[int, Path | None, str]]) -> None:
         succeeded = 0
@@ -278,7 +318,7 @@ class ExportDialog(QDialog):
             self.progress.setValue(100)
             if not self.batch:
                 self.path_edit.setText(str(self.output_path))
-            for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, *self.channel_checks.values()):
+            for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, *self.channel_checks.values()):
                 widget.setEnabled(False)
             self.export_button.hide()
             self.cancel_button.setText("完成")
@@ -287,76 +327,180 @@ class ExportDialog(QDialog):
             super().reject()
         elif self.batch:
             self.cancel_button.setText("关闭")
+        self.completed.emit(self)
+
+    def cancel_task(self) -> None:
+        if not self._running or self._cancel.is_set():
+            return
+        self._cancel.set()
+        self.cancel_button.setEnabled(False)
+        self._show_status("正在取消导出…")
+        self.changed.emit(self)
+        if self.future is not None and self.future.cancel():
+            self._on_finished([(ch, None, "已取消导出") for ch in self._percent])
 
     def reject(self) -> None:
         if self._running:
-            self._cancel.set()
-            self.cancel_button.setEnabled(False)
-            self._show_status("正在取消导出…")
+            self.cancel_task()
         elif self.output_path is not None:
             self.accept()
         else:
             super().reject()
 
     def _run(self, start: datetime, end: datetime, jobs: dict[int, Path], overwrite: bool) -> None:
+        if len(jobs) == 1:
+            channel, path = next(iter(jobs.items()))
+            try:
+                path, message = self._export_one(channel, start, end, path, overwrite)
+            except Exception as exc:
+                path, message = None, f"导出失败：{exc}"
+            if self.batch:
+                self._progress.emit(channel, 100, f"{message} · {path.name}" if path else message)
+            self._finished.emit([(channel, path, message)])
+            return
         results = []
-        with ThreadPoolExecutor(max_workers=min(2, len(jobs)), thread_name_prefix="recording-download") as pool:
-            pending = {
-                pool.submit(self._export_one, channel, start, end, path, overwrite): channel
-                for channel, path in jobs.items()
-            }
-            for future in as_completed(pending):
-                channel = pending[future]
-                try:
-                    path, message = future.result()
-                except Exception as exc:
-                    path, message = None, f"导出失败：{exc}"
-                results.append((channel, path, message))
-                if self.batch:
-                    self._progress.emit(channel, 100, f"{message} · {path.name}" if path else message)
+        queue = iter(jobs.items())
+        pending = {}
+        with (ThreadPoolExecutor(max_workers=self.download_workers, thread_name_prefix="recording-download") as downloads,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="recording-remux") as remux):
+            while True:
+                # Bound temporary disk usage even when the recorder outruns FFmpeg.
+                while len(pending) < 4 and (job := next(queue, None)) is not None:
+                    channel, path = job
+                    pending[downloads.submit(self._stage_download, channel, start, end, path)] = (channel, True)
+                if not pending:
+                    break
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    channel, downloading = pending.pop(future)
+                    try:
+                        result = future.result()
+                        if downloading and result is not None:
+                            task = remux.submit(self._publish, channel, result, jobs[channel], overwrite)
+                            pending[task] = (channel, False)
+                            continue
+                        path, message = result or (None, "已取消导出")
+                    except Exception as exc:
+                        path, message = None, f"导出失败：{exc}"
+                    results.append((channel, path, message))
+                    if self.batch:
+                        self._progress.emit(channel, 100, f"{message} · {path.name}" if path else message)
         self._finished.emit(results)
 
     def _export_one(
         self, channel: int, start: datetime, end: datetime, path: Path, overwrite: bool,
     ) -> tuple[Path | None, str]:
+        raw = self._stage_download(channel, start, end, path)
+        return self._publish(channel, raw, path, overwrite) if raw else (None, "已取消导出")
+
+    def _stage_download(self, channel: int, start: datetime, end: datetime, path: Path) -> Path | None:
         if self._cancel.is_set():
-            return None, "已取消导出"
+            return None
         path.parent.mkdir(parents=True, exist_ok=True)
         # Keep the download and the remuxed file on the destination volume.
         # Publishing is then a rename instead of copying every exported file twice.
         staging = path.parent / f".qr-{uuid.uuid4().hex[:8]}.tmp"
+        staging.mkdir()
+        raw = staging / "recording.mp4"
+        step = timedelta(minutes=self._split_minutes) if self._split_minutes else end - start
+        cursor = start
+        completed = 0
+        began = time.perf_counter()
         try:
-            staging.mkdir()
-            raw = staging / "recording.mp4"
-            self._download(channel, start, end, raw)
+            while cursor < end and not self._cancel.is_set():
+                until = min(cursor + step, end)
+                target = raw if not completed else staging / f"part-{completed:05}" / raw.name
+                target.parent.mkdir(exist_ok=True)
+                self._part_progress[channel] = ((cursor - start) / (end - start), (until - cursor) / (end - start))
+                self._download(channel, cursor, until, target)
+                if self._cancel.is_set():
+                    break
+                if not target.is_file() or not target.stat().st_size:
+                    raise RuntimeError(f"{cursor:%m-%d %H:%M} 起没有可导出的录像数据")
+                completed += 1
+                cursor = until
+            if self._cancel.is_set():
+                shutil.rmtree(staging, ignore_errors=True)
+                return None
+            self.log_emitted.emit("INFO", f"通道 {channel} 下载完成，耗时 {time.perf_counter()-began:.1f} 秒")
+            self._progress.emit(channel, 89, "等待封装 MP4…")
+            return raw
+        except Exception as exc:
+            if not self._cancel.is_set() and (completed or any(staging.rglob("recording_*.mp4"))):
+                saved = self._keep_parts(staging, path)
+                raise RuntimeError(f"{exc}，已完成 {completed} 段，保留数据（末段可能不完整）：{saved}，"
+                                   f"可从 {cursor:%Y-%m-%d %H:%M:%S} 重试") from exc
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        finally:
+            self._part_progress.pop(channel, None)
+
+    @staticmethod
+    def _keep_parts(staging: Path, path: Path) -> Path:
+        saved = path.with_suffix(f".{uuid.uuid4().hex[:8]}.parts")
+        try:
+            return staging.rename(saved)
+        except OSError:
+            return staging
+
+    @staticmethod
+    def _extra_parts(staging: Path) -> tuple[Path, ...]:
+        result = []
+        for folder in (staging, *sorted(staging.glob("part-*"))):
+            if folder != staging:
+                result.append(folder / "recording.mp4")
+            numbered = {}
+            for file in folder.glob("recording_*.mp4"):
+                match = re.fullmatch(r"recording_(\d+)\.mp4", file.name, re.I)
+                if not match or int(match[1]) in numbered:
+                    raise ValueError("无法确定录像分片顺序")
+                numbered[int(match[1])] = file
+            if numbered:
+                first = min(numbered)
+                if first not in (0, 1, 2) or max(numbered) - first + 1 != len(numbered):
+                    raise ValueError("录像分片编号不连续")
+                result.extend(numbered[i] for i in sorted(numbered))
+        return tuple(result)
+
+    def _publish(self, channel: int, raw: Path, path: Path, overwrite: bool) -> tuple[Path | None, str]:
+        staging = raw.parent
+        began = time.perf_counter()
+        cleanup = True
+        try:
             if self._cancel.is_set():
                 return None, "已取消导出"
-            if not raw.is_file() or raw.stat().st_size == 0:
-                raise RuntimeError("所选时间没有可导出的录像数据")
-            if any(staging.glob("recording_*.mp4")):
-                raise RuntimeError("录像下载生成了多段，请缩短时间范围后重试")
             result = raw
             message = ""
+            parts = self._extra_parts(staging)
             ffmpeg = find_ffmpeg_executable()
             if ffmpeg:
                 self._progress.emit(channel, 92, "正在封装 MP4…")
                 mp4 = staging / "converted.mp4"
-                ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set)
+                ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set, parts=parts)
                 if self._cancel.is_set():
                     return None, "已取消导出"
                 if ok:
                     result = mp4
-                    message = detail
+                    message = f"已合并 {len(parts)+1} 段，{detail}" if parts else detail
                 else:
                     self.log_emitted.emit("WARN", detail)
             if self._cancel.is_set():
                 return None, "已取消导出"
             if result == raw:
+                if parts:
+                    cleanup = False
+                    saved = self._keep_parts(staging, path)
+                    return None, f"未合并，原始录像分片已保留：{saved}"
                 # Never publish an unverified download over an existing MP4.
                 original = path.with_suffix(f".{uuid.uuid4().hex[:8]}.raw")
                 raw.rename(original)
                 return None, f"MP4 未生成，原始录像另存为 {original}"
             if overwrite:
+                before = self._overwrite_stat
+                now = path.stat()
+                if (before is None or not os.path.samestat(before, now)
+                        or before.st_mtime_ns != now.st_mtime_ns or before.st_size != now.st_size):
+                    raise RuntimeError("确认覆盖后目标文件已变更，未覆盖新文件")
                 result.replace(path)
             elif self.batch:
                 base = path
@@ -372,27 +516,56 @@ class ExportDialog(QDialog):
                     return None, "已取消导出"
             else:
                 result.rename(path)
+            self.log_emitted.emit("INFO", f"通道 {channel} 封装完成，耗时 {time.perf_counter()-began:.1f} 秒")
             return path, message
+        except Exception as exc:
+            cleanup = False
+            saved = self._keep_parts(staging, path)
+            return None, f"导出失败：{exc}，已保留录像：{saved}"
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            if cleanup:
+                shutil.rmtree(staging, ignore_errors=True)
 
     def _download(self, channel: int, start: datetime, end: datetime, raw: Path) -> None:
         handle = self.sdk.start_download_by_time(self.user_id, channel, start, end, raw)
         try:
+            offset, fraction = self._part_progress.get(channel, (0, 1))
             last_position = -1
-            last_progress = time.monotonic()
+            last_size = 0
+            began = reported = last_progress = time.monotonic()
             while not self._cancel.is_set():
                 percent = self.sdk.get_download_pos(handle)
                 if not 0 <= percent <= 100:
                     raise RuntimeError("录像机返回下载错误或所选时段没有录像")
                 if percent == 100:
                     return
-                if percent != last_position:
+                try:
+                    size = raw.stat().st_size + sum(p.stat().st_size for p in raw.parent.glob("recording_*.mp4"))
+                except OSError:
+                    size = last_size  # Some SDKs lock the file while writing.
+                now = time.monotonic()
+                if size > last_size:
+                    last_size = size
+                    last_progress = now
+                changed = percent > last_position
+                if changed:
                     last_position = percent
-                    last_progress = time.monotonic()
-                    self._progress.emit(channel, int(percent * 0.88), f"正在导出录像（{percent}%）…")
-                elif time.monotonic() - last_progress > 90:
+                    last_progress = now
+                elif now - last_progress > 90:
                     raise TimeoutError("录像下载超时")
+                if changed or now - reported >= 1:
+                    reported = now
+                    elapsed = now - began
+                    progress = offset + fraction * percent / 100
+                    text = f"下载 {progress:.0%}"
+                    if size and elapsed >= 1:
+                        mb = size / (1024 * 1024)
+                        prefix = "本段" if fraction < 1 else ""
+                        text += f" · {prefix}{mb:.1f} MiB · {mb/elapsed:.1f} MiB/s"
+                    if percent and elapsed >= 2:
+                        remaining = int(elapsed * (1 - progress) / (fraction * percent / 100))
+                        text += f" · 预计剩余 {remaining//60} 分 {remaining%60} 秒"
+                    self._progress.emit(channel, int(progress * 88), text)
                 self._cancel.wait(0.35)
         finally:
             self.sdk.stop_download(handle)
