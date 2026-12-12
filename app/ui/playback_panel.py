@@ -528,9 +528,7 @@ class PlaybackPanel(QWidget):
         self.video_placeholder = self._primary_tile.placeholder
         self.video_surface = self._primary_tile.surface
         self._primary_tile.double_clicked.connect(self._on_primary_double_clicked)
-        self._secondary_tiles = [PlaybackTile(video_area) for _ in range(self.MAX_CHANNELS - 1)]
-        for tile in self._secondary_tiles:
-            tile.double_clicked.connect(lambda slot=tile: self._focus_tile(slot))
+        self._secondary_tiles: list[PlaybackTile] = []
         left_layout.addWidget(video_area, 1)
 
         timeline_head = QHBoxLayout()
@@ -852,6 +850,10 @@ class PlaybackPanel(QWidget):
             layout.addWidget(primary, 0, 0)
             return
 
+        while len(self._secondary_tiles) < count - 1:
+            tile = PlaybackTile(layout.parentWidget())
+            tile.double_clicked.connect(lambda slot=tile: self._focus_tile(slot))
+            self._secondary_tiles.append(tile)
         extra = iter(self._secondary_tiles)
         for index, item in enumerate(visible):
             tile = primary if item is current else next(extra)

@@ -65,10 +65,12 @@ class WallWindow(QMainWindow):
             toolbar.addWidget(item)
         root.addWidget(self.toolbar)
 
-        self.grid = VideoGridWidget(sdk, Path(config.capture_dir), self, authorize_preview=self._can_preview)
+        self.grid = VideoGridWidget(sdk, Path(config.capture_dir), self,
+                                    authorize_preview=self._can_preview, grid_size=wall.page_size)
         root.addWidget(self.grid, 1)
+        self.grid.configure_streams(config, self.device_manager)
+        self.device_manager.stream_info.connect(self.grid.accept_stream_info)
         self.grid.set_preview_mode(config.preview_mode)
-        self.grid.set_grid_size(wall.page_size)
         stream = config.stream_type if wall.stream_type == -1 else wall.stream_type
         self.grid.set_default_stream(stream, config.auto_stream_grid)
         self.grid.page_state_changed.connect(self._page_changed)

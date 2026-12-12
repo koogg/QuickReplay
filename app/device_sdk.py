@@ -1,7 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from itertools import count
-from threading import Lock
+from threading import Event, Lock
 
 
 class DeviceSDK:
@@ -11,13 +12,67 @@ class DeviceSDK:
     # searches and PTZ each have an independent lane drained by logout.
     STREAM_LANES = 4
 
-    def __init__(self, hikvision, dahua):
+    def __init__(self, hikvision, dahua, *, log=None):
         self._backends = {"hikvision": hikvision, "dahua": dahua}
         self._handles = {}
         self._session_locks = {}
         self._streams = {}
+        self._log = log
+        self._hardware_decode = False
+        self._decoder_tasks = {}
+        self._decoder_running = False
+        self._decoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="decoder")
+        self._shutdown = Event()
         self._ids = count(1)
         self._lock = Lock()
+
+    def configure_video(self, preview_buffer: int, hardware_decode: bool) -> None:
+        with self._lock:
+            self._hardware_decode = hardware_decode
+            for backend in self._backends.values():
+                if backend is not None:
+                    backend.preview_buffer = preview_buffer
+                    backend.video_log = self._log
+
+    def _configure_decoders(self):
+        # Player ports are allocated asynchronously. Batch retries so a wall
+        # does not create a timer/thread per camera or delay the next login.
+        while not self._shutdown.wait(0.5):
+            with self._lock:
+                batch = tuple(self._decoder_tasks)
+            for handle in batch:
+                if self._shutdown.is_set():
+                    return
+                lock = self._stream_lock(handle)
+                if lock is None:
+                    continue
+                with lock:
+                    with self._lock:
+                        if handle not in self._decoder_tasks:
+                            continue
+                        owner, stop, _ = self._streams[handle]
+                        if owner not in self._session_locks:
+                            continue
+                        backend, native = self._handles[handle]
+                        self._decoder_tasks[handle] -= 1
+                        remaining = self._decoder_tasks[handle]
+                    try:
+                        accepted = backend.try_hardware_decode(native, playback=stop == "stop_playback")
+                    except Exception as exc:
+                        if self._log:
+                            self._log("WARN", f"海康流 {handle} 硬解接口异常：{exc}")
+                        accepted = False
+                    if accepted is None and remaining:
+                        continue
+                    with self._lock:
+                        self._decoder_tasks.pop(handle, None)
+                    if self._log:
+                        status = "播放库已接受硬解请求" if accepted else "未启用硬解，保留兼容播放路径"
+                        self._log("INFO" if accepted else "WARN", f"海康流 {handle} · {status}")
+            with self._lock:
+                if not self._decoder_tasks:
+                    self._decoder_running = False
+                    return
 
     def _register(self, backend, native, *, session=True):
         with self._lock:
@@ -95,6 +150,12 @@ class DeviceSDK:
             refresh = getattr(backend, "refresh_channels", None)
             return refresh(native, login) if refresh is not None else login.channels
 
+    def query_substreams(self, handle, channels):
+        with self._session_lock(handle, -4):
+            backend, native = self._target(handle)
+            probe = getattr(backend, "query_substreams", None)
+            return probe(native, channels) if probe else {}
+
     def get_channel_motion(self, handle, channel_no):
         return self._metadata("get_channel_motion", handle, channel_no)
 
@@ -106,7 +167,10 @@ class DeviceSDK:
 
     def cleanup(self):
         with self._lock:
+            self._shutdown.set()
+            self._decoder_tasks.clear()
             sessions = tuple(self._session_locks)
+        self._decoder_pool.shutdown(wait=True)
         errors = []
         for session in sessions:
             try:
@@ -144,6 +208,13 @@ class DeviceSDK:
             stream = self._start(method, handle, *args, **kwargs)
             with self._lock:
                 self._streams[stream] = (handle, stop_method, lock)
+                if (self._hardware_decode and not self._shutdown.is_set()
+                        and stop_method in ("stop_realplay", "stop_playback")
+                        and hasattr(self._handles[stream][0], "try_hardware_decode")):
+                    if not self._decoder_running:
+                        self._decoder_pool.submit(self._configure_decoders)
+                        self._decoder_running = True
+                    self._decoder_tasks[stream] = 5
             return stream
 
     def _stream_lock(self, handle):
@@ -159,6 +230,7 @@ class DeviceSDK:
 
     def _release_stream(self, handle):
         with self._lock:
+            self._decoder_tasks.pop(handle, None)
             stream = self._streams.pop(handle, None)
         if stream is not None:
             self._stop(stream[1], handle)
@@ -184,6 +256,15 @@ class DeviceSDK:
         backend, native = target
         get_activity = getattr(backend, "preview_last_data", None)
         return get_activity(native) if get_activity is not None else None
+
+    def set_preview_load(self, handle, reduced):
+        lock = self._stream_lock(handle)
+        if lock is None:
+            return False
+        with lock:
+            backend, native = self._target(handle)
+            update = getattr(backend, "set_preview_load", None)
+            return update(native, reduced) if update else not reduced
 
     def set_preview_sound(self, handle, enabled):
         self._call_stream("set_preview_sound", handle, enabled)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import ExitStack
 import os
 import threading
 import time
@@ -719,10 +720,14 @@ class HikSDK:
     """Thread-safe wrapper around Hikvision Win64 HCNetSDK.dll."""
 
     def __init__(self, sdk_lib_dir: Path | None = None, log_dir: Path | None = None):
-        self.sdk_lib_dir = (sdk_lib_dir or find_sdk_lib_dir()).resolve()
+        self._sdk_lib_dir = sdk_lib_dir.resolve() if sdk_lib_dir else None
         self.log_dir = log_dir
         self._dll: ctypes.WinDLL | None = None
-        self._dll_dir_handles: list[object] = []
+        self._dll_dirs = ExitStack()
+        self.preview_buffer = 0
+        self.video_log = None
+        self._decoder = None
+        self._throw_b = None
         self._initialized = False
         self._preview_sound_shared = False
         self._player = None
@@ -736,6 +741,12 @@ class HikSDK:
         self._exception_callback = _EXCEPTION_CALLBACK(self._on_exception)
 
     @property
+    def sdk_lib_dir(self) -> Path:
+        if self._sdk_lib_dir is None:
+            self._sdk_lib_dir = find_sdk_lib_dir().resolve()
+        return self._sdk_lib_dir
+
+    @property
     def is_initialized(self) -> bool:
         return self._initialized
 
@@ -743,33 +754,32 @@ class HikSDK:
         with self._lock:
             if self._initialized:
                 return
-            self._dll_dir_handles.append(os.add_dll_directory(str(self.sdk_lib_dir)))
-            com_dir = self.sdk_lib_dir / "HCNetSDKCom"
-            if com_dir.is_dir():
-                self._dll_dir_handles.append(os.add_dll_directory(str(com_dir)))
-
-            dll = ctypes.WinDLL(str(self.sdk_lib_dir / "HCNetSDK.dll"))
-            self._bind_signatures(dll)
-
-            self._configure_sdk_paths(dll)
-            if not dll.NET_DVR_Init():
-                err = int(dll.NET_DVR_GetLastError())
-                raise HikSDKError("海康 SDK 初始化失败", err)
-
-            dll.NET_DVR_SetConnectTime(3500, 1)
-            dll.NET_DVR_SetReconnect(10000, 1)
-            dll.NET_DVR_SetExceptionCallBack_V30(0, None, self._exception_callback, None)
-            dll.NET_DVR_SetAudioMode(AUDIO_MODE_EXCLUSIVE)
-            self._preview_sound_shared = False
-            if self.log_dir is not None:
+            with ExitStack() as dirs:
+                dirs.enter_context(os.add_dll_directory(str(self.sdk_lib_dir)))
+                com_dir = self.sdk_lib_dir / "HCNetSDKCom"
+                if com_dir.is_dir():
+                    dirs.enter_context(os.add_dll_directory(str(com_dir)))
+                dll = ctypes.WinDLL(str(self.sdk_lib_dir / "HCNetSDK.dll"))
+                self._bind_signatures(dll)
+                self._configure_sdk_paths(dll)
+                if not dll.NET_DVR_Init():
+                    raise HikSDKError("海康 SDK 初始化失败", int(dll.NET_DVR_GetLastError()))
                 try:
-                    self._enable_file_logging(dll, self.log_dir)
+                    dll.NET_DVR_SetConnectTime(3500, 1)
+                    dll.NET_DVR_SetReconnect(10000, 1)
+                    dll.NET_DVR_SetExceptionCallBack_V30(0, None, self._exception_callback, None)
+                    dll.NET_DVR_SetAudioMode(AUDIO_MODE_EXCLUSIVE)
+                    self._preview_sound_shared = False
+                    if self.log_dir is not None:
+                        self._enable_file_logging(dll, self.log_dir)
                 except Exception:
                     dll.NET_DVR_Cleanup()
                     raise
-
-            self._dll = dll
-            self._initialized = True
+                self._dll_dirs = dirs.pop_all()
+                self._dll = dll
+                self._initialized = True
+                if self.video_log:
+                    self.video_log("INFO", f"海康 SDK {self.sdk_version_text()} · {self.sdk_lib_dir}")
 
     @staticmethod
     def _enable_file_logging(dll: ctypes.WinDLL, directory: Path) -> None:
@@ -779,7 +789,8 @@ class HikSDK:
 
     def set_log_directory(self, directory: Path) -> None:
         with self._lock:
-            self._enable_file_logging(self._require_dll(), directory)
+            if self._initialized:
+                self._enable_file_logging(self._dll, directory)
             self.log_dir = directory
 
     def cleanup(self) -> None:
@@ -789,6 +800,8 @@ class HikSDK:
                     self._dll.NET_DVR_Cleanup()
                 finally:
                     self._initialized = False
+                    self._dll = self._decoder = self._throw_b = self._player = self._player_sound = None
+                    self._dll_dirs.close()
                     self._preview_activity.clear()
                     with self._playback_lock:
                         self._playback_sessions.clear()
@@ -879,6 +892,9 @@ class HikSDK:
         dll.NET_DVR_SetAudioMode.restype = BOOL
         dll.NET_DVR_GetRealPlayerIndex.argtypes = [LONG]
         dll.NET_DVR_GetRealPlayerIndex.restype = LONG
+        if hasattr(dll, "NET_DVR_GetPlayBackPlayerIndex"):
+            dll.NET_DVR_GetPlayBackPlayerIndex.argtypes = [LONG]
+            dll.NET_DVR_GetPlayBackPlayerIndex.restype = LONG
         dll.NET_DVR_OpenSound.argtypes = [LONG]
         dll.NET_DVR_OpenSound.restype = BOOL
         dll.NET_DVR_CloseSound.argtypes = []
@@ -1059,6 +1075,25 @@ class HikSDK:
         if not 0 < size <= len(out_buf):
             return None
         return self._parse_isapi_xml(bytes(out_buf[:size]))
+
+    def query_substreams(self, user_id, channels):
+        root = self._get_isapi_xml(user_id, "GET /ISAPI/Streaming/channels")
+        if root is None:
+            return {}
+        # Missing channels are inconclusive on NVRs with partial ISAPI support.
+        mapping = {ch.display_index: ch.channel_no for ch in channels}
+        result = {}
+        for node in root.findall(".//{*}StreamingChannel"):
+            identifier = node.findtext("{*}id", "").strip()
+            if not identifier.isdecimal() or len(identifier) > 9:
+                continue
+            index, stream = divmod(int(identifier), 100)
+            if stream != 2 or index not in mapping:
+                continue
+            flag = node.findtext("{*}Video/{*}enabled", node.findtext("{*}enabled", "")).strip().lower()
+            if flag in ("true", "false", "0", "1"):
+                result[mapping[index]] = flag in ("true", "1")
+        return result
 
     def _query_isapi_channel_names(
         self, user_id: int, expected: frozenset[int] | None = None,
@@ -1418,7 +1453,7 @@ class HikSDK:
         info.dwLinkMode = int(link_mode)  # 0-TCP
         info.hPlayWnd = ctypes.c_void_p(int(hwnd))
         info.bBlocked = 0  # Non-blocking pull for smooth multi-view
-        info.dwDisplayBufNum = 1
+        info.dwDisplayBufNum = self.preview_buffer or 1
 
         handle = int(dll.NET_DVR_RealPlay_V40(int(user_id), ctypes.byref(info), self._preview_callback, None))
         if handle < 0:
@@ -1454,6 +1489,40 @@ class HikSDK:
         closed = dll.NET_DVR_CloseSoundShare(handle) if self._preview_sound_shared else dll.NET_DVR_CloseSound()
         if not closed:
             raise HikSDKError("关闭预览声音失败", int(dll.NET_DVR_GetLastError()))
+
+    def set_preview_load(self, handle: int, reduced: bool) -> bool | None:
+        port = int(self._require_dll().NET_DVR_GetRealPlayerIndex(handle))
+        if port < 0:
+            return None
+        with self._lock:
+            if self._throw_b is None:
+                player = ctypes.WinDLL(str(self.sdk_lib_dir / "PlayCtrl.dll"))
+                setter = player.PlayM4_ThrowBFrameNum
+                setter.argtypes = [LONG, DWORD]
+                setter.restype = BOOL
+                self._throw_b = setter
+            setter = self._throw_b
+        return bool(setter(port, 2 if reduced else 0))
+
+    def try_hardware_decode(self, handle: int, *, playback: bool) -> bool | None:
+        """Called under the owning stream lock. None means the port is not ready."""
+        dll = self._require_dll()
+        getter = dll.NET_DVR_GetPlayBackPlayerIndex if playback else dll.NET_DVR_GetRealPlayerIndex
+        port = int(getter(handle))
+        if port < 0:
+            return None
+        with self._lock:
+            if self._decoder is None:
+                player = ctypes.WinDLL(str(self.sdk_lib_dir / "PlayCtrl.dll"))
+                setter = player.PlayM4_SetDecodeEngineEx
+                setter.argtypes = [LONG, DWORD]
+                setter.restype = BOOL
+                self._decoder = setter
+            setter = self._decoder
+        if setter(port, 1):  # HARD_DECODE_ENGINE
+            return True
+        setter(port, 0)  # SOFT_DECODE_ENGINE
+        return False
 
     def _try_player_sound(self, dll, handle: int) -> bool:
         port = int(dll.NET_DVR_GetRealPlayerIndex(handle))

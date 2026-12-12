@@ -108,6 +108,8 @@ class DahuaSDK:
     def __init__(self, directory: Path | None = None):
         self.directory = directory or Path(__file__).resolve().parent.parent / "sdk" / "dahua"
         self._dll = None
+        self.preview_buffer = 0
+        self.video_log = None
         self._directory_handle = None
         self._init_lock = Lock()
         self._callbacks = {}
@@ -161,6 +163,8 @@ class DahuaSDK:
             ),
             "StopDownload": (Int, Handle), "DHPTZControlEx2": (Int, Handle, Int, Dword, Int, Int, Int, Int, Ptr),
         }
+        if hasattr(dll, "CLIENT_SetPlayerBufNumber"):
+            forms["SetPlayerBufNumber"] = (Int, Handle, Dword)
         for name, (result, *args) in forms.items():
             method = getattr(dll, "CLIENT_" + name)
             method.argtypes = args
@@ -229,6 +233,30 @@ class DahuaSDK:
         except Exception:
             self.logout(handle)
             raise
+
+    def query_substreams(self, handle, channels):
+        output, status = c.create_string_buffer(1024 * 1024), Int()
+        if not self._dll.CLIENT_GetNewDevConfig(
+            handle, b"Encode", -1, output, len(output), c.byref(status), 2000,
+        ):
+            return {}
+        data = json.loads(_decode_device_text(output.value))
+        if isinstance(data, dict):
+            data = data.get("params", data)
+        table = data.get("table") if isinstance(data, dict) else data
+        if not isinstance(table, list):
+            return {}
+        result = {}
+        for ch in channels:
+            index = ch.channel_no
+            if not 0 <= index < len(table) or not isinstance(table[index], dict):
+                continue
+            extra = table[index].get("ExtraFormat")
+            if isinstance(extra, list) and extra and isinstance(extra[0], dict):
+                flag = extra[0].get("VideoEnable")
+                if type(flag) is bool:
+                    result[index] = flag
+        return result
 
     def _channel_names(self, handle: int) -> dict[int, str]:
         output, status = c.create_string_buffer(128 * 1024), Int()
@@ -320,6 +348,15 @@ class DahuaSDK:
         real = self._dll.CLIENT_RealPlayEx(handle, channel, hwnd, 0 if stream_type == 0 else 3)
         if not real:
             raise self._error("启动大华预览失败")
+        frames = self.preview_buffer
+        if frames:
+            set_buffer = getattr(self._dll, "CLIENT_SetPlayerBufNumber", None)
+            try:
+                accepted = set_buffer is not None and set_buffer(real, frames)
+            except OSError:
+                accepted = False
+            if not accepted and self.video_log:
+                self.video_log("WARN", f"大华通道 {channel} 未接受 {frames} 帧预览缓冲，保留 SDK 默认值")
         self._preview_activity[real] = monotonic()
         if not self._dll.CLIENT_SetRealDataCallBackEx2(real, self._preview_callback, 0, 0x01):
             self._preview_activity.pop(real, None)

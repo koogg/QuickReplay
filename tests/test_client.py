@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.app_info import load_app_info
+from app.stream_memory import StreamMemory
 from app.config import AUTO_STREAM, AppConfig, ConfigStore, DeviceConfig, WallChannel, WallLayout
 from app.security import hash_password, verify_password
 from app.ffmpeg_helper import find_ffmpeg_executable, remux_to_mp4
@@ -155,6 +156,18 @@ class TestSurveillanceClient(unittest.TestCase):
         if cls._owns_app:
             cls.addClassCleanup(cls._shutdown_application)
 
+    def setUp(self) -> None:
+        if self._owns_app:
+            # Run after the test's own cleanups. Closed widgets can still own
+            # native video surfaces and reference cycles through Qt signals.
+            self.addCleanup(self._dispose_test_windows)
+
+    def _dispose_test_windows(self) -> None:
+        for widget in self.qapp.topLevelWidgets():
+            if widget.parent() is None and isinstance(widget, (QDialog, MainWindow, WallWindow, VideoGridWidget)):
+                widget.deleteLater()
+        self.qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
     @classmethod
     def _shutdown_application(cls) -> None:
         # Dispose native windows on the GUI thread while Python and Qt are
@@ -168,7 +181,7 @@ class TestSurveillanceClient(unittest.TestCase):
     def test_main_window_closes_to_tray_and_exits_from_tray_menu(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             window = MainWindow(
-                SimulatedSDK(), ConfigStore(Path(tmp)), AppConfig(auto_connect_on_start=False),
+                SimulatedSDK(), ConfigStore(Path(tmp)), AppConfig(auto_connect_on_start=False, close_action="tray"),
                 minimize_to_tray=True,
             )
             try:
@@ -205,7 +218,7 @@ class TestSurveillanceClient(unittest.TestCase):
             instance = SingleInstance(data_dir)
             self.assertTrue(instance.start())
             window = MainWindow(
-                SimulatedSDK(), ConfigStore(data_dir), AppConfig(auto_connect_on_start=False),
+                SimulatedSDK(), ConfigStore(data_dir), AppConfig(auto_connect_on_start=False, close_action="tray"),
                 minimize_to_tray=True,
             )
             instance.window = window
@@ -434,14 +447,108 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual(loaded.log_retention_days, 45)
             self.assertEqual(loaded.stream_type, AUTO_STREAM)
 
+    def test_close_choice_and_layout_drafts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            cfg = store._decode_config(b'{}')
+            self.assertEqual((cfg.stream_type, cfg.close_action), (1, "ask"))
+            cfg.manage_password = hash_password("administrator")
+            dialog = SecurityDialog(cfg, store=store)
+            self.addCleanup(dialog.deleteLater)
+            self.assertEqual([dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
+                             ["启动设置", "下载与抓图", "登录与管理", "大屏管理", "配置迁移"])
+            self.assertEqual(dialog.tabs.currentIndex(), 0)
+            self.assertEqual(dialog.stream_choice.currentData(), 1)
+            dialog.close_choice.setCurrentIndex(dialog.close_choice.findData("exit"))
+            dialog._save()
+            saved = store._decode_config(store._encode_config(cfg, include_local_paths=True))
+            self.assertEqual(saved.close_action, "exit")
+            win = MainWindow(SimulatedSDK(), store, cfg)
+            self.addCleanup(win.close)
+            wall = WallLayout("id", "screen", hash_password("viewer"), (WallChannel("cam", 33, "A"),))
+            draft = SecurityDialog(replace(cfg), win, store=store)
+            self.addCleanup(draft.deleteLater)
+
+            def create(editor):
+                editor._commit([wall])
+
+            with patch.object(WallManagerDialog, "exec", create), patch.object(store, "save") as save:
+                draft.layout_button.click()
+                self.assertEqual(draft.wall_choice.currentText(), "screen")
+                self.assertEqual(cfg.wall_layouts, [])
+                draft.reject()
+                save.assert_not_called()
+
+    def test_main_close_prompt_remembers_only_confirmed_choices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(auto_connect_on_start=False)
+            store = ConfigStore(Path(tmp))
+            win = MainWindow(SimulatedSDK(), store, cfg, minimize_to_tray=True)
+            self.addCleanup(win._switch_login)
+            win.show()
+            choice = "取消"
+
+            def select():
+                box = QApplication.activeModalWidget()
+                box.checkBox().setChecked(True)
+                next(button for button in box.buttons() if button.text() == choice).click()
+
+            with (patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True),
+                  patch.object(store, "save") as save):
+                QTimer.singleShot(0, select)
+                self.assertFalse(win.close())
+                self.assertTrue(win.isVisible())
+                save.assert_not_called()
+                choice = "最小化到托盘"
+                QTimer.singleShot(0, select)
+                self.assertFalse(win.close())
+                self.assertEqual(cfg.close_action, "tray")
+                self.assertFalse(win.isVisible())
+                win.restore_from_tray()
+                self.assertFalse(win.close())
+                save.assert_called_once()
+                win.restore_from_tray()
+                cfg.close_action = "ask"
+                choice = "退出程序"
+                QTimer.singleShot(0, select)
+                self.assertTrue(win.close())
+                self.assertEqual(cfg.close_action, "exit")
+
+    def test_substream_zoom_switches_only_selected_slot(self):
+        sdk = SimulatedSDK()
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()))
+        self.addCleanup(grid.shutdown)
+        grid.set_grid_size(4)
+        grid.set_playlist_and_play([("dev", "cam", 1, n, str(n)) for n in (33, 34)])
+        def modes():
+            return [s.assignment.stream_type if s.assignment else None for s in grid.slots[:2]]
+        self._wait_until(lambda: modes() == [1, 1])
+        other = grid.slots[1].assignment.real_handle
+        QTest.mouseDClick(grid.slots[0].surface, Qt.MouseButton.LeftButton)
+        self._wait_until(lambda: modes() == [0, 1])
+        QTest.mouseDClick(grid.slots[0].surface, Qt.MouseButton.LeftButton)
+        self._wait_until(lambda: modes() == [1, 1])
+        self.assertEqual(grid.slots[1].assignment.real_handle, other)
+        grid.toggle_zoom(1)
+        self._wait_until(lambda: modes() == [1, 0])
+        grid.set_grid_size(9)
+        self._wait_until(lambda: modes() == [1, 1])
+
     def test_security_settings_apply_startup_stream_and_log_options(self) -> None:
-        config = AppConfig(auto_connect_on_start=False, log_retention_days=30)
+        config = AppConfig(auto_connect_on_start=False, log_retention_days=30, stream_type=0)
         dialog = SecurityDialog(config)
         try:
             dialog.stream_choice.setCurrentIndex(dialog.stream_choice.findData(1))
             dialog.startup_choice.setCurrentIndex(dialog.startup_choice.findData("all"))
             dialog.retention_spin.setValue(7)
+            dialog.substream_timeout.setValue(5)
+            dialog.low_load_preview.setChecked(False)
+            dialog.remember_streams.setChecked(False)
+            dialog.detect_streams.setChecked(False)
+            self.assertFalse(dialog.redetect.isEnabled())
             dialog._save()
+            self.assertEqual(config.substream_timeout, 5)
+            self.assertFalse(config.low_load_preview or config.remember_streams or config.detect_streams)
         finally:
             dialog.deleteLater()
         self.assertEqual(config.stream_type, 1)
@@ -631,7 +738,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 win._on_grid_changed(64)
                 self._wait_until(lambda: all(slot.assignment for slot in win.video_grid.slots))
                 self.assertEqual(len(sdk.live), 64)
-                self.assertEqual(set(stream for _, stream in sdk.live.values()), {0})
+                self.assertEqual(set(stream for _, stream in sdk.live.values()), {1})
                 self.assertEqual(win.video_grid.slots[1].title_label.text(), "入口")
                 win._on_grid_changed(32)
                 self.assertEqual(store.load().grid_size, 32)
@@ -1608,6 +1715,232 @@ class TestSurveillanceClient(unittest.TestCase):
             grid.shutdown()
             grid.close()
 
+    def test_fixed_substream_rejected_or_silent_only_switches_affected_tiles(self):
+        sdk = SimulatedSDK()
+        start = sdk.start_realplay
+        calls = []
+        now = [100.0]
+        activity = {}
+
+        def open_stream(user, channel, hwnd, *, stream_type):
+            calls.append((channel, stream_type))
+            if channel == 33 and stream_type == 1:
+                raise RuntimeError("no substream")
+            if channel == 36:
+                raise HikSDKError("permission denied", 2)
+            handle = start(user, channel, hwnd, stream_type=stream_type)
+            activity[handle] = now[0]
+            return handle
+
+        sdk.start_realplay = open_stream
+        sdk.preview_last_data = activity.get
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.close)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", side_effect=lambda: now[0]):
+            grid.set_playlist_and_play([("A", "A", 1, ch, str(ch)) for ch in range(33, 37)])
+            self._wait_until(lambda: all(slot.assignment for slot in grid.slots[:3])
+                             and grid.slots[3].placeholder.text() == "预览失败")
+            first, silent, healthy = grid.slots[:3]
+            self.assertEqual(first.assignment.stream_type, 0)
+            self.assertEqual(silent.assignment.stream_type, 1)
+            steady = healthy.assignment.real_handle
+            now[0] += grid.SUBSTREAM_START_TIMEOUT
+            activity[steady] = now[0]
+            grid._check_previews()
+            self._wait_until(lambda: silent.assignment is not None and silent.assignment.stream_type == 0)
+            self.assertEqual(healthy.assignment.real_handle, steady)
+            self.assertEqual(grid.default_stream, 1)
+            self.assertCountEqual(calls, [(33, 1), (33, 0), (34, 1), (34, 0), (35, 1), (36, 1)])
+
+            self.assertIsNone(grid.memory.preferred("A", 34))
+            now[0] += 0.1
+            activity[silent.assignment.real_handle] = now[0]
+            grid._check_previews()
+            self.assertEqual(grid.memory.preferred("A", 34), 0)
+            grid.stop_all()
+            grid.set_playlist_and_play([("A", "A", 1, 34, "34")])
+            self._wait_until(lambda: first.assignment is not None)
+            self.assertEqual(first.assignment.stream_type, 0)
+            self.assertEqual(calls.count((34, 1)), 1)
+
+    def test_stream_memory_expiry_persistence_and_device_edit(self):
+        device = DeviceConfig(host="camera.local")
+        cfg = AppConfig(devices=[device])
+        with tempfile.TemporaryDirectory() as tmp, patch("app.stream_memory.time") as clock:
+            path = Path(tmp) / "streams.dat"
+            clock.return_value = 1000000
+            memory = StreamMemory(path)
+            memory.configure(cfg)
+            memory.observe(device.id, 33, sub=False)
+            memory.observe(device.id, 34, sub=False, explicit=True)
+            memory.close()
+            self.assertNotIn(device.id.encode(), path.read_bytes())
+            memory = StreamMemory(path)
+            memory.configure(cfg)
+            self.assertEqual(memory.preferred(device.id, 33), 0)
+            clock.return_value += memory.SHORT + 1
+            self.assertIsNone(memory.preferred(device.id, 33))
+            self.assertEqual(memory.preferred(device.id, 34), 0)
+            memory.observe(device.id, 33, sub=False)
+            clock.return_value += memory.SHORT + 1
+            self.assertEqual(memory.preferred(device.id, 33), 0)
+            memory.observe(device.id, 33, sub=True)
+            self.assertEqual(memory.preferred(device.id, 33), 1)
+            clock.return_value += memory.WEEK
+            self.assertIsNone(memory.preferred(device.id, 34))
+            memory.configure(replace(cfg, devices=[replace(device, host="new.local")]), edited=True)
+            self.assertFalse(memory.entries)
+            memory.close()
+            self.assertFalse(path.exists())
+
+    def test_stream_settings_and_manual_redetect(self):
+        store = Mock(spec=ConfigStore)
+        cfg = AppConfig(auto_connect_on_start=False, grid_size=4)
+        win = MainWindow(SimulatedSDK(), store, cfg)
+        self.addCleanup(win.close)
+        grid = win.video_grid
+        grid.memory.observe("dev", 33, sub=False)
+        grid.set_playlist_and_play([("dev", "A", 1, 33, "33")])
+        slot = grid.slots[0]
+        self._wait_until(lambda: slot.assignment is not None)
+        self.assertEqual(slot.assignment.stream_type, 0)
+
+        def reset(dialog):
+            dialog.redetect.click()
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(SecurityDialog, "exec", reset), patch.object(win.device_manager, "detect_again") as probe:
+            win._on_security_settings()
+            probe.assert_called_once()
+        self._wait_until(lambda: slot.assignment is not None and slot.assignment.stream_type == 1)
+        self.assertFalse(grid.memory.entries)
+        store.save.assert_not_called()
+
+    def test_low_load_zoom_reuses_main_handle(self):
+        sdk = SimulatedSDK()
+        sdk.set_preview_load = Mock(return_value=True)
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.close)
+        self.addCleanup(grid.shutdown)
+        grid.accept_stream_info("A", 1, {33: False})
+        grid.set_playlist_and_play([("A", "A", 1, 33, "33")])
+        self._wait_until(lambda: sdk.set_preview_load.called)
+        handle = grid.slots[0].assignment.real_handle
+        self.assertEqual(grid.slots[0].assignment.stream_type, 0)
+        grid.toggle_zoom(0)
+        grid.exit_zoom()
+        self._wait_until(lambda: sdk.set_preview_load.call_count == 3)
+        self.assertEqual([c.args for c in sdk.set_preview_load.call_args_list],
+                         [(handle, True), (handle, False), (handle, True)])
+        self.assertEqual(sdk.next_handle, 1)
+        self.assertEqual(grid._stream_for(0, ("A", "A", 2, 33, "33")), 1)
+
+    def test_stream_probes_match_native_channel_numbers(self):
+        hik = HikSDK()
+        xml = ET.fromstring("""<R xmlns="urn:test"><StreamingChannel><id>102</id>
+            <Video><enabled>false</enabled></Video></StreamingChannel>
+            <StreamingChannel><id>201</id><enabled>true</enabled></StreamingChannel></R>""")
+        with patch.object(hik, "_get_isapi_xml", return_value=xml):
+            self.assertEqual(hik.query_substreams(1, [ChannelInfo(33, "a", display_index=1),
+                                                      ChannelInfo(34, "b", display_index=2)]), {33: False})
+        dahua = DahuaSDK()
+        dahua._dll = Mock()
+
+        def read(handle, key, channel, output, *args):
+            output.value = b'{"params":{"table":[{},{"ExtraFormat":[{"VideoEnable":false}]}]}}'
+            return True
+
+        dahua._dll.CLIENT_GetNewDevConfig.side_effect = read
+        self.assertEqual(dahua.query_substreams(2, [ChannelInfo(0, "a"), ChannelInfo(1, "b")]), {1: False})
+
+    def test_stream_probe_is_async_and_retired_session_is_ignored(self):
+        backend = SimulatedSDK()
+        started, release = threading.Event(), threading.Event()
+        def probe(user, channels):
+            started.set()
+            release.wait(timeout=3)
+            return {channels[0].channel_no: False}
+
+        backend.query_substreams = probe
+        sdk = DeviceSDK(backend, None)
+        manager = DeviceManager(sdk)
+        self.addCleanup(sdk.cleanup)
+        self.addCleanup(manager.shutdown)
+        self.addCleanup(release.set)
+        manager.detect_streams = True
+        results = []
+        manager.stream_info.connect(lambda *args: results.append(args))
+        device = DeviceConfig(host="test")
+        manager.connect_device(device)
+        self._wait_until(started.is_set)
+        user = manager.get_session(device.id).user_id
+        self.assertEqual(manager.get_session(device.id).status, "online")
+        # The metadata lane must not block the first live stream.
+        stream = sdk.start_realplay(user, 33, 123, stream_type=1)
+        self.assertFalse(results)
+        self.assertTrue(backend.live)
+        sdk.stop_realplay(stream)
+        manager.disconnect_device(device.id)
+        release.set()
+        self._wait_until(lambda: not sdk._handles)
+        QApplication.processEvents()
+        self.assertFalse(results)
+        manager.connect_device(device)
+        self._wait_until(lambda: bool(results))
+        self.assertEqual(results[0][2], {33: False})
+        self.assertNotEqual(user, results[0][1])
+
+    def test_hik_reduced_decode_parameters(self):
+        hik = HikSDK()
+        hik._throw_b = Mock(return_value=True)
+        dll = Mock()
+        dll.NET_DVR_GetRealPlayerIndex.side_effect = [-1, 0, 0]
+        with patch.object(hik, "_require_dll", return_value=dll):
+            self.assertIsNone(hik.set_preview_load(9, True))
+            self.assertTrue(hik.set_preview_load(9, True))
+            self.assertTrue(hik.set_preview_load(9, False))
+        self.assertEqual([call.args for call in hik._throw_b.call_args_list], [(0, 2), (0, 0)])
+
+    def test_stream_detection_can_be_disabled(self):
+        sdk = SimulatedSDK()
+        sdk.start_realplay = Mock(side_effect=RuntimeError("unavailable"))
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.close)
+        self.addCleanup(grid.shutdown)
+        grid.configure_streams(AppConfig(detect_streams=False), Mock())
+        grid.memory.observe("A", 33, sub=False)
+        grid.set_playlist_and_play([("A", "A", 1, 33, "33")])
+        self._wait_until(lambda: bool(grid._retries))
+        self.assertEqual(sdk.start_realplay.call_count, 1)
+        self.assertEqual(sdk.start_realplay.call_args.kwargs["stream_type"], 1)
+
+    def test_toolbar_stream_only_affects_current_preview(self):
+        store = Mock(spec=ConfigStore)
+        config = AppConfig(grid_size=1, auto_connect_on_start=False)
+        win = MainWindow(SimulatedSDK(), store, config)
+        self.addCleanup(win.close)
+        self.assertFalse(hasattr(win, "zoom3d_btn"))
+        grid = win.video_grid
+        grid.set_playlist_and_play([("A", "A", 1, ch, str(ch)) for ch in (33, 34)])
+        slot = grid.slots[0]
+        self._wait_until(lambda: slot.assignment is not None)
+        win.stream_pref_btn.click()
+        self._wait_until(lambda: slot.assignment is not None and slot.assignment.stream_type == 0)
+        self.assertEqual(win.stream_pref_btn.text(), "主码流")
+        win.next_page_btn.click()
+        self._wait_until(lambda: slot.assignment is not None and slot.assignment.channel_no == 34)
+        self.assertEqual(slot.assignment.stream_type, 1)
+        win._set_stream_mode(AUTO_STREAM)
+        self.assertEqual(grid.default_stream, AUTO_STREAM)
+        grid.play_channel_smart("A", "A", 1, 33, "33")
+        self.assertEqual(grid.default_stream, 1)
+        win._set_stream_mode(0)
+        win._on_stop_all_preview()
+        self.assertEqual(grid.default_stream, 1)
+        self.assertEqual(config.stream_type, 1)
+        store.save.assert_not_called()
+
     def test_auto_stream_changes_only_zoomed_slot_and_falls_back(self) -> None:
         sdk = SimulatedSDK()
         start = sdk.start_realplay
@@ -1670,7 +2003,7 @@ class TestSurveillanceClient(unittest.TestCase):
             release.set()
             self._wait_until(lambda: grid.slots[0].assignment)
             self.assertEqual(events, [True, False])
-            self.assertEqual(list(sdk.live.values()), [(35, 0)])
+            self.assertEqual(list(sdk.live.values()), [(35, 1)])
             self.assertFalse(sdk.sounding)
         finally:
             release.set()
@@ -2719,7 +3052,8 @@ class TestSurveillanceClient(unittest.TestCase):
 
         sdk.start_realplay = start_preview
         sdk.preview_last_data = activity.get
-        config = AppConfig(devices=[DeviceConfig(name="录像机", host="recorder")], auto_connect_on_start=False)
+        config = AppConfig(devices=[DeviceConfig(name="录像机", host="recorder")],
+                           auto_connect_on_start=False, stream_type=0)
         now = [100.0]
         with tempfile.TemporaryDirectory() as tmp, patch("app.ui.video_grid.monotonic", side_effect=lambda: now[0]):
             window = MainWindow(sdk, ConfigStore(Path(tmp)), config)
@@ -3159,8 +3493,14 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual(warning.call_count, 2)
             disconnect.assert_not_called()
         store.save.side_effect = None
-        win._set_stream_mode(1)
+        store.save.reset_mock()
+        win._set_stream_mode(0)
+        store.save.assert_not_called()
+        self.assertEqual(win.video_grid.default_stream, 0)
+        self.assertEqual(cfg.stream_type, 1)
+        self.assertTrue(win._commit_settings(log_retention_days=7))
         saved = store.save.call_args.args[0]
+        self.assertEqual(saved.stream_type, 1)
         self.assertEqual(saved.devices, [dev])
         self.assertEqual(saved.grid_size, 1)
         self.assertEqual(win.video_grid.grid_size, 1)
@@ -3367,9 +3707,10 @@ class TestSurveillanceClient(unittest.TestCase):
                 barrier.wait(2)
             return original(user, channel, *args)
 
-        tiles = [panel._primary_tile, *panel._secondary_tiles[:3]]
         with patch.object(backend, "start_playback_by_time", side_effect=start):
             panel.select_channels(dev.id, (33, 34, 35, 36))
+            self.assertEqual(len(panel._secondary_tiles), 3)
+            tiles = [panel._primary_tile, *panel._secondary_tiles]
             self._wait_until(lambda: all(tile.handle >= 0 for tile in tiles))
         handles = [tile.handle for tile in tiles]
         target = panel._current_time + timedelta(minutes=5)
@@ -3711,6 +4052,88 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertIn("目标文件已变更", detail)
             self.assertEqual(path.read_bytes(), b"updated")
             self.assertEqual(next(root.glob("*.parts/converted.mp4")).read_bytes(), b"new")
+
+    def test_lazy_video_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hik = HikSDK()
+            sdk = DeviceSDK(hik, DahuaSDK())
+            self.addCleanup(sdk.cleanup)
+            hik.set_log_directory(Path(tmp))
+            win = MainWindow(sdk, ConfigStore(Path(tmp)), AppConfig(grid_size=4, auto_connect_on_start=False))
+            self.addCleanup(win.close)
+            grid = win.video_grid
+            self.assertEqual(len(grid.slots), 4)
+            first = grid.slots[0]
+            grid.set_grid_size(9)
+            grid.set_grid_size(4)
+            self.assertIs(grid.slots[0], first)
+            self.assertEqual(len(grid.slots), 9)
+            win._switch_tab(0)
+            self.assertIsNone(win._playback_panel)
+            win._switch_tab(1)
+            panel = win._playback_panel
+            self.assertEqual(panel._secondary_tiles, [])
+            win._switch_tab(0)
+            win._switch_tab(1)
+            self.assertIs(panel, win._playback_panel)
+            self.assertFalse(hik.is_initialized)
+
+    def test_video_preferences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            cfg = AppConfig(hardware_decode=True, preview_buffer=6)
+            for local in (True, False):
+                saved = store._decode_config(store._encode_config(cfg, include_local_paths=local))
+                self.assertEqual(saved.hardware_decode, local)
+                self.assertEqual(saved.preview_buffer, 6)
+            for field, value in (("substream_timeout", 0), ("substream_timeout", True),
+                                 ("detect_streams", 1), ("remember_streams", "true"), ("low_load_preview", None)):
+                with self.assertRaises(ValueError):
+                    store._decode_config(store._encode_config(replace(cfg, **{field: value}), include_local_paths=True))
+            for value in (True, 4, "6"):
+                cfg.preview_buffer = value
+                with self.assertRaises(ValueError):
+                    store._decode_config(store._encode_config(cfg, include_local_paths=True))
+
+    def test_native_buffer_and_decoder_fallback(self):
+        hik = HikSDK()
+        dll = Mock()
+        dll.NET_DVR_RealPlay_V40.return_value = 19
+        hik.preview_buffer = 6
+        with patch.object(hik, "_require_dll", return_value=dll):
+            hik.start_realplay(1, 33, 42)
+            info = dll.NET_DVR_RealPlay_V40.call_args.args[1]
+            self.assertEqual(ctypes.cast(info, ctypes.POINTER(NET_DVR_PREVIEWINFO)).contents.dwDisplayBufNum, 6)
+            hik._decoder = Mock(side_effect=[False, True, True])
+            dll.NET_DVR_GetRealPlayerIndex.return_value = 0
+            dll.NET_DVR_GetPlayBackPlayerIndex.return_value = 12
+            self.assertFalse(hik.try_hardware_decode(19, playback=False))
+            self.assertTrue(hik.try_hardware_decode(20, playback=True))
+            self.assertEqual([c.args for c in hik._decoder.call_args_list], [(0, 1), (0, 0), (12, 1)])
+        dahua = DahuaSDK()
+        dahua._dll = Mock()
+        dahua._dll.CLIENT_RealPlayEx.return_value = 9
+        dahua.start_realplay(1, 0, 123)
+        dahua._dll.CLIENT_SetPlayerBufNumber.assert_not_called()
+        dahua.preview_buffer = 15
+        dahua.start_realplay(1, 0, 123)
+        dahua._dll.CLIENT_SetPlayerBufNumber.assert_called_once_with(9, 15)
+
+    def test_decoder_retry_and_cancellation(self):
+        backend = SimulatedSDK()
+        backend.try_hardware_decode = Mock(side_effect=[None, True])
+        log = Mock()
+        sdk = DeviceSDK(backend, None, log=log)
+        self.addCleanup(sdk.cleanup)
+        sdk.configure_video(6, True)
+        user = sdk.login("test", 1, "", "").user_id
+        stream = sdk.start_realplay(user, 33, 100, stream_type=0)
+        cancelled = sdk.start_realplay(user, 34, 101, stream_type=0)
+        sdk.stop_realplay(cancelled)
+        self._wait_until(lambda: log.called)
+        self.assertEqual([c.args for c in backend.try_hardware_decode.call_args_list], [(1,), (1,)])
+        self.assertFalse(sdk._decoder_tasks)
+        sdk.stop_realplay(stream)
 
     def test_ui_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

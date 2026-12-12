@@ -78,7 +78,7 @@ class WallEditor(QDialog):
         else:
             self.password.hide()
             self.confirm.hide()
-            form.addRow(QLabel("查看密码可在“配置管理 → 大屏查看密码”中重设。"))
+            form.addRow(QLabel("查看密码可在“配置管理 → 大屏管理”中重设。"))
         layout.addLayout(form)
 
         columns = QHBoxLayout()
@@ -296,7 +296,7 @@ class WallEditor(QDialog):
 
 
 class WallManagerDialog(QDialog):
-    def __init__(self, config: AppConfig, store: ConfigStore, manager: DeviceManager, parent=None):
+    def __init__(self, config: AppConfig, store: ConfigStore | None, manager: DeviceManager, parent=None):
         super().__init__(parent)
         self.config = config
         self.store = store
@@ -304,6 +304,8 @@ class WallManagerDialog(QDialog):
         self.setWindowTitle("大屏管理")
         self.resize(660, 400)
         layout = QVBoxLayout(self)
+        if store is None:
+            layout.addWidget(QLabel("当前正在编辑草稿，关闭后请在配置管理中保存。"))
         self.status = QLabel()
         layout.addWidget(self.status)
         self.list = QListWidget()
@@ -377,12 +379,13 @@ class WallManagerDialog(QDialog):
     def _commit(self, walls: list[WallLayout], wall_id: str = "") -> None:
         first_wall = bool(walls and not self.config.wall_layouts)
         enabled = self.config.wall_access_enabled or (first_wall and bool(self.config.manage_password))
-        next_config = replace(self.config, wall_layouts=walls, wall_access_enabled=enabled)
-        try:
-            self.store.save(next_config)
-        except OSError as exc:
-            QMessageBox.warning(self, "保存大屏失败", str(exc))
-            return
+        if self.store is not None:
+            next_config = replace(self.config, wall_layouts=walls, wall_access_enabled=enabled)
+            try:
+                self.store.save(next_config)
+            except OSError as exc:
+                QMessageBox.warning(self, "保存大屏失败", str(exc))
+                return
         self.config.wall_layouts = walls
         self.config.wall_access_enabled = enabled
         self._refresh(wall_id)

@@ -103,6 +103,7 @@ AUTO_STREAM_GRIDS = GRID_SIZES[1:]
 DEFAULT_AUTO_GRID = 9
 # (global starts per grid, starts per recorder)
 PREVIEW_LIMITS = {"compatible": (4, 2), "balanced": (6, 4), "fast": (8, 4)}
+DEFAULT_STREAM = 1
 AUTO_STREAM = 2  # UI preference only. Vendor calls always receive 0 or 1.
 DEFAULT_GROUP = "默认分组"
 STARTUP_CONNECT_MODES = ("first", "all", "none")
@@ -285,7 +286,7 @@ class WallLayout:
 class AppConfig:
     devices: list[DeviceConfig] = field(default_factory=list)
     grid_size: int = DEFAULT_GRID_SIZE
-    stream_type: int = 0  # 0=主码流, 1=子码流, 2=按分屏自动选择
+    stream_type: int = DEFAULT_STREAM  # 0=主码流, 1=子码流, 2=按分屏自动选择
     auto_connect_on_start: bool = True
     suspend_live_on_playback: bool = False
     export_dir: str = ""
@@ -301,6 +302,13 @@ class AppConfig:
     auto_stream_grid: int = DEFAULT_AUTO_GRID
     download_workers: int = 2
     preview_mode: str = "balanced"
+    close_action: str = "ask"
+    preview_buffer: int = 0  # 0 keeps the existing per-vendor defaults
+    hardware_decode: bool = False
+    detect_streams: bool = True
+    remember_streams: bool = True
+    substream_timeout: int = 2
+    low_load_preview: bool = True
 
     def wall_usage(self, device_id: str) -> list[tuple[str, int]]:
         return [(wall.name, count) for wall in self.wall_layouts
@@ -436,11 +444,12 @@ class ConfigStore:
             grid_size = DEFAULT_GRID_SIZE
         if grid_size not in GRID_SIZES:
             grid_size = DEFAULT_GRID_SIZE
-        stream_type = raw.get("stream_type", 0)
-        if type(stream_type) is not int:
-            stream_type = 0
-        if stream_type not in (0, 1, AUTO_STREAM):
-            stream_type = 0
+        stream_type = raw.get("stream_type", DEFAULT_STREAM)
+        if type(stream_type) is not int or stream_type not in (0, 1, AUTO_STREAM):
+            stream_type = DEFAULT_STREAM
+        close_action = raw.get("close_action", "ask")
+        if close_action not in ("ask", "tray", "exit"):
+            close_action = "ask"
         try:
             log_retention_days = int(raw.get("log_retention_days", DEFAULT_LOG_RETENTION_DAYS))
         except (TypeError, ValueError):
@@ -449,6 +458,15 @@ class ConfigStore:
 
         auto_grid = raw.get("auto_stream_grid", DEFAULT_AUTO_GRID)
         workers = raw.get("download_workers", 2)
+        buffer = raw.get("preview_buffer", 0)
+        hardware = raw.get("hardware_decode", False)
+        timeout = raw.get("substream_timeout", 2)
+        options = {key: raw.get(key, True) for key in ("detect_streams", "remember_streams", "low_load_preview")}
+        if (type(timeout) is not int or not 1 <= timeout <= 10
+                or any(type(value) is not bool for value in options.values())):
+            raise ValueError("码流检测或低负载预览设置无效")
+        if type(buffer) is not int or buffer not in (0, 1, 6, 15) or type(hardware) is not bool:
+            raise ValueError("视频解码或预览缓冲设置无效")
         mode = raw.get("preview_mode", "balanced")
         if not isinstance(mode, str) or mode not in PREVIEW_LIMITS:
             raise ValueError("预览性能模式无效")
@@ -468,7 +486,8 @@ class ConfigStore:
             default_group=default_group,
             grid_size=grid_size, auto_stream_grid=auto_grid, download_workers=workers, preview_mode=mode,
             suspend_live_on_playback=raw.get("suspend_live_on_playback", False),
-            stream_type=stream_type,
+            stream_type=stream_type, close_action=close_action,
+            preview_buffer=buffer, hardware_decode=hardware, substream_timeout=timeout, **options,
             auto_connect_on_start=bool(raw.get("auto_connect_on_start", True)),
             connect_all_on_start=raw.get("connect_all_on_start") is True,
             log_retention_days=log_retention_days,
@@ -487,10 +506,16 @@ class ConfigStore:
             "auto_stream_grid": cfg.auto_stream_grid,
             "download_workers": cfg.download_workers,
             "preview_mode": cfg.preview_mode,
+            "preview_buffer": cfg.preview_buffer,
+            "substream_timeout": cfg.substream_timeout,
+            "detect_streams": cfg.detect_streams,
+            "remember_streams": cfg.remember_streams,
+            "low_load_preview": cfg.low_load_preview,
             "suspend_live_on_playback": cfg.suspend_live_on_playback,
             "groups": cfg.group_names(),
             "default_group": cfg.default_group,
             "stream_type": cfg.stream_type,
+            "close_action": cfg.close_action,
             "auto_connect_on_start": cfg.auto_connect_on_start,
             "connect_all_on_start": cfg.connect_all_on_start,
             "log_retention_days": cfg.log_retention_days,
@@ -501,7 +526,7 @@ class ConfigStore:
             "devices": [asdict(device) for device in cfg.devices],
         }
         if include_local_paths:
-            payload.update(export_dir=cfg.export_dir, capture_dir=cfg.capture_dir)
+            payload.update(export_dir=cfg.export_dir, capture_dir=cfg.capture_dir, hardware_decode=cfg.hardware_decode)
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def save(self, cfg: AppConfig) -> None:

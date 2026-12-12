@@ -22,6 +22,7 @@ from app.ui.icons import app_icon, icon
 from app.ui.main_window import MainWindow
 from app.ui.password_dialog import request_session
 from app.ui.single_instance import SingleInstance
+from app.stream_memory import StreamMemory
 from app.ui.theme import DARK_QSS
 from app.ui.wall_window import WallWindow
 
@@ -138,31 +139,26 @@ def run_client(
         store.data_dir, app,
         retention_days=config.log_retention_days if config is not None else DEFAULT_LOG_RETENTION_DAYS,
     )
-    logs.maintain()
-    try:
-        sdk = HikSDK(log_dir=logs.sdk_directory(datetime.now()))
-        sdk.init()
-    except Exception as exc:
-        logs.write("ERROR", f"SDK 初始化失败：{exc}")
-        if not self_test:
-            QMessageBox.critical(None, "SDK 初始化失败", f"无法加载海康威视驱动包：\n{exc}")
-        return 1
-
+    # Normal sessions initialize each native library on the first login worker.
+    sdk = HikSDK(log_dir=logs.sdk_directory(datetime.now()))
     logs.start(sdk)
-    logs.write("INFO", f"海康 SDK {sdk.sdk_version_text()} · {sdk.sdk_lib_dir}")
     dahua = DahuaSDK()
-    devices = DeviceSDK(sdk, dahua)
+    devices = DeviceSDK(sdk, dahua, log=logs.write)
+    devices.stream_memory = StreamMemory(None if self_test else store.data_dir / "streams.dat", logs.write)
     try:
         if self_test:
             try:
+                sdk.init()
+                logs.write("INFO", f"海康 SDK {sdk.sdk_version_text()} · {sdk.sdk_lib_dir}")
                 check_runtime(dahua, lambda message: logs.write("INFO", message))
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            except (OSError, RuntimeError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
                 logs.write("ERROR", f"运行环境自检失败：{exc}")
                 return 1
             logs.write("INFO", "运行环境自检通过：海康、大华、图标和 FFmpeg")
             return 0
         while config is not None:
             logs.set_retention(config.log_retention_days)
+            devices.configure_video(config.preview_buffer, config.hardware_decode)
             if wall is not None:
                 win = WallWindow(devices, config, wall)
             else:
@@ -185,7 +181,10 @@ def run_client(
             config, wall, exit_code = load_session(store)
         return exit_code
     finally:
-        devices.cleanup()
+        try:
+            devices.stream_memory.close()
+        finally:
+            devices.cleanup()
 
 
 if __name__ == "__main__":

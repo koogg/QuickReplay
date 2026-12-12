@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import threading
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHeaderView,
@@ -52,8 +52,6 @@ from app.ui.wall_dialog import WallManagerDialog
 class MainWindow(QMainWindow):
     """Main desktop surveillance client window."""
 
-    zoom3d_finished = Signal(bool, str)
-
     def __init__(
         self, sdk: HikSDK | DeviceSDK, store: ConfigStore, config: AppConfig, logs: RuntimeLogs | None = None,
         *, admin_authenticated: bool = False, minimize_to_tray: bool = False,
@@ -90,7 +88,7 @@ class MainWindow(QMainWindow):
         self._rebuild_device_tree()
 
         if self.config.startup_connect_mode() != "none" and any(d.enabled for d in self.config.devices):
-            QTimer.singleShot(250, self, self._connect_on_start)
+            QTimer.singleShot(0, self, self._connect_on_start)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -99,15 +97,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
 
-        self.playback_panel = PlaybackPanel(
-            self.sdk,
-            self.device_manager,
-            Path(self.config.export_dir),
-            Path(self.config.capture_dir),
-            self,
-        )
-
-        self.playback_panel.download_workers = self.config.download_workers
+        self._playback_panel: PlaybackPanel | None = None
 
         # Center splitter: shared device tree on the left, workspace on the right
         main_split = QSplitter(Qt.Orientation.Horizontal)
@@ -135,7 +125,7 @@ class MainWindow(QMainWindow):
 
         self.security_btn = QPushButton(icon("lock"), "")
         self.security_btn.setFixedWidth(34)
-        self.security_btn.setToolTip("配置管理：登录密码、大屏查看密码、启动与显示、配置迁移")
+        self.security_btn.setToolTip("配置管理：启动设置、下载与抓图、登录与管理、大屏管理、配置迁移")
         self.security_btn.clicked.connect(self._on_security_settings)
 
         dev_btn_row.addWidget(self.add_dev_btn, 1)
@@ -166,9 +156,6 @@ class MainWindow(QMainWindow):
         self.device_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
         self.device_tree.currentItemChanged.connect(self._on_tree_selection_changed)
         side_layout.addWidget(self.device_tree, 1)
-
-        self.playback_panel.filter_pane.hide()
-        side_layout.addWidget(self.playback_panel.filter_pane)
 
         self.hint_lbl = QLabel("双击设备连接并预览；右键通道可回放、云台或改备注。")
         self.hint_lbl.setProperty("muted", True)
@@ -209,7 +196,7 @@ class MainWindow(QMainWindow):
 
         lt_layout.addSpacing(8)
         self.stream_pref_btn = QPushButton(icon("swap"), "")
-        self.stream_pref_btn.clicked.connect(self._on_toggle_default_stream)
+        self.stream_pref_btn.clicked.connect(self._on_toggle_preview_stream)
         self.stream_pref_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.stream_pref_btn.customContextMenuRequested.connect(self._stream_menu)
         lt_layout.addWidget(self.stream_pref_btn)
@@ -217,11 +204,6 @@ class MainWindow(QMainWindow):
         self.preview_sound_btn = QPushButton(icon("audio-muted"), "开启声音")
         self.preview_sound_btn.clicked.connect(lambda: self.video_grid.toggle_selected_sound())
         lt_layout.addWidget(self.preview_sound_btn)
-
-        self.zoom3d_btn = QPushButton(icon("control"), "3D 放大")
-        self.zoom3d_btn.setToolTip("在选中的画面上拖拽框选目标区域；仅支持 3D 定位的海康球机")
-        self.zoom3d_btn.clicked.connect(self._on_zoom3d_clicked)
-        lt_layout.addWidget(self.zoom3d_btn)
 
         lt_layout.addStretch(1)
 
@@ -243,9 +225,10 @@ class MainWindow(QMainWindow):
 
         live_layout.addWidget(live_toolbar)
 
-        self.video_grid = VideoGridWidget(self.sdk, Path(self.config.capture_dir), self)
+        self.video_grid = VideoGridWidget(self.sdk, Path(self.config.capture_dir), self, grid_size=self.config.grid_size)
+        self.video_grid.configure_streams(self.config, self.device_manager)
+        self.device_manager.stream_info.connect(self.video_grid.accept_stream_info)
         self.video_grid.set_preview_mode(self.config.preview_mode)
-        self.video_grid.set_grid_size(self.config.grid_size)
         self.video_grid.set_default_stream(self.config.stream_type, self.config.auto_stream_grid)
         self.prev_page_btn.clicked.connect(self.video_grid.prev_page)
         self.next_page_btn.clicked.connect(self.video_grid.next_page)
@@ -255,9 +238,6 @@ class MainWindow(QMainWindow):
         self._update_stream_button()
         self.grid_combo.activated.connect(lambda _: self._on_grid_changed(self.grid_combo.currentData()))
         self.workspace_stack.addWidget(live_page)
-
-        # Page 1: Playback & Export
-        self.workspace_stack.addWidget(self.playback_panel)
 
         main_split.addWidget(self.workspace_stack)
         main_split.setStretchFactor(0, 0)
@@ -275,16 +255,33 @@ class MainWindow(QMainWindow):
         status.addWidget(self.status_label, 1)
         status.addPermanentWidget(self.log_label)
         self.download_button = QPushButton(icon("download"), "下载任务")
-        self.download_button.clicked.connect(self.playback_panel.exports.show)
-        self.playback_panel.exports.count_changed.connect(
-            lambda count: self.download_button.setText(f"下载任务 ({count})" if count else "下载任务")
-        )
+        self.download_button.clicked.connect(lambda: self.playback_panel.exports.show())
         status.addPermanentWidget(self.download_button)
 
         self.fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
         self.fullscreen_shortcut.activated.connect(self._toggle_fullscreen)
         self.escape_shortcut = QShortcut(QKeySequence("Esc"), self)
         self.escape_shortcut.activated.connect(self._on_escape)
+
+    @property
+    def playback_panel(self) -> PlaybackPanel:
+        if self._playback_panel is None:
+            panel = PlaybackPanel(self.sdk, self.device_manager, Path(self.config.export_dir),
+                                  Path(self.config.capture_dir), self)
+            self._playback_panel = panel
+            panel.download_workers = self.config.download_workers
+            panel.filter_pane.hide()
+            side = self.side_panel.layout()
+            side.insertWidget(side.indexOf(self.hint_lbl), panel.filter_pane)
+            self.workspace_stack.addWidget(panel)
+            panel.set_fullscreen(self.isFullScreen())
+            panel.log_emitted.connect(self._append_log)
+            panel.fullscreen_requested.connect(self._toggle_fullscreen)
+            panel.live_requested.connect(lambda: self._switch_tab(0))
+            panel.exports.count_changed.connect(
+                lambda count: self.download_button.setText(f"下载任务 ({count})" if count else "下载任务")
+            )
+        return self._playback_panel
 
     def _bind_signals(self) -> None:
         self.device_manager.device_updated.connect(self._on_device_updated)
@@ -293,16 +290,11 @@ class MainWindow(QMainWindow):
         self.video_grid.page_state_changed.connect(self.page_label.setText)
         self.video_grid.playback_jump_requested.connect(self._jump_to_playback)
         self.video_grid.ptz_requested.connect(self._open_ptz)
-        self.playback_panel.log_emitted.connect(self._append_log)
-        self.playback_panel.fullscreen_requested.connect(self._toggle_fullscreen)
-        self.playback_panel.live_requested.connect(lambda: self._switch_tab(0))
+        self._preview_page = self.video_grid.current_page
         self.video_grid.page_state_changed.connect(self._update_paging)
         self._update_paging()
         self.video_grid.sound_state_changed.connect(self._update_preview_sound_button)
         self.video_grid.sound_error.connect(self._show_preview_sound_error)
-        self.video_grid.zoom3d_requested.connect(self._on_zoom3d_requested)
-        self.video_grid.zoom3d_state_changed.connect(self._on_zoom3d_state_changed)
-        self.zoom3d_finished.connect(self._on_zoom3d_finished)
         self._update_preview_sound_button()
 
     def _show_preview_sound_error(self, message: str) -> None:
@@ -323,72 +315,11 @@ class MainWindow(QMainWindow):
         button.style().unpolish(button)
         button.style().polish(button)
 
-    def _on_zoom3d_clicked(self) -> None:
-        if self.workspace_stack.currentIndex() != 0:
-            QMessageBox.information(self, "3D 放大", "请返回实时监控后再使用 3D 放大。")
-            return
-        if self.video_grid.zoom3d_active:
-            self.video_grid.cancel_3d_zoom()
-            return
-        assignment = self.video_grid.selected_assignment()
-        if assignment is None:
-            QMessageBox.information(self, "3D 放大", "请先在实时画面中选择一个已连接的通道。")
-            return
-        device = self._find_device(assignment.device_id)
-        if device is None or device.vendor != "hikvision":
-            QMessageBox.information(self, "3D 放大", "3D 放大仅支持海康球机通道。")
-            return
-        if not self.video_grid.begin_3d_zoom():
-            QMessageBox.information(self, "3D 放大", "当前画面没有可控制的预览通道。")
-            return
-        self._append_log(
-            "INFO", f"3D 放大：请在画面框选目标区域（{device.name} · {assignment.channel_name}）"
-        )
-
-    def _on_zoom3d_state_changed(self, active: bool) -> None:
-        button = self.zoom3d_btn
-        button.setText("取消 3D" if active else "3D 放大")
-        button.setProperty("accent", active)
-        button.style().unpolish(button)
-        button.style().polish(button)
-
-    def _on_zoom3d_requested(
-        self, device_id: str, user_id: int, channel_no: int,
-        x1: int, y1: int, x2: int, y2: int,
-    ) -> None:
-        device = self._find_device(device_id)
-        device_name = device.name if device is not None else device_id
-
-        def run() -> None:
-            try:
-                self.sdk.ptz_3d_zoom(user_id, channel_no, x1, y1, x2, y2)
-            except Exception as exc:
-                message = self._zoom3d_error_text(exc)
-                if not self._closing:
-                    self.zoom3d_finished.emit(False, message)
-            else:
-                if not self._closing:
-                    self.zoom3d_finished.emit(True, f"已执行 3D 放大：{device_name} · 通道 {channel_no}")
-
-        threading.Thread(target=run, daemon=True, name="ptz-3d").start()
-
-    def _on_zoom3d_finished(self, success: bool, message: str) -> None:
-        self._append_log("INFO" if success else "WARN", message)
-        if not success:
-            QMessageBox.warning(self, "3D 放大", message)
-
-    @staticmethod
-    def _zoom3d_error_text(exc: Exception) -> str:
-        code = getattr(exc, "error_code", -1)
-        if code in (23, 91, 230):
-            return "当前通道不支持 3D 定位，请确认是支持 3D 定位的海康球机。"
-        if code in (2, 13):
-            return "当前设备账号没有云台控制权限。"
-        if code in (14, 24):
-            return "设备忙或响应超时，请稍后重试。"
-        return str(exc) or "3D 定位失败。"
-
     def _update_paging(self) -> None:
+        # The device tree can also navigate directly to another page.
+        if self._preview_page != self.video_grid.current_page:
+            self._preview_page = self.video_grid.current_page
+            self._restore_stream_mode()
         has_pages = self.video_grid.total_pages() > 1
         self.prev_page_btn.setEnabled(has_pages)
         self.next_page_btn.setEnabled(has_pages)
@@ -405,7 +336,8 @@ class MainWindow(QMainWindow):
         self.statusBar().setVisible(not fullscreen)
         self.fullscreen_btn.setText("退出全屏" if fullscreen else "全屏")
         self.fullscreen_btn.setIcon(icon("fullscreen-exit" if fullscreen else "fullscreen"))
-        self.playback_panel.set_fullscreen(fullscreen)
+        if self._playback_panel is not None:
+            self._playback_panel.set_fullscreen(fullscreen)
         self.live_toolbar.setVisible(not fullscreen)
         if fullscreen:
             # Clear the windowed minimum size before fitting the current screen.
@@ -457,19 +389,20 @@ class MainWindow(QMainWindow):
         if index == 1:
             # Device sessions keep changing while live preview is showing; refresh the
             # playback model on entry instead of on every live tree rebuild.
-            self.video_grid.cancel_3d_zoom()
             self.playback_panel.refresh_devices(self.config.devices)
         self.workspace_stack.setCurrentIndex(index)
         if self.isFullScreen():
             self.live_toolbar.hide()
         self.side_panel.setVisible(not self.isFullScreen())
-        self.playback_panel.filter_pane.setVisible(index == 1)
+        if self._playback_panel is not None:
+            self._playback_panel.filter_pane.setVisible(index == 1)
         self.hint_lbl.setVisible(index == 0)
         if index == 1 and self.config.suspend_live_on_playback:
             self.video_grid.suspend_live_streams()
         else:
             self.video_grid.set_preview_active(index == 0)
-        self.playback_panel.set_active(index == 1, camera=camera)
+        if self._playback_panel is not None:
+            self._playback_panel.set_active(index == 1, camera=camera)
         if index == 1 and camera is None:
             self._sync_playback_camera()
 
@@ -505,16 +438,16 @@ class MainWindow(QMainWindow):
 
     def _update_stream_button(self) -> None:
         self.stream_pref_btn.setToolTip(
-            f"点击切换主/子码流，右键可选自动码流（{self.config.auto_stream_grid} 画面及以上用子码流，放大用主码流）"
+            f"仅切换当前页预览，默认码流请在配置管理中设置。右键可选自动码流（{self.config.auto_stream_grid} 画面及以上用子码流）。双击放大使用主码流。"
         )
-        self.stream_pref_btn.setText(("主码流", "子码流", "自动码流")[self.config.stream_type])
+        self.stream_pref_btn.setText(("主码流", "子码流", "自动码流")[self.video_grid.default_stream])
 
     def _stream_menu(self, pos) -> None:
         menu = QMenu(self)
         for mode, text in ((0, "主码流"), (1, "子码流"), (AUTO_STREAM, f"自动码流（{self.config.auto_stream_grid} 画面及以上用子码流）")):
             action = menu.addAction(text)
             action.setCheckable(True)
-            action.setChecked(mode == self.config.stream_type)
+            action.setChecked(mode == self.video_grid.default_stream)
             action.triggered.connect(lambda checked=False, value=mode: self._set_stream_mode(value))
         menu.exec(self.stream_pref_btn.mapToGlobal(pos))
 
@@ -527,6 +460,8 @@ class MainWindow(QMainWindow):
             return False
         for name, value in changes.items():
             setattr(self.config, name, value)
+        if "devices" in changes:
+            self.video_grid.memory.configure(self.config, edited=True)
         return True
 
     def _on_grid_changed(self, size: int) -> None:
@@ -534,16 +469,19 @@ class MainWindow(QMainWindow):
             self.video_grid.set_grid_size(size)
         self._update_grid_choice()
 
-    def _on_toggle_default_stream(self) -> None:
-        self._set_stream_mode(1 if self.config.stream_type == 0 else 0)
+    def _on_toggle_preview_stream(self) -> None:
+        self._set_stream_mode(1 if self.video_grid.default_stream == 0 else 0)
 
     def _set_stream_mode(self, mode: int) -> None:
-        if mode == self.config.stream_type:
-            return
-        if not self._commit_settings(stream_type=mode):
-            return
-        self.video_grid.set_default_stream(self.config.stream_type, self.config.auto_stream_grid)
+        self.video_grid.set_default_stream(mode, self.config.auto_stream_grid)
         self._update_stream_button()
+
+    def _restore_stream_mode(self) -> None:
+        self._set_stream_mode(self.config.stream_type)
+
+    def _stop_live_preview(self) -> None:
+        self.video_grid.stop_all()
+        self._restore_stream_mode()
 
     def _rebuild_device_tree(self) -> None:
         self._tree_refresh.stop()
@@ -670,7 +608,7 @@ class MainWindow(QMainWindow):
             self._admin_authenticated = True
         return allowed
 
-    def _on_security_settings(self) -> None:
+    def _on_security_settings(self, *, show_login: bool = False) -> None:
         if self.config.manage_password:
             allowed = self._require_manage_password()
         else:
@@ -679,6 +617,8 @@ class MainWindow(QMainWindow):
             return
         updated = replace(self.config)
         dialog = SecurityDialog(updated, self, store=self.store)
+        if show_login:
+            dialog.tabs.setCurrentWidget(dialog.admin_page)
         accepted = dialog.exec()
         dialog.deleteLater()
         if accepted:
@@ -687,23 +627,37 @@ class MainWindow(QMainWindow):
                 return
             changes = {field.name: getattr(updated, field.name) for field in fields(updated)
                        if getattr(updated, field.name) != getattr(self.config, field.name)}
-            if not changes or not self._commit_settings(**changes):
+            reset = updated.detect_streams and dialog.redetect.isChecked()
+            if not changes and not reset:
                 return
+            if changes and not self._commit_settings(**changes):
+                return
+            self.video_grid.configure_streams(updated, self.device_manager, reset=reset)
+            if reset:
+                self._append_log("INFO", "已清除本机码流记录，正在重新检测在线录像机")
+            elif updated.detect_streams and "detect_streams" in changes:
+                self.device_manager.detect_again()
             self.video_grid.set_preview_mode(updated.preview_mode)
-            self.playback_panel.download_workers = updated.download_workers
-            if "export_dir" in changes:
-                self.playback_panel.export_dir = Path(updated.export_dir)
-                self.playback_panel.export_btn.setToolTip(f"保存位置：{updated.export_dir}")
+            if isinstance(self.sdk, DeviceSDK):
+                self.sdk.configure_video(updated.preview_buffer, updated.hardware_decode)
             if "capture_dir" in changes:
                 self.video_grid.set_capture_dir(Path(updated.capture_dir))
-                self.playback_panel.capture_dir = Path(updated.capture_dir)
+            if (panel := self._playback_panel) is not None:
+                panel.download_workers = updated.download_workers
+                if "export_dir" in changes:
+                    panel.export_dir = Path(updated.export_dir)
+                    panel.export_btn.setToolTip(f"保存位置：{updated.export_dir}")
+                if "capture_dir" in changes:
+                    panel.capture_dir = Path(updated.capture_dir)
             if "grid_size" in changes:
                 self.video_grid.set_grid_size(updated.grid_size)
                 self._update_grid_choice()
             if updated.suspend_live_on_playback and self.workspace_stack.currentIndex() == 1:
                 self.video_grid.suspend_live_streams()
-            self.video_grid.set_default_stream(self.config.stream_type, self.config.auto_stream_grid)
-            self._update_stream_button()
+            if "stream_type" in changes:
+                self._restore_stream_mode()
+            elif "auto_stream_grid" in changes:
+                self._set_stream_mode(self.video_grid.default_stream)
             if self.logs is not None:
                 self.logs.set_retention(self.config.log_retention_days)
             self._admin_authenticated = updated.wall_access_enabled
@@ -713,7 +667,7 @@ class MainWindow(QMainWindow):
     def _on_wall_management(self) -> None:
         if not self.config.manage_password and not self.config.wall_layouts:
             QMessageBox.information(self, "大屏管理", "请先设置管理密码。启用大屏后，管理员使用此密码登录。")
-            self._on_security_settings()
+            self._on_security_settings(show_login=True)
             if not self.config.manage_password:
                 return
         elif self.config.manage_password:
@@ -924,6 +878,7 @@ class MainWindow(QMainWindow):
                     self.video_grid.rename_device(dev_id, updated.name)
                 self._rebuild_device_tree()
                 return
+            self.video_grid.memory.forget_device(dev_id)
             self.video_grid.stop_device_streams(dev_id)
             self.device_manager.disconnect_device(dev_id)
             self._rebuild_device_tree()
@@ -1010,6 +965,7 @@ class MainWindow(QMainWindow):
         self.device_manager.disconnect_device(dev_id)
         if self._active_device_id == dev_id:
             self._active_device_id = None
+            self._stop_live_preview()
         self._rebuild_device_tree()
         self._append_log("INFO", f"已删除设备：{dev.name}")
 
@@ -1066,7 +1022,7 @@ class MainWindow(QMainWindow):
         self._preview_channel = None
         self._switch_tab(0)
         if changed:
-            self.video_grid.stop_all()
+            self._stop_live_preview()
             self._append_log("INFO", f"正在切换录像机：{device.name}")
         self.device_manager.connect_device(device)
         self._rebuild_device_tree()
@@ -1076,15 +1032,16 @@ class MainWindow(QMainWindow):
         if self._active_device_id is not None:
             self._auto_preview = False
             device_id, self._active_device_id = self._active_device_id, None
-            self.video_grid.stop_all()
+            self._stop_live_preview()
             self.device_manager.disconnect_device(device_id)
 
     def _on_disconnect_all(self) -> None:
         self._active_device_id = None
         self._preview_channel = None
         self._auto_preview = False
-        self.video_grid.stop_all()
-        self.playback_panel.stop_by_user()
+        self._stop_live_preview()
+        if self._playback_panel is not None:
+            self._playback_panel.stop_by_user()
         self.device_manager.disconnect_all()
         self._rebuild_device_tree()
 
@@ -1117,7 +1074,7 @@ class MainWindow(QMainWindow):
 
     def _on_stop_all_preview(self) -> None:
         self._auto_preview = False
-        self.video_grid.stop_all()
+        self._stop_live_preview()
         self._append_log("INFO", "已停止全部实时预览")
 
     def _on_tree_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
@@ -1261,7 +1218,8 @@ class MainWindow(QMainWindow):
             elif chosen == act_sync_time:
                 self._open_device_time(dev)
             elif chosen == act_disconnect:
-                self.playback_panel.stop_by_user(dev_id)
+                if self._playback_panel is not None:
+                    self._playback_panel.stop_by_user(dev_id)
                 if dev_id == self._active_device_id:
                     self._on_disconnect_current()
                 else:
@@ -1356,20 +1314,47 @@ class MainWindow(QMainWindow):
         if self.close():
             QApplication.quit()
 
+    def _ask_close_action(self) -> str:
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle("关闭 QuickReplay")
+        prompt.setText("关闭主窗口后，如何处理程序？")
+        prompt.setInformativeText("最小化到托盘可继续监控和下载。退出程序将中止未完成的下载。")
+        remember = QCheckBox("记住我的选择（可在配置管理 → 启动设置中修改）")
+        prompt.setCheckBox(remember)
+        tray = prompt.addButton("最小化到托盘", QMessageBox.ButtonRole.AcceptRole)
+        leave = prompt.addButton("退出程序", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = prompt.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        prompt.setDefaultButton(tray)
+        prompt.setEscapeButton(cancel)
+        prompt.exec()
+        clicked = prompt.clickedButton()
+        action = "tray" if clicked is tray else "exit" if clicked is leave else "cancel"
+        save = remember.isChecked()
+        prompt.deleteLater()
+        if action != "cancel" and save and not self._commit_settings(close_action=action):
+            return "cancel"
+        return action
+
     def closeEvent(self, event) -> None:
         if (
             self._minimize_to_tray and not self._exit_requested and not self.switch_login
             and not QApplication.instance().isSavingSession() and QSystemTrayIcon.isSystemTrayAvailable()
         ):
-            event.ignore()
-            self._hide_to_tray()
-            return
+            action = self.config.close_action
+            if action == "ask":
+                action = self._ask_close_action()
+            if action != "exit":
+                event.ignore()
+                if action == "tray":
+                    self._hide_to_tray()
+                return
         self._closing = True
         self._tree_refresh.stop()
         if self._tray_icon is not None:
             self._tray_icon.hide()
         self._fullscreen_toolbar_timer.stop()
         self.video_grid.shutdown()
-        self.playback_panel.shutdown()
+        if self._playback_panel is not None:
+            self._playback_panel.shutdown()
         self.device_manager.shutdown()
         super().closeEvent(event)

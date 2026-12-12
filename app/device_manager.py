@@ -83,6 +83,8 @@ class DeviceManager(QObject):
     device_updated = Signal(str)  # device_id
     log_emitted = Signal(str, str)  # level, message
     clock_finished = Signal(str, bool, object, str)  # device_id, synchronized, reading, error
+    stream_info = Signal(str, int, object)
+    _probe_finished = Signal(str, int, int, object)
     _job_finished = Signal(str, object, str, object, object)
     CHECK_INTERVAL = 15
     RETRY_DELAYS = (3, 6, 12, 24, 48, 60)
@@ -96,6 +98,11 @@ class DeviceManager(QObject):
         self._watches: dict[str, _DeviceWatch] = {}
         self._jobs: set[str] = set()
         self._job_finished.connect(self._on_job_finished)
+        self._probe_finished.connect(self._accept_stream_info)
+        self._stream_generation = 0
+        self.detect_streams = False
+        self._stream_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stream-info")
+        self._stream_probes = {}
         self._timer = QTimer(self, interval=1000)
         self._timer.timeout.connect(self._check_devices)
 
@@ -278,6 +285,41 @@ class DeviceManager(QObject):
         sess.error_message = ""
         self.log_emitted.emit("INFO", f"设备 [{watch.device.name}] 已连接，共 {len(result.channels)} 路通道（在线 {online} 路）")
         self.device_updated.emit(sess.device_id)
+        self._probe_streams(sess)
+
+    def detect_again(self):
+        self._stream_generation += 1
+        for session in self.sessions.values():
+            self._probe_streams(session)
+
+    def _probe_streams(self, session):
+        probe = getattr(self.sdk, "query_substreams", None)
+        if not self.detect_streams or not callable(probe) or session.status != "online" or self._closing:
+            return
+        device, user = session.device_id, session.user_id
+        generation = self._stream_generation
+        channels = tuple(session.channels)
+        previous = self._stream_probes.get(device)
+        if previous:
+            previous.cancel()
+
+        def run():
+            try:
+                flags = probe(user, channels)
+            except Exception:
+                # Unsupported firmware and metadata permissions do not affect login.
+                flags = {}
+            self._probe_finished.emit(device, user, generation, flags)
+
+        self._stream_probes[device] = self._stream_pool.submit(run)
+
+    def _accept_stream_info(self, device, user, generation, flags):
+        session = self.sessions.get(device)
+        if (not self._closing and self.detect_streams and generation == self._stream_generation
+                and session and session.user_id == user and session.status == "online"):
+            self._stream_probes.pop(device, None)
+            if isinstance(flags, dict) and flags:
+                self.stream_info.emit(device, user, flags)
 
     def _report_suspicious_names(
         self, watch: _DeviceWatch, sess: DeviceSession, channels: list[ChannelInfo],
@@ -323,6 +365,8 @@ class DeviceManager(QObject):
         self.device_updated.emit(sess.device_id)
 
     def disconnect_device(self, device_id: str) -> None:
+        if probe := self._stream_probes.pop(device_id, None):
+            probe.cancel()
         self._watches.pop(device_id, None)
         if not self._watches:
             self._timer.stop()
@@ -379,6 +423,7 @@ class DeviceManager(QObject):
             return
         self._closing = True
         self.disconnect_all()
+        self._stream_pool.shutdown(wait=True, cancel_futures=True)
         self._executor.shutdown(wait=True)
         # Release successful native logins queued while the window was closing.
         QCoreApplication.sendPostedEvents(self, QEvent.Type.MetaCall)

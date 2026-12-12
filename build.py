@@ -54,7 +54,7 @@ def run(*command: str) -> None:
 def check_prerequisites() -> str:
     for path in (SPEC, ROOT / "app" / "assets" / "quickreplay.ico",
                  ROOT / "sdk" / "hikvision-6.1.11.30" / "HCNetSDK.dll",
-                 ROOT / "sdk" / "dahua" / "dhnetsdk.dll", ROOT / "README.md"):
+                 ROOT / "sdk" / "dahua" / "dhnetsdk.dll"):
         if not path.is_file():
             raise FileNotFoundError(f"缺少构建文件 {path}")
 
@@ -116,7 +116,6 @@ def build() -> None:
     executable = APP_DIR / "QuickReplay.exe"
     if not executable.is_file() or not (APP_DIR / "_internal").is_dir():
         raise FileNotFoundError("构建完成但未找到 QuickReplay.exe 或 _internal 运行组件。")
-    shutil.copy2(ROOT / "README.md", APP_DIR)
     (APP_DIR / "Data").mkdir(exist_ok=True)
 
     archive = DIST / f"QuickReplay-{version}-windows-x64.zip"
@@ -125,7 +124,7 @@ def build() -> None:
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as package:
             package.mkdir("QuickReplay/Data/")
-            for path in (executable, APP_DIR / "README.md", *sorted((APP_DIR / "_internal").rglob("*"))):
+            for path in (executable, *sorted((APP_DIR / "_internal").rglob("*"))):
                 if path.is_file():
                     package.write(path, path.relative_to(DIST))
         # Do not replace the last good archive until the extracted copy runs.
