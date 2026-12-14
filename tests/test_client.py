@@ -456,7 +456,7 @@ class TestSurveillanceClient(unittest.TestCase):
             dialog = SecurityDialog(cfg, store=store)
             self.addCleanup(dialog.deleteLater)
             self.assertEqual([dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
-                             ["启动设置", "下载与抓图", "登录与管理", "大屏管理", "配置迁移"])
+                             ["启动设置", "预览与码流", "下载与抓图", "登录与管理", "布局管理", "画面方案", "收藏管理", "大屏管理", "配置迁移"])
             self.assertEqual(dialog.tabs.currentIndex(), 0)
             self.assertEqual(dialog.stream_choice.currentData(), 1)
             dialog.close_choice.setCurrentIndex(dialog.close_choice.findData("exit"))
@@ -740,13 +740,13 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertEqual(len(sdk.live), 64)
                 self.assertEqual(set(stream for _, stream in sdk.live.values()), {1})
                 self.assertEqual(win.video_grid.slots[1].title_label.text(), "入口")
-                win._on_grid_changed(32)
-                self.assertEqual(store.load().grid_size, 32)
-                self._wait_until(lambda: len(sdk.live) == 32)
-                self.assertEqual(win.video_grid.total_pages(), 3)
+                win._on_grid_changed(36)
+                self.assertEqual(store.load().grid_size, 36)
+                self._wait_until(lambda: len(sdk.live) == 36)
+                self.assertEqual(win.video_grid.total_pages(), 2)
                 win.next_page_btn.click()
-                self._wait_until(lambda: {channel for channel, _ in sdk.live.copy().values()} == set(range(65, 97)))
-                self._wait_until(lambda: all(slot.assignment for slot in win.video_grid.slots[:32]))
+                self._wait_until(lambda: {channel for channel, _ in sdk.live.copy().values()} == set(range(69, 99)))
+                self._wait_until(lambda: all(slot.assignment for slot in win.video_grid.slots[:30]))
 
                 win._toggle_fullscreen()
                 self.assertTrue(win.live_toolbar.isHidden())
@@ -1626,7 +1626,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertEqual(win.grid_combo.currentData(), 16)
                 self.assertEqual(sdk.logins, ["first"])
                 old_handles = set(sdk.live)
-                selected = win.device_tree.topLevelItem(0).child(1)
+                selected = win.device_tree.topLevelItem(1).child(1)
                 win._on_tree_double_clicked(selected, 0)
                 self._wait_until(lambda: bool(sdk.live) and sdk.logins == ["first", "second"])
                 self.assertEqual(win._active_device_id, second.id)
@@ -1954,7 +1954,7 @@ class TestSurveillanceClient(unittest.TestCase):
         grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()))
         try:
             grid.set_default_stream(AUTO_STREAM)
-            grid.set_grid_size(32)
+            grid.set_grid_size(36)
             grid.set_playlist_and_play([("A", "A", 1, ch, str(ch)) for ch in (33, 34, 35)])
 
             def modes():
@@ -2249,7 +2249,7 @@ class TestSurveillanceClient(unittest.TestCase):
             )
             win = MainWindow(SimulatedSDK(), store, cfg)
             try:
-                win.device_tree.setCurrentItem(win.device_tree.topLevelItem(1))
+                win.device_tree.setCurrentItem(win.device_tree.topLevelItem(2))
                 with patch("app.ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
                     win._on_delete_selected_group()
                 saved = store.load()
@@ -2389,7 +2389,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 store.save(config)
                 win.config = store.load()
                 win._rebuild_device_tree()
-                group = win.device_tree.topLevelItem(0)
+                group = win.device_tree.topLevelItem(1)
 
                 for device, expected in (
                     (hik, "http://192.0.2.10"),
@@ -2430,7 +2430,7 @@ class TestSurveillanceClient(unittest.TestCase):
                     session.user_id = user_id
                     session.channels = [ChannelInfo(33, "大门", display_index=1)]
                 win._rebuild_device_tree()
-                group = win.device_tree.topLevelItem(0)
+                group = win.device_tree.topLevelItem(1)
                 for device, expected in ((hik, True), (dahua, False)):
                     item = next(
                         group.child(index) for index in range(group.childCount())
@@ -2488,21 +2488,21 @@ class TestSurveillanceClient(unittest.TestCase):
             try:
                 win._active_device_id = first.id
                 win._rebuild_device_tree()
-                first_item = win.device_tree.topLevelItem(0).child(0)
+                first_item = win.device_tree.topLevelItem(1).child(0)
                 self.assertFalse(first_item.isExpanded())
 
                 first_item.setExpanded(True)
                 win._rebuild_device_tree()
-                self.assertTrue(win.device_tree.topLevelItem(0).child(0).isExpanded())
+                self.assertTrue(win.device_tree.topLevelItem(1).child(0).isExpanded())
 
-                win.device_tree.topLevelItem(0).child(0).setExpanded(False)
+                win.device_tree.topLevelItem(1).child(0).setExpanded(False)
                 second = DeviceConfig(name="二号", host="192.0.2.11")
                 win.config.devices.append(second)
                 win.config.groups = win.config.group_names()
                 win._rebuild_device_tree()
                 win._focus_device_item(second.id)
 
-                group = win.device_tree.topLevelItem(0)
+                group = win.device_tree.topLevelItem(1)
                 self.assertFalse(group.child(0).isExpanded())
                 self.assertFalse(group.child(1).isExpanded())
                 self.assertEqual(
@@ -2518,7 +2518,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 SimulatedSDK(), ConfigStore(Path(tmp)), AppConfig(devices=[device], auto_connect_on_start=False)
             )
             try:
-                group = win.device_tree.topLevelItem(0)
+                group = win.device_tree.topLevelItem(1)
                 self.assertEqual(group.text(0), win.config.default_group)
                 self.assertTrue(group.isExpanded())
                 self.assertFalse(group.child(0).isExpanded())
@@ -2834,7 +2834,7 @@ class TestSurveillanceClient(unittest.TestCase):
             store.export_portable(path, cfg, "test-password")
             saved = store.read_portable(path, "test-password")
             self.assertEqual(saved.wall_layouts, [wall])
-            self.assertEqual((saved.auto_stream_grid, saved.download_workers), (32, 1))
+            self.assertEqual((saved.auto_stream_grid, saved.download_workers), (36, 1))
             self.assertEqual(saved.capture_dir, str(store.default_capture_dir()))
             self.assertEqual(saved.export_dir, str(store.default_export_dir()))
             self.assertFalse(saved.wall_access_enabled)
@@ -3166,14 +3166,15 @@ class TestSurveillanceClient(unittest.TestCase):
                     first_frame.append(self._video_bounds(win, panel.video_surface, hwnd))
                     return start_playback(user, channel, start, end, hwnd)
 
-                second_item = win.device_tree.topLevelItem(0).child(1)
+                second_item = win.device_tree.topLevelItem(1).child(1)
                 win.device_tree.setCurrentItem(second_item)
                 self.assertTrue(panel.connect_device_btn.isVisible())
                 with patch.object(sdk, "start_playback_by_time", side_effect=capture_playback):
                     panel.connect_device_btn.click()
-                    self._wait_until(lambda: panel.choose_channels_btn.isEnabled())
+                    self._wait_until(lambda: win.device_tree.topLevelItem(1).child(1).childCount() >= 3)
+                    self.assertTrue(panel.choose_channels_btn.isEnabled())
                     self.assertFalse(sdk.playback_starts)
-                    win.device_tree.setCurrentItem(win.device_tree.topLevelItem(0).child(1).child(2))
+                    win.device_tree.setCurrentItem(win.device_tree.topLevelItem(1).child(1).child(2))
                     self._wait_until(lambda: bool(sdk.playback_starts))
                 self._assert_video_bounds(first_frame[0])
                 self.assertEqual(sdk.logins, ["second"])
@@ -3202,7 +3203,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertFalse(hasattr(panel, "device_combo"))
                 self.assertTrue(panel.back_live_btn.isVisible())
 
-                channel_item = win.device_tree.topLevelItem(0).child(0).child(2)
+                channel_item = win.device_tree.topLevelItem(1).child(0).child(2)
                 win.device_tree.setCurrentItem(channel_item)
                 self._wait_until(lambda: any(channel == 35 for channel, *_ in sdk.playback_starts))
                 selection = panel._selected_device_channel()
@@ -4134,6 +4135,572 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual([c.args for c in backend.try_hardware_decode.call_args_list], [(1,), (1,)])
         self.assertFalse(sdk._decoder_tasks)
         sdk.stop_realplay(stream)
+
+    def _navigation_window(self, **options):
+        first = DeviceConfig(name="生产", host="a")
+        second = DeviceConfig(name="仓库", host="b")
+        cfg = AppConfig(devices=[first, second], auto_connect_on_start=False, grid_size=9, **options)
+        sdk = SimulatedSDK()
+        win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
+        self.addCleanup(win.close)
+        self.addCleanup(setattr, win.views, "dirty", False)
+        win.show()
+        win._activate_device(first)
+        grid = win.video_grid
+        self._wait_until(lambda: all(slot.assignment for slot in grid.slots) and (first.id, 33) in win._channel_items)
+        return win, grid, first, second
+
+    def test_navigation_same_page_keeps_sound_and_handles(self):
+        win, grid, first, _ = self._navigation_window(highlight_seconds=1)
+        sdk = win.sdk
+        before = sdk.live.copy()
+        grid.toggle_sound(0)
+        self._wait_until(lambda: grid._sound_slot == 0)
+        channel = win._channel_items[first.id, 35]
+        win.device_tree.setCurrentItem(channel)
+        self.assertEqual(grid.selected_slot, 0)
+        with patch.object(grid, "apply_current_page", wraps=grid.apply_current_page) as refresh:
+            for _ in range(2):
+                win._on_tree_double_clicked(channel, 0)
+            refresh.assert_not_called()
+        self.assertEqual(grid.selected_slot, 2)
+        self.assertTrue(grid.slots[2].located)
+        self.assertFalse(grid.is_zoomed)
+        self.assertEqual(grid._sound_slot, 0)
+        self.assertEqual(before, sdk.live)
+        self.assertEqual(sdk.logins, ["a"])
+        self._wait_until(lambda: not grid.slots[2].located)
+        self.assertTrue(grid.slots[2]._is_selected)
+        self.assertEqual(before, sdk.live)
+
+    def test_navigation_jump_priority_manual_stop_and_zoom(self):
+        win, grid, first, _ = self._navigation_window()
+        target = win._channel_items[first.id, 44]
+        with patch.object(grid, "play_in_slot", wraps=grid.play_in_slot) as start:
+            win._on_tree_double_clicked(target, 0)
+            self.assertEqual((grid.current_page, grid.selected_slot), (1, 2))
+            self.assertTrue(grid.slots[2].located)
+            self.assertFalse(grid.is_zoomed)
+            self._wait_until(lambda: all(s.assignment for s in grid.slots))
+            self.assertEqual(start.call_args_list[0].args[0], 2)
+        self.assertEqual(grid.selected_assignment().channel_no, 44)
+        self.assertEqual(grid.selected_assignment().stream_type, 1)
+        grid._close_slot(2)
+        win._on_tree_double_clicked(target, 0)
+        self._wait_until(lambda: grid.selected_assignment() is not None)
+        self.assertEqual(grid.selected_assignment().channel_no, 44)
+        grid._double_click(2)
+        self.assertTrue(grid.is_zoomed)
+        win._on_tree_double_clicked(target, 0)
+        self.assertTrue(grid.is_zoomed)
+        win._on_tree_double_clicked(win._channel_items[first.id, 45], 0)
+        self.assertFalse(grid.is_zoomed)
+        self.assertEqual(grid.selected_slot, 3)
+        self.assertFalse(grid.slots[2].located)
+        grid.next_page()
+        self.assertFalse(grid.slots[3].located)
+
+    def test_navigation_cross_recorder_favorite_only_opens_target_page(self):
+        win, grid, _, second = self._navigation_window()
+        ref = WallChannel(second.id, 47, "北门")
+        win.config.favorites = [WallLayout("fav", "重要", "", (ref,))]
+        win._rebuild_device_tree()
+        saved = win.device_tree.topLevelItem(0).child(0).child(0)
+        with patch.object(grid, "play_in_slot", wraps=grid.play_in_slot) as start:
+            win._on_tree_double_clicked(saved, 0)
+            self._wait_until(lambda: grid.current_page == 1 and all(s.assignment for s in grid.slots))
+            self.assertEqual(start.call_args_list[0].args[0], 5)
+            self.assertCountEqual([call.args[4] for call in start.call_args_list], range(42, 51))
+        self.assertEqual(grid.grid_size, 9)
+        self.assertFalse(grid.is_zoomed)
+        self.assertEqual(grid.selected_assignment().device_id, second.id)
+        self.assertEqual(grid.selected_assignment().channel_no, 47)
+        self.assertEqual(win.sdk.logins, ["a", "b"])
+
+    def test_navigation_custom_position_and_draft_protection(self):
+        from app.layouts import Layout
+        win, grid, first, second = self._navigation_window()
+        spec = replace(Layout.standard(9).change((0, 1, 2, 2), "merge"), name="重点", id="right")
+        refs = tuple(WallChannel(first.id, i, str(i)) for i in range(33, 39))
+        plan = WallLayout("plan", "车间", "", refs, empty_slots=(1,), layout=spec)
+        win.config.layouts = [spec]
+        win.config.views = [plan]
+        win.views.open(plan)
+        win.views.navigate(refs[-1])
+        self.assertEqual((grid.current_page, grid.selected_slot), (1, 0))
+        self.assertEqual(grid.grid_choice, spec)
+        self.assertFalse(win.views.dirty)
+        extra = WallChannel(first.id, 45, "额外")
+        win.views.navigate(extra)
+        self.assertTrue(win.views.dirty)
+        self.assertEqual(win.views.current.positions[7], extra)
+        self.assertEqual(win.config.views, [plan])
+        full = replace(plan, empty_slots=())
+        win.views.dirty = False
+        win.config.views = [full]
+        win.views.open(full)
+        with patch.object(win.views, "_placement", return_value=None):
+            win.views.navigate(extra)
+        self.assertEqual(win.views.current, full)
+        self.assertFalse(win.views.dirty)
+        with patch.object(win.views, "_placement", return_value="page"):
+            win.views.navigate(extra)
+        self.assertEqual((grid.current_page, grid.selected_slot), (1, 0))
+        self.assertEqual(win.views.current.positions, (*refs, extra))
+        self.assertEqual(win.config.views, [full])
+        win.views.navigate(refs[0], "current")
+        self.assertEqual(win.views.current.positions[0], extra)
+        self.assertEqual(win.views.current.positions[6], refs[0])
+        self.assertEqual(win.config.views, [full])
+
+    def test_navigation_tree_link_and_interaction_preferences(self):
+        win, grid, first, second = self._navigation_window(channel_double_click="zoom",
+                                                          highlight_seconds=0, locate_auto_page=False)
+        win.device_manager.connect_device(second)
+        self._wait_until(lambda: (second.id, 33) in win._channel_items)
+        other = win._channel_items[second.id, 33].parent()
+        other.setExpanded(True)
+        QTest.mouseClick(grid.slots[4].surface, Qt.MouseButton.LeftButton)
+        self.assertEqual(win.device_tree.currentItem(), win._channel_items[first.id, 37])
+        self.assertTrue(other.isExpanded())
+        win.config.sync_channel_tree = False
+        QTest.mouseClick(grid.slots[3].surface, Qt.MouseButton.LeftButton)
+        self.assertEqual(win.device_tree.currentItem(), win._channel_items[first.id, 37])
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            win.views.navigate(WallChannel(first.id, 44, "12"))
+        self.assertEqual(grid.current_page, 0)
+        self.assertFalse(grid.is_zoomed)
+        win.views.navigate(WallChannel(first.id, 33, "1"))
+        self.assertTrue(grid.is_zoomed)
+        self.assertFalse(grid.slots[0].located)
+        win.views.navigate(WallChannel(first.id, 35, "3"), "locate")
+        self.assertFalse(grid.is_zoomed)
+        self.assertEqual(grid.selected_slot, 2)
+
+    def test_navigation_offline_and_menu_actions(self):
+        from PySide6.QtWidgets import QMenu
+
+        win, grid, first, second = self._navigation_window()
+        offline = WallChannel(second.id, 33, "离线通道")
+        ref = WallChannel(first.id, 35, "前门")
+        plan = WallLayout("plan", "测试", "", (ref, offline), 4, empty_slots=(1,))
+        win.config.views = [plan]
+        win.views.open(plan)
+        self._wait_until(lambda: grid.slots[0].assignment and grid.slots[2].assignment)
+        win.device_manager.disconnect_device(second.id)
+        win.views.navigate(offline)
+        self.assertEqual(grid.selected_slot, 2)
+        self.assertIsNone(grid.selected_assignment())
+        self.assertTrue(grid.slots[2].located)
+        self.assertIn("离线", win.statusBar().currentMessage())
+        self.assertFalse(win.views.dirty)
+        menu = QMenu(win)
+        win.views.navigation_menu(menu, WallChannel(first.id, 37, "后门"))
+        actions = {a.text(): a for a in menu.actions()}
+        actions["在空闲窗口播放"].trigger()
+        self.assertEqual(grid.selected_slot, 1)
+        self.assertEqual(win.views.current.positions[2], offline)
+        self._wait_until(lambda: grid.selected_assignment() is not None)
+        actions["单画面查看"].trigger()
+        self.assertTrue(grid.is_zoomed)
+        self.assertEqual(win.config.views[0].positions, (ref, None, offline))
+
+    def test_navigation_sorted_channels_and_disabled_priority(self):
+        win, grid, first, _ = self._navigation_window(locate_priority=False)
+        first.channel_order = (48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 33)
+        win._refresh_preview(reset_page=True)
+        self._wait_until(lambda: all(slot.assignment for slot in grid.slots))
+        with patch.object(grid, "play_in_slot", wraps=grid.play_in_slot) as start:
+            win.views.navigate(WallChannel(first.id, 33, "A"))
+            self.assertEqual((grid.current_page, grid.selected_slot), (1, 2))
+            self._wait_until(lambda: grid.selected_assignment() is not None)
+            self.assertEqual(grid.selected_assignment().channel_no, 33)
+            self.assertEqual(start.call_args_list[0].args[0], 0)
+
+    def test_navigation_config_roundtrip(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            cfg = store._decode_config(b"{}")
+            self.assertEqual((cfg.channel_double_click, cfg.highlight_seconds, cfg.missing_channel),
+                             ("locate", 3, "empty"))
+            dialog = SecurityDialog(cfg)
+            self.addCleanup(dialog.close)
+            dialog.channel_action.setCurrentIndex(1)
+            dialog.highlight_seconds.setValue(7)
+            dialog.locate_auto_page.setChecked(False)
+            dialog.locate_priority.setChecked(False)
+            dialog.sync_channel_tree.setChecked(False)
+            dialog.missing_channel.setCurrentIndex(2)
+            dialog._save()
+            data = store._encode_config(cfg, include_local_paths=False)
+            loaded = store._decode_config(data)
+            self.assertEqual((loaded.channel_double_click, loaded.highlight_seconds, loaded.missing_channel),
+                             ("zoom", 7, "page"))
+            self.assertFalse(loaded.locate_auto_page or loaded.locate_priority or loaded.sync_channel_tree)
+            for field, value in (("highlight_seconds", 16), ("channel_double_click", "invalid"),
+                                 ("sync_channel_tree", 0), ("missing_channel", "overwrite")):
+                with self.assertRaises(ValueError):
+                    store._decode_config(json.dumps({field: value}).encode())
+
+    def test_layout_editor_drag_merge_split_and_history(self):
+        from app.ui.layout_editor import LayoutEditor
+
+        editor = LayoutEditor(None, [])
+        self.addCleanup(editor.close)
+        editor.show()
+        QApplication.processEvents()
+        canvas = editor.canvas
+        left = Qt.MouseButton.LeftButton
+        QTest.mousePress(canvas, left, pos=QPoint(12, 12))
+        QTest.mouseRelease(canvas, left, pos=canvas.rect().center())
+        editor.buttons["merge"].click()
+        self.assertEqual(len(canvas.spec.cells), 6)
+        self.assertEqual(canvas.spec.cells[0], (0, 0, 2, 2))
+        QTest.mouseClick(canvas, left, pos=QPoint(12, 12))
+        editor.buttons["focus"].click()
+        self.assertEqual(canvas.spec.focus, (0,))
+        QTest.mouseClick(canvas, left, pos=QPoint(12, 12))
+        editor.buttons["split"].click()
+        self.assertEqual(len(canvas.spec.cells), 9)
+        editor.apply("undo")
+        self.assertEqual(len(canvas.spec.cells), 6)
+        editor.apply("redo")
+        self.assertEqual(len(canvas.spec.cells), 9)
+        editor.apply("undo")
+        with self.assertRaises(ValueError):
+            canvas.spec.change((0, 1, 2, 2), "merge")
+        editor.name.setText("门卫")
+        editor.save()
+        self.assertTrue(editor.result_spec.id)
+
+    def test_layout_migration_and_standalone_template(self):
+        import json
+        from app.layouts import Layout
+
+        spec = replace(Layout.standard(9).change((0, 1, 2, 2), "merge"), id="shape", name="右上重点")
+        dev = DeviceConfig(name="test", host="a", password="secret-device-password")
+        view = WallLayout("v", "view", "", (WallChannel(dev.id, 33, "sensitive-label"),), layout=spec)
+        wall = replace(view, id="w", name="wall", password_hash=hash_password("test-password"))
+        cfg = AppConfig(devices=[dev], layouts=[spec], default_layout=spec.id, hd_limit=1,
+                        views=[view], wall_layouts=[wall])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            path = Path(tmp) / "a.qrlayout"
+            path.write_bytes(spec.export_bytes())
+            imported = Layout.read(path)
+            self.assertNotEqual(spec.id, imported.id)
+            self.assertEqual(imported.geometry(), spec.geometry())
+            self.assertEqual(set(json.loads(path.read_bytes())), {"format", "name", "side", "cells", "focus"})
+            path.write_bytes(wall.template_bytes())
+            detached = WallLayout.read_template(path, {dev.id})
+            self.assertEqual(detached.layout.geometry(), spec.geometry())
+            self.assertEqual(detached.layout.id, "")
+            self.assertNotIn(b"sensitive-label", path.read_bytes())
+            backup = Path(tmp) / "layout.qrconfig"
+            store.export_portable(backup, cfg, "test-password")
+            restored = store.read_portable(backup, "test-password")
+            self.assertEqual(restored.default_grid, spec)
+            self.assertIs(restored.views[0].layout, restored.layouts[0])
+            self.assertIs(restored.wall_layouts[0].layout, restored.layouts[0])
+            self.assertEqual(restored.hd_limit, 1)
+            raw = json.loads(store._encode_config(cfg, include_local_paths=False))
+            for bad in ([-1, 0, 1, 1], [0, 0, 9, 9], [0, 1, 2, 2], [0, 0, True, 1]):
+                raw["layouts"][0]["cells"][0] = bad
+                with self.assertRaises(ValueError):
+                    store._decode_config(json.dumps(raw).encode())
+            raw["layouts"] = []
+            raw["default_layout"] = ""
+            with self.assertRaises(ValueError):
+                store._decode_config(json.dumps(raw).encode())
+
+    def test_layout_page_updates_shared_references(self):
+        from app.layouts import Layout
+        from app.ui.layout_editor import LayoutEditor
+
+        spec = replace(Layout.standard(9), id="shape", name="监控")
+        refs = tuple(WallChannel("a", i, str(i)) for i in range(9))
+        view = WallLayout("v", "view", "", refs, layout=spec)
+        wall = replace(view, id="w", name="wall", password_hash=hash_password("password"))
+        cfg = AppConfig(layouts=[spec], views=[view], wall_layouts=[wall], default_layout=spec.id)
+        dialog = SecurityDialog(cfg)
+        self.addCleanup(dialog.close)
+        page = dialog.layout_page
+        self.assertEqual(len(page.references(spec)), 3)
+        with patch.object(QMessageBox, "information") as notice:
+            page.action("delete")
+            notice.assert_called_once()
+        merged = spec.change((0, 0, 2, 2), "merge")
+
+        def accept(editor):
+            editor.result_spec = merged
+            return 1
+
+        with patch.object(LayoutEditor, "exec", accept), patch.object(
+                QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            page.action("edit")
+        self.assertEqual(dialog.grid_choice.currentData(), merged)
+        self.assertEqual(cfg.views[0], view)
+        for changed in (dialog._wall_layouts[0], dialog._collections["views"][0]):
+            self.assertEqual(changed.layout, merged)
+            self.assertEqual(changed.page_count, 2)
+            self.assertCountEqual(changed.channels, refs)
+            self.assertEqual(changed.channels[:3], (refs[0], refs[2], refs[5]))
+        self.assertEqual(dialog._wall_layouts[0].password_hash, wall.password_hash)
+
+    def test_layout_live_grid_priority_and_paging(self):
+        from app.layouts import Layout
+
+        spec = Layout.standard(16).change((0, 0, 2, 2), "merge").change((0, 2, 2, 2), "merge")
+        spec = replace(spec, name="双重点", id="layout", focus=(1,))
+        sdk = SimulatedSDK()
+        cfg = AppConfig(layouts=[spec], default_layout=spec.id, hd_limit=1, auto_connect_on_start=False)
+        win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
+        self.addCleanup(win.close)
+        win.show()
+        grid = win.video_grid
+        self.assertEqual(win.grid_combo.currentData(), spec)
+        self.assertEqual(len(grid.slots), 10)
+        self.assertEqual(grid.priority_slots, (1,))
+        grid.set_playlist_and_play([("a", "a", 1, i, str(i)) for i in range(11)])
+        self._wait_until(lambda: len(sdk.live) == 10 and all(s.assignment for s in grid.slots))
+        self.assertEqual([s.assignment.stream_type for s in grid.slots], [1, 0] + [1]*8)
+        grid.toggle_zoom(3)
+        self.assertEqual(grid._stream_for(3), 0)
+        grid.exit_zoom()
+        grid.next_page()
+        self._wait_until(lambda: len(sdk.live) == 1 and grid.slots[0].assignment is not None)
+        self.assertEqual(grid.slots[0].assignment.channel_no, 10)
+        grid.configure_streams(replace(cfg, auto_hd=False), win.device_manager)
+        self.assertEqual(grid.priority_slots, ())
+        win.views.choose(win.views.combo.findData("new"))
+        self.assertEqual(grid.grid_choice, spec)
+        self.assertEqual(win.views.snapshot().layout, spec)
+        win._on_grid_changed(25)
+        self.addCleanup(setattr, win.views, "dirty", False)
+        self.assertEqual(grid.grid_size, 25)
+        self.assertEqual(grid.grid_layout.getItemPosition(24), (4, 4, 1, 1))
+
+    def test_layout_same_count_live_switch_and_wall_paging(self):
+        from app.layouts import Layout
+
+        dev = DeviceConfig(name="NVR", host="a")
+        right = replace(Layout.standard(9).change((0, 1, 2, 2), "merge"), id="right", name="右上")
+        left = replace(Layout.standard(9).change((1, 0, 2, 2), "merge"), id="left", name="左下")
+        refs = tuple(WallChannel(dev.id, k, str(k)) for k in range(33, 42))
+        view = WallLayout("v", "大厅", "", refs, layout=right)
+        wall = replace(view, id="w", password_hash="hash")
+        cfg = AppConfig(devices=[dev], layouts=[right, left], views=[view], wall_layouts=[wall],
+                        auto_connect_on_start=False)
+        sdk = SimulatedSDK()
+        win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
+        self.addCleanup(win.close)
+        self.addCleanup(setattr, win.views, "dirty", False)
+        win.show()
+        win.views.open(view)
+        grid = win.video_grid
+        self._wait_until(lambda: all(slot.assignment for slot in grid.slots[:6]))
+        self.assertEqual(grid.grid_layout.getItemPosition(1), (0, 1, 2, 2))
+        win._on_grid_changed(left)
+        self.assertEqual(grid.grid_layout.getItemPosition(3), (1, 0, 2, 2))
+        with patch.object(WallEditor, "exec", lambda e: (e._save(), e.result())[1]):
+            self.assertTrue(win.views.save())
+        self.assertEqual(cfg.views[0].layout, left)
+        viewer = WallWindow(sdk, cfg, wall, win, admin_manager=win.device_manager)
+        self.addCleanup(viewer.close)
+        viewer.show()
+        self.assertEqual(viewer.grid.grid_layout.getItemPosition(1), (0, 1, 2, 2))
+        self.assertFalse(viewer._can_preview(dev.id, 1, 59))
+
+        def playing():
+            return [slot.assignment.channel_no for slot in viewer.grid.slots if slot.assignment]
+
+        self._wait_until(lambda: playing() == list(range(33, 39)), timeout=6)
+        viewer.grid.next_page()
+        self._wait_until(lambda: playing() == [39, 40, 41], timeout=6)
+        viewer.close()
+        win.close()
+        self.assertFalse(sdk.live)
+
+    def test_layout_save_prompt_chinese(self):
+        win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), AppConfig(auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        self.addCleanup(setattr, win.views, "dirty", False)
+        win.views.dirty = True
+        labels = []
+        def cancel():
+            prompt = QApplication.activeModalWidget()
+            labels.extend(b.text() for b in prompt.buttons())
+            prompt.reject()
+        QTimer.singleShot(0, cancel)
+        self.assertFalse(win.views.can_leave())
+        self.assertCountEqual(labels, ["保存", "不保存", "取消"])
+        self.assertTrue(win.views.dirty)
+
+    def test_upgrade_layouts_and_migration(self):
+        import json
+        from dataclasses import asdict
+        from app.ui.video_grid import grid_cells
+
+        for size, side in ((6, 3), (8, 4), (36, 6)):
+            cells = grid_cells(size)
+            self.assertEqual(len(cells), size)
+            self.assertEqual(cells[0][2:], (side-1, side-1) if size < 9 else (1, 1))
+            points = [(i, j) for r, c, h, w in cells for i in range(r, r+h) for j in range(c, c+w)]
+            self.assertCountEqual(points, [(i, j) for i in range(side) for j in range(side)])
+        dev = DeviceConfig(name="A", host="a")
+        ref = WallChannel(dev.id, 33, "门口")
+        view = WallLayout("plan", "值班", "", (ref,), 32, empty_slots=(0,))
+        groups = [replace(view, id=k, name=k) for k in ("a", "b")]
+        cfg = AppConfig(devices=[dev], grid_size=32, auto_stream_grid=32, views=[view],
+                        favorites=groups, startup_view="plan")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            raw = asdict(cfg)
+            loaded = store._decode_config(json.dumps(raw).encode())
+            self.assertEqual((loaded.grid_size, loaded.auto_stream_grid, loaded.views[0].grid_size), (36,)*3)
+            self.assertEqual(loaded.collection("favorites").channels, (ref,))
+            self.assertEqual(loaded.collection("plan").positions[1], ref)
+            self.assertEqual(loaded.startup_connect_mode(), "plan")
+            self.assertFalse(loaded.wall_layouts)
+            path = Path(tmp) / "old.qrwall"
+            path.write_bytes(view.template_bytes())
+            self.assertEqual(WallLayout.read_template(path, {dev.id}).grid_size, 36)
+            raw["devices"] = []
+            with self.assertRaises(ValueError):
+                store._decode_config(json.dumps(raw).encode())
+
+    def test_upgrade_custom_view_and_favorites(self):
+        dev = DeviceConfig(name="A", host="a")
+        win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), AppConfig(
+            devices=[dev], grid_size=6, auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        views = win.views
+        self.addCleanup(setattr, views, "dirty", False)
+        win.show()
+        views.choose(views.combo.findData("new"))
+        ref = WallChannel(dev.id, 33, "门口")
+        views.edit(0, "put", ref)
+        views.edit(2, "swap", 0)
+        self.assertEqual(views.positions(), [None, None, ref])
+        self.assertEqual(win.video_grid._stream_for(0), 0)
+        self.assertEqual(win.video_grid._stream_for(2), 1)
+        with patch.object(WallEditor, "exec", lambda d: (d._save(), d.result())[1]):
+            self.assertTrue(views.save())
+        self.assertEqual(win.config.views[0].positions[2].channel_no, 33)
+        self.assertFalse(win.config.views[0].password_hash)
+        slot = win.video_grid.slots[2]
+        self._wait_until(lambda: slot.assignment is not None)
+        surface = slot.surface
+        for mode, ratio in (("original", 16/9), ("4:3", 4/3)):
+            surface.fit_video(mode)
+            QApplication.processEvents()
+            self.assertAlmostEqual(surface.width(), surface.height() * ratio, delta=2)
+            self.assertEqual(surface.windowHandle().size(), surface.size())
+        surface.fit_video("stretch")
+        QApplication.processEvents()
+        self.assertEqual(surface.size(), slot.stage.size())
+        for _ in range(2):
+            views.edit(2, "favorite", "default")
+        self.assertEqual(len(win.config.collection("favorites").channels), 1)
+        self.assertFalse(win.config.wall_layouts)
+
+    def test_upgrade_cross_recorder_playback(self):
+        devices = [DeviceConfig(name=host, host=host) for host in ("a", "b")]
+        first, second = devices
+        sdk = SimulatedSDK()
+        login = sdk.login
+        sdk.login = lambda host, *args: replace(login(host, *args), user_id=1 if host == "a" else 2)
+        win = MainWindow(sdk, Mock(spec=ConfigStore), AppConfig(devices=devices, auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        win.show()
+        manager = win.device_manager
+        manager.connect_all(devices)
+        self._wait_until(lambda: all(manager.get_session(d.id).status == "online" for d in devices))
+        win._switch_tab(1, camera=(first.id, None))
+        panel = win.playback_panel
+        panel.select_cameras(((first.id, 33), (second.id, 33)))
+        ready = lambda: len(panel._streams) == 2 and all(t.handle >= 0 for t in panel._streams)
+        self._wait_until(ready)
+        self.assertCountEqual([r.camera for r in panel._streams.values()], [(first.id, 1, 33), (second.id, 2, 33)])
+        target = panel._active_play_start + timedelta(minutes=5)
+        panel._on_timeline_seek(target)
+        self._wait_until(lambda: len(sdk.seeks) == 2)
+        self.assertEqual(sdk.seeks, [target, target])
+        other = panel._secondary_tiles[0].handle
+        manager.disconnect_device(first.id)
+        self._wait_until(lambda: panel._primary_tile.handle < 0)
+        self.assertEqual(panel._secondary_tiles[0].handle, other)
+        dialogs = []
+        with patch.object(ExportDialog, "exec", lambda d: dialogs.append(d)):
+            panel._on_export_clicked()
+        self.assertFalse(dialogs[0].channel_checks[0].isChecked())
+        self.assertTrue(dialogs[0].channel_checks[1].isChecked())
+        manager.connect_device(first)
+        self._wait_until(ready)
+        self.assertEqual(panel._secondary_tiles[0].handle, other)
+
+    def test_upgrade_picker_and_clock_drift(self):
+        from app.ui.channel_picker import ChannelPicker
+
+        a, b = (DeviceConfig(name=host, host=host) for host in ("a", "b"))
+        sdk = SimulatedSDK()
+        sdk.get_device_time = Mock(side_effect=lambda user: datetime.now() + timedelta(seconds=60))
+        sdk.set_device_time = Mock()
+        win = MainWindow(sdk, Mock(spec=ConfigStore), AppConfig(devices=[a, b], auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        win.show()
+        manager = win.device_manager
+        keys = ((a.id, 33), (b.id, 33))
+        picker = ChannelPicker([a, b], manager, win, limit=9, selected=keys, candidates=keys)
+        picker.connect_selected()
+        self._wait_until(lambda: len(picker.selected()) == 2)
+        picker.list.item(0).setCheckState(Qt.CheckState.Unchecked)
+        picker.device.setCurrentIndex(1)
+        picker.refresh()
+        self.assertEqual([(c.device_id, c.channel_no) for c in picker.selected()], [keys[1]])
+        picker.deleteLater()
+        win._switch_tab(1, camera=(a.id, None))
+        panel = win.playback_panel
+        panel.select_cameras(keys)
+        self._wait_until(lambda: len(panel._clock_alerts) == 2)
+        sdk.set_device_time.assert_not_called()
+        self._wait_until(lambda: len(panel._streams) == 2 and all(t.handle >= 0 for t in panel._streams))
+        panel._osd_timer.stop()
+        primary, secondary = panel._play_handle, panel._secondary_tiles[0].handle
+        reference = panel._active_play_start + timedelta(minutes=2)
+        sdk.playback_osd_time = lambda h: reference if h == primary else reference - timedelta(seconds=12)
+        sdk.playback_seek_time = Mock()
+        for _ in range(6):
+            panel._poll_osd_time()
+            self._wait_until(lambda: not panel._poll_pending)
+        sdk.playback_seek_time.assert_called_once_with(secondary, reference)
+        panel._on_pause_clicked()
+        self._wait_until(lambda: panel._is_paused)
+        panel._set_speed(2)
+        self._wait_until(lambda: panel._speed == 2)
+
+    def test_upgrade_cross_recorder_download(self):
+        sdk = Mock()
+        sdk.get_download_pos.return_value = 100
+        start = datetime.now()
+        end = start + timedelta(minutes=5)
+        with tempfile.TemporaryDirectory() as tmp:
+            dialog = ExportDialog(sdk, 1, 0, "A", start, end, Path(tmp), additional_channels=((1, "B"),),
+                                  sources={0: ("a", 1, 33, "NVR"), 1: ("b", 2, 33, "NVR")})
+            self.addCleanup(dialog.deleteLater)
+            dialog.center = Mock()
+            dialog.center.manager.get_session.side_effect = lambda k: Mock(status="online", user_id=3 if k=="a" else 2)
+            dialog._start_export()
+            jobs = dialog.center.submit.call_args.args[3]
+            self.assertNotEqual(jobs[0].parent, jobs[1].parent)
+            for key, path in jobs.items():
+                dialog._download(key, start, end, path)
+            self.assertEqual([c.args[:2] for c in sdk.start_download_by_time.call_args_list], [(3, 33), (2, 33)])
+            dialog._lost[0].set()
+            with self.assertRaises(RuntimeError):
+                dialog._download(0, start, end, jobs[0])
+            dialog._download(1, start, end, jobs[1])
 
     def test_ui_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

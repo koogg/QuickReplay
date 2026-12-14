@@ -101,6 +101,8 @@ class DeviceManager(QObject):
         self._probe_finished.connect(self._accept_stream_info)
         self._stream_generation = 0
         self.detect_streams = False
+        self.read_aspect = False
+        self.ratios = {}
         self._stream_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stream-info")
         self._stream_probes = {}
         self._timer = QTimer(self, interval=1000)
@@ -294,7 +296,7 @@ class DeviceManager(QObject):
 
     def _probe_streams(self, session):
         probe = getattr(self.sdk, "query_substreams", None)
-        if not self.detect_streams or not callable(probe) or session.status != "online" or self._closing:
+        if not (self.detect_streams or self.read_aspect) or not callable(probe) or session.status != "online" or self._closing:
             return
         device, user = session.device_id, session.user_id
         generation = self._stream_generation
@@ -315,10 +317,11 @@ class DeviceManager(QObject):
 
     def _accept_stream_info(self, device, user, generation, flags):
         session = self.sessions.get(device)
-        if (not self._closing and self.detect_streams and generation == self._stream_generation
+        if (not self._closing and generation == self._stream_generation
                 and session and session.user_id == user and session.status == "online"):
             self._stream_probes.pop(device, None)
-            if isinstance(flags, dict) and flags:
+            self.ratios[device] = (user, getattr(flags, "ratios", {}))
+            if isinstance(flags, dict):
                 self.stream_info.emit(device, user, flags)
 
     def _report_suspicious_names(
@@ -365,6 +368,7 @@ class DeviceManager(QObject):
         self.device_updated.emit(sess.device_id)
 
     def disconnect_device(self, device_id: str) -> None:
+        self.ratios.pop(device_id, None)
         if probe := self._stream_probes.pop(device_id, None):
             probe.cancel()
         self._watches.pop(device_id, None)

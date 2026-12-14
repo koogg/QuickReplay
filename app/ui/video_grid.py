@@ -8,8 +8,10 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QMimeData, Qt, QTimer, Signal
+from PySide6.QtGui import QDrag
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -22,14 +24,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AUTO_STREAM, DEFAULT_AUTO_GRID, DEFAULT_GRID_SIZE, DEFAULT_STREAM, GRID_SIZES, PREVIEW_LIMITS
+from app.config import WallChannel, AUTO_STREAM, DEFAULT_AUTO_GRID, DEFAULT_GRID_SIZE, DEFAULT_STREAM, GRID_SIZES, PREVIEW_LIMITS
 from app.hcnetsdk import HikSDK, HikSDKError, NET_PLAYM4_ORDER_ERROR
 from app.stream_memory import StreamMemory
+from app.layouts import Layout, grid_cells
 from app.ui.icons import icon
 from app.ui.video_surface import VideoSurface
 
 
-_GRID_COLUMNS = dict(zip(GRID_SIZES, (1, 2, 3, 4, 8, 8)))
 PreviewItem = tuple[str, str, int, int, str]
 
 
@@ -93,10 +95,13 @@ class VideoSlotWidget(QFrame):
         self.slot_index = slot_index
         self.assignment: SlotAssignment | None = None
         self._is_selected = False
+        self.located = False
         self._compact = False
         self._idle_error = ""
         self._sound_active = False
         self._view_only = view_only
+        self._drag_origin = None
+        self.setAcceptDrops(not view_only)
         self.setMinimumSize(0, 0)
 
         self.setFrameShape(QFrame.Shape.Box)
@@ -154,7 +159,7 @@ class VideoSlotWidget(QFrame):
         self.stage_stack = QStackedLayout(self.stage)
         self.stage_stack.setStackingMode(QStackedLayout.StackingMode.StackOne)
 
-        self.placeholder = QLabel("双击左侧通道即可预览\n双击画面放大 / 还原")
+        self.placeholder = QLabel("双击添加通道，或从左侧拖入\n双击画面放大 / 还原")
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder.setStyleSheet("background-color: #0b0e13; color: #546172; font-size: 12px;")
 
@@ -177,10 +182,16 @@ class VideoSlotWidget(QFrame):
             self.customContextMenuRequested.connect(self._show_context_menu)
 
     def _apply_border(self) -> None:
-        if self._is_selected:
+        if self.located:
+            self.setStyleSheet("QFrame#VideoSlot { border: 3px solid #ffcd38; background-color: #0b0e13; }")
+        elif self._is_selected:
             self.setStyleSheet("QFrame#VideoSlot { border: 2px solid #388bfd; background-color: #0b0e13; }")
         else:
             self.setStyleSheet("QFrame#VideoSlot { border: 1px solid #242d3a; background-color: #0b0e13; }")
+
+    def set_located(self, active):
+        self.located = active
+        self._apply_border()
 
     def set_selected(self, selected: bool) -> None:
         self._is_selected = selected
@@ -207,7 +218,7 @@ class VideoSlotWidget(QFrame):
         for button in (self.stream_btn, self.cap_btn, self.close_btn):
             button.setVisible(show_actions)
         if self.assignment is None:
-            hint = "" if compact or self._view_only else "双击左侧通道即可预览"
+            hint = "" if compact or self._view_only else "双击添加通道，或从左侧拖入"
             self.placeholder.setText(self._idle_error or hint)
 
     def set_idle(self, error_hint: str = "") -> None:
@@ -224,12 +235,45 @@ class VideoSlotWidget(QFrame):
             self.placeholder.setText(error_hint)
             self.placeholder.setStyleSheet("background-color: #0b0e13; color: #f85149; font-size: 12px;")
         else:
-            self.placeholder.setText("" if self._compact or self._view_only else "双击左侧通道即可预览")
+            self.placeholder.setText("" if self._compact or self._view_only else "双击添加通道，或从左侧拖入")
             self.placeholder.setStyleSheet("background-color: #0b0e13; color: #546172; font-size: 12px;")
         self.stage_stack.setCurrentWidget(self.placeholder)
 
+    def dragEnterEvent(self, event):
+        source = event.source()
+        if not self._view_only and source and source.window() is self.window() and (
+                isinstance(source, VideoSlotWidget) or getattr(source, "drag_ref", None)):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        source = event.source()
+        if self._view_only or not source or source.window() is not self.window():
+            return
+        if isinstance(source, VideoSlotWidget):
+            self.parentWidget().view_action.emit(self.slot_index, "swap", source.slot_index)
+        elif getattr(source, "drag_ref", None):
+            self.parentWidget().view_action.emit(self.slot_index, "put", source.drag_ref)
+        else:
+            return
+        event.acceptProposedAction()
+
     def eventFilter(self, watched, event) -> bool:
         etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_origin = event.globalPosition().toPoint()
+        elif etype == QEvent.Type.MouseButtonRelease:
+            self._drag_origin = None
+        elif (etype == QEvent.Type.MouseMove and not self._view_only and self.assignment and
+              self._drag_origin is not None and event.buttons() & Qt.MouseButton.LeftButton
+              and (event.globalPosition().toPoint() - self._drag_origin).manhattanLength() >= QApplication.startDragDistance()):
+            self._drag_origin = None
+            drag = QDrag(self)
+            data = QMimeData()
+            data.setData("application/x-quickreplay-slot", b"1")
+            drag.setMimeData(data)
+            drag.exec(Qt.DropAction.CopyAction)
+            drag.deleteLater()
+            return True
         if etype == QEvent.Type.MouseButtonPress:
             self.selected.emit(self.slot_index)
         elif etype == QEvent.Type.MouseButtonDblClick:
@@ -240,7 +284,19 @@ class VideoSlotWidget(QFrame):
 
     def _show_context_menu(self, pos) -> None:
         menu = QMenu(self)
-        if self.assignment is not None:
+        grid = self.parentWidget()
+        idx = self.slot_index
+        menu.addAction("添加或替换通道…", lambda: grid.view_action.emit(idx, "pick", None))
+        menu.addAction("移除通道", lambda: grid.view_action.emit(idx, "remove", None))
+        if grid.priority_slots and idx != grid.priority_slots[0]:
+            main = grid.priority_slots[0]
+            menu.addAction("设为主画面", lambda: grid.view_action.emit(main, "swap", idx))
+        if self.assignment is None:
+            menu.exec(self.mapToGlobal(pos))
+        else:
+            a = self.assignment
+            grid.favorite_menu.emit(menu, WallChannel(a.device_id, a.channel_no, a.channel_name))
+            menu.addSeparator()
             toggle_text = "切换为主码流（高清）" if self.assignment.stream_type == 1 else "切换为子码流（流畅）"
             act_sound = menu.addAction(icon("audio-muted" if self._sound_active else "sound"),
                                        "关闭预览声音" if self._sound_active else "开启预览声音")
@@ -264,12 +320,16 @@ class VideoSlotWidget(QFrame):
                 self.ptz_requested.emit(self.slot_index)
             elif chosen == act_close:
                 self.close_requested.emit(self.slot_index)
+        menu.deleteLater()
 
 
 class VideoGridWidget(QWidget):
     """Live video wall with paging and single-camera zoom."""
 
     log_emitted = Signal(str, str)
+    channel_clicked = Signal(str, int)
+    view_action = Signal(int, str, object)
+    favorite_menu = Signal(object, object)
     page_state_changed = Signal(str)
     sound_state_changed = Signal()
     sound_error = Signal(str)
@@ -287,15 +347,22 @@ class VideoGridWidget(QWidget):
     # receive failures, missing substream, over-bandwidth or channel errors.
     STREAM_FALLBACK_CODES = frozenset({9, 10, 23, 28, 91, 404, 800})
 
-    def __init__(self, sdk: HikSDK, capture_dir: Path, parent=None, *, authorize_preview=None, grid_size: int = DEFAULT_GRID_SIZE):
+    def __init__(self, sdk: HikSDK, capture_dir: Path, parent=None, *, authorize_preview=None, grid_size: int | Layout = DEFAULT_GRID_SIZE):
         super().__init__(parent)
         self.sdk = sdk
         self.capture_dir = capture_dir
         self._authorize_preview = authorize_preview
         self._auto_grid = DEFAULT_AUTO_GRID
-        self._grid_size = grid_size if grid_size in GRID_SIZES else DEFAULT_GRID_SIZE
+        self._aspect = "original"
+        self._manager = None
+        self._auto_hd, self._hd_limit = True, 4
+        self._set_geometry(grid_size)
         self._zoomed_slot: int | None = None
         self._selected_slot = 0
+        self._highlight = QTimer(self, singleShot=True)
+        self._highlight.timeout.connect(self.clear_location)
+        self._highlight_seconds = 3
+        self._locate_priority = True
         self._zoom3d_slot: int | None = None
         self._sound_slot: int | None = None
         self._sound_request: tuple[int, int, int] | None = None
@@ -354,8 +421,8 @@ class VideoGridWidget(QWidget):
         # Keep previously used HWNDs alive until queued SDK stops have completed.
         for idx in range(len(self.slots), count):
             slot = VideoSlotWidget(idx, self, view_only=self._authorize_preview is not None)
-            slot.selected.connect(self.select_slot)
-            slot.double_clicked.connect(self.toggle_zoom)
+            slot.selected.connect(self._select_from_video)
+            slot.double_clicked.connect(self._double_click)
             slot.close_requested.connect(self._close_slot)
             slot.capture_requested.connect(self.capture_slot)
             slot.stream_toggle_requested.connect(self.toggle_slot_stream)
@@ -369,6 +436,16 @@ class VideoGridWidget(QWidget):
                 lambda index=idx: self._on_zoom3d_cancelled(index)
             )
             self.slots.append(slot)
+
+    def _set_geometry(self, choice):
+        self.custom_layout = choice if isinstance(choice, Layout) else None
+        self.grid_choice = choice if self.custom_layout or choice in GRID_SIZES else DEFAULT_GRID_SIZE
+        self.geometry_spec = self.custom_layout or Layout.standard(self.grid_choice)
+        self._grid_size = len(self.geometry_spec.cells)
+        self._update_priorities()
+
+    def _update_priorities(self):
+        self.priority_slots = self.geometry_spec.priority(self._hd_limit) if self._auto_hd and self.grid_choice != 1 else ()
 
     @property
     def grid_size(self) -> int:
@@ -401,6 +478,16 @@ class VideoGridWidget(QWidget):
 
     def configure_streams(self, config, manager, *, reset=False):
         self.memory.configure(config)
+        self._manager = manager
+        previous_priority = self.priority_slots
+        self._auto_hd, self._hd_limit = config.auto_hd, config.hd_limit
+        self._update_priorities()
+        self._aspect = config.aspect_mode
+        self._highlight_seconds = config.highlight_seconds
+        self._locate_priority = config.locate_priority
+        manager.read_aspect = self._aspect == "original"
+        for slot in self.slots:
+            self._fit_slot(slot)
         self._detect = manager.detect_streams = config.detect_streams
         self._sub_timeout = config.substream_timeout
         self._low_load = config.low_load_preview
@@ -411,11 +498,24 @@ class VideoGridWidget(QWidget):
             for request in self._preview_requests.values():
                 request.main_only = False
             manager.detect_again()
+        if reset or previous_priority != self.priority_slots:
             self._sync_streams(range(self._grid_size))
         for idx in self._preview_requests:
             self._update_load(idx)
 
+    def _fit_slot(self, slot):
+        a = slot.assignment
+        ratio = None
+        if a and self._manager:
+            user, sizes = self._manager.ratios.get(a.device_id, (None, {}))
+            if user == a.user_id:
+                ratio = sizes.get((a.channel_no, a.stream_type))
+        slot.surface.fit_video(self._aspect, ratio)
+
     def accept_stream_info(self, device, user, flags):
+        for slot in self.slots:
+            if slot.assignment and slot.assignment.device_id == device:
+                self._fit_slot(slot)
         if not self._detect or self._closing:
             return
         disabled = set()
@@ -434,6 +534,8 @@ class VideoGridWidget(QWidget):
         if not request or request.stream_type != 0 or not self.slots[idx].assignment or not callable(setter):
             return
         reduced = self._low_load and self._grid_size > 1 and self._zoomed_slot != idx
+        if idx in self.priority_slots:
+            reduced = False
         if reduced != request.reduced:
             request.reduced = reduced
             request.load_attempts = 0
@@ -459,11 +561,11 @@ class VideoGridWidget(QWidget):
         request.load_future = self._submit_slot(idx, apply)
 
     def _stream_for(self, idx: int, item=None) -> int:
-        if idx == self._zoomed_slot:
+        if idx == self._zoomed_slot or idx in self.priority_slots:
             return 0
         target = self._default_stream
         if target == AUTO_STREAM:
-            target = int(self._grid_size >= self._auto_grid)
+            target = int(self._grid_size > 1 and (bool(self.priority_slots) or self._grid_size >= self._auto_grid))
         if target == 1 and self._detect and item:
             if self._sub_disabled(item[0], item[2], item[3]) or self.memory.preferred(item[0], item[3]) == 0:
                 return 0
@@ -501,7 +603,32 @@ class VideoGridWidget(QWidget):
         if self._pending and self._preview_active:
             self._preview_timer.start()
 
+    @property
+    def selected_slot(self):
+        return self._selected_slot
+
+    def clear_location(self):
+        self._highlight.stop()
+        if self.slots[self._selected_slot].located:
+            self.slots[self._selected_slot].set_located(False)
+
+    def _select_from_video(self, idx):
+        self.select_slot(idx)
+        if self._authorize_preview is not None:
+            return
+        a = self.slots[idx].assignment
+        pos = self._current_page * self._grid_size + idx
+        if a:
+            self.channel_clicked.emit(a.device_id, a.channel_no)
+        elif pos < len(self._playlist):
+            dev, _, _, number, _ = self._playlist[pos]
+            if dev and number >= 0:
+                self.channel_clicked.emit(dev, number)
+
     def select_slot(self, idx: int) -> None:
+        self.clear_location()
+        if idx == self._selected_slot and self.slots[idx]._is_selected:
+            return
         if self._zoom3d_slot is not None and idx != self._zoom3d_slot:
             self.cancel_3d_zoom()
         self.slots[self._selected_slot].set_selected(False)
@@ -696,21 +823,20 @@ class VideoGridWidget(QWidget):
         self.log_emitted.emit("WARN", message)
         self.sound_error.emit(message)
 
-    def set_grid_size(self, size: int) -> None:
-        if size not in GRID_SIZES:
-            size = DEFAULT_GRID_SIZE
+    def set_grid_size(self, size: int | Layout) -> None:
         self.cancel_3d_zoom()
         previous_zoom = self._zoomed_slot
-        refresh_streams = self._default_stream == AUTO_STREAM and (
-            (size >= self._auto_grid) != (self._grid_size >= self._auto_grid)
-        )
+        self.clear_location()
+        previous_size, previous_choice = self._grid_size, self.grid_choice
+        self._set_geometry(size)
+        size = self._grid_size
+        refresh_streams = self.grid_choice != previous_choice
         self._zoomed_slot = None
         self._manual_stops.clear()
         # Stop streams in slots that become hidden
-        for i in range(size, self._grid_size):
+        for i in range(size, previous_size):
             self.stop_slot(i)
         self._ensure_slots(size)
-        self._grid_size = size
         if self._selected_slot >= size:
             self.select_slot(0)
         self._relayout()
@@ -736,6 +862,12 @@ class VideoGridWidget(QWidget):
         self._sync_streams((previous,))
         return True
 
+    def _double_click(self, idx):
+        if self._authorize_preview is None and not self.slots[idx].assignment and idx not in self._preview_requests:
+            self.view_action.emit(idx, "pick", None)
+        else:
+            self.toggle_zoom(idx)
+
     def toggle_zoom(self, idx: int) -> None:
         if self._grid_size == 1:
             return
@@ -757,14 +889,17 @@ class VideoGridWidget(QWidget):
 
         indices = (self._zoomed_slot,) if self._zoomed_slot is not None else range(self._grid_size)
         visible = set(indices)
-        cols = 1 if self._zoomed_slot is not None else _GRID_COLUMNS[self._grid_size]
+        cells = grid_cells(1) if self.is_zoomed or self._grid_size == 1 else self.geometry_spec.cells
+        side = max(row + span for row, _, span, _ in cells)
+        for i in range(8):
+            self.grid_layout.setRowStretch(i, int(i < side))
+            self.grid_layout.setColumnStretch(i, int(i < side))
         for idx, slot in enumerate(self.slots):
             slot.setVisible(idx in visible)
         for pos, idx in enumerate(indices):
             slot = self.slots[idx]
-            slot.set_compact(self._zoomed_slot is None and self._grid_size >= 16)
-            row, col = divmod(pos, cols)
-            self.grid_layout.addWidget(slot, row, col)
+            slot.set_compact(not self.is_zoomed and self.geometry_spec.side >= 4 and cells[pos][3] == 1)
+            self.grid_layout.addWidget(slot, *cells[pos])
 
     def set_preview_mode(self, mode: str) -> None:
         self._start_limit, self._device_limit = PREVIEW_LIMITS[mode]
@@ -811,6 +946,7 @@ class VideoGridWidget(QWidget):
         stype = self._stream_for(slot_idx, item) if stream_type is None else stream_type
         slot = self.slots[slot_idx]
         slot.title_label.setText(f"{channel_name} · 连接中")
+        slot.surface.fit_video(self._aspect)
         slot.stage_stack.setCurrentWidget(slot.surface)
         request = _PreviewStart(item, stype, retry_attempt, slot.surface.decoder_hwnd())
         request.stream_fallback = stream_fallback
@@ -892,6 +1028,7 @@ class VideoGridWidget(QWidget):
         )
         if slot_idx == self._selected_slot:
             self.sound_state_changed.emit()
+        self._fit_slot(slot)
         self._update_load(slot_idx)
         if self._detect and request.stream_type == 1 and self._health_timer.interval() != 250:
             self._health_timer.setInterval(250)
@@ -994,46 +1131,40 @@ class VideoGridWidget(QWidget):
             retry.due = now
         self._check_previews()
 
-    def play_channel_smart(
-        self,
-        device_id: str,
-        device_name: str,
-        user_id: int,
-        channel_no: int,
-        channel_name: str,
-    ) -> None:
-        self._manual_stops.discard((device_id, channel_no))
-        if self._playlist:
-            for index, item in enumerate(self._playlist):
-                if (item[0], item[3]) == (device_id, channel_no):
-                    page, target = divmod(index, self._grid_size)
-                    self._current_page = page
-                    self.apply_current_page()
-                    self.select_slot(target)
-                    if self._zoomed_slot != target:
-                        self.toggle_zoom(target)
-                    return
-
-        # Check if already playing in any visible slot
-        for i in range(self._grid_size):
-            a = self.slots[i].assignment
-            if a and a.device_id == device_id and a.channel_no == channel_no:
-                self.select_slot(i)
-                if self._zoomed_slot != i:
-                    self.toggle_zoom(i)
-                return
-
-        target = self._selected_slot if 0 <= self._selected_slot < self._grid_size else 0
-        if self.slots[target].assignment is not None:
-            for i in range(self._grid_size):
-                if self.slots[i].assignment is None:
-                    target = i
-                    break
-
+    def play_channel_smart(self, device_id, device_name, user_id, channel_no, channel_name,
+                           *, items=None, zoom=False):
+        """Locate by recorder and native channel number without disturbing a healthy page."""
+        key = (device_id, channel_no)
+        playlist = self._playlist if items is None else items
+        index = next((i for i, item in enumerate(playlist) if (item[0], item[3]) == key), None)
+        if index is None:
+            return False
+        page, target = divmod(index, self._grid_size)
+        moved = page != self._current_page
+        changed = playlist != self._playlist
+        if self.is_zoomed and (moved or target != self._zoomed_slot or index >= len(self._playlist)
+                               or (self._playlist[index][0], self._playlist[index][3]) != key):
+            self.exit_zoom()
+        self._manual_stops.discard(key)
+        if changed:
+            self._playlist = playlist.copy()
+        self._current_page = page
         self.select_slot(target)
-        self.play_in_slot(target, device_id, device_name, user_id, channel_no, channel_name)
-        if self._zoomed_slot != target:
+        item = playlist[index]
+        slot = self.slots[target]
+        if moved or changed:
+            self.apply_current_page()
+        elif (item[2] >= 0 and not slot.assignment and target not in self._preview_requests
+              and target not in self._retries and not any(i == target for i, _ in self._pending)):
+            self._pending.append((target, item))
+            if self._preview_active:
+                self._preview_timer.start()
+        if zoom and item[2] >= 0 and not self.is_zoomed:
             self.toggle_zoom(target)
+        if self._highlight_seconds:
+            slot.set_located(True)
+            self._highlight.start(self._highlight_seconds * 1000)
+        return True
 
     def stop_slot(self, slot_idx: int) -> None:
         self._retries.pop(slot_idx, None)
@@ -1089,6 +1220,7 @@ class VideoGridWidget(QWidget):
         self._update_health_timer()
 
     def stop_all(self) -> None:
+        self.clear_location()
         self.cancel_3d_zoom()
         self._preview_timer.stop()
         self._pending.clear()
@@ -1140,6 +1272,10 @@ class VideoGridWidget(QWidget):
     def set_playlist_and_play(self, items: list[PreviewItem], *, reset_page: bool = True) -> None:
         if not reset_page and items == self._playlist:
             return
+        position = self._current_page * self._grid_size + self._selected_slot
+        if (reset_page or position >= min(len(self._playlist), len(items))
+                or (self._playlist[position][0], self._playlist[position][3]) != (items[position][0], items[position][3])):
+            self.clear_location()
         self._playlist = items.copy()
         if reset_page:
             self._manual_stops.clear()
@@ -1159,6 +1295,7 @@ class VideoGridWidget(QWidget):
         if not self._playlist:
             return
         total = self.total_pages()
+        self.clear_location()
         self.exit_zoom()
         self._current_page = (self._current_page - 1) % total
         self.apply_current_page()
@@ -1167,6 +1304,7 @@ class VideoGridWidget(QWidget):
         if not self._playlist:
             return
         total = self.total_pages()
+        self.clear_location()
         self.exit_zoom()
         self._current_page = (self._current_page + 1) % total
         self.apply_current_page()
@@ -1182,6 +1320,8 @@ class VideoGridWidget(QWidget):
             if item and item[3] < 0:  # Reserved wall position, never a vendor channel.
                 self.stop_slot(idx)
                 slot.title_label.setText("预留空位")
+                if self._authorize_preview is None:
+                    slot.placeholder.setText("双击添加通道")
                 continue
             if item and (item[0], item[3]) in self._manual_stops:
                 self.stop_slot(idx)
@@ -1225,6 +1365,8 @@ class VideoGridWidget(QWidget):
         active = self._starting_counts()
         budget = self._start_limit - active.total()
         priority = self._zoomed_slot if self.is_zoomed else self._selected_slot
+        if not self._locate_priority and self._authorize_preview is None and not self.is_zoomed:
+            priority = None
         candidates = sorted(self._pending, key=lambda entry: entry[0] != priority)
         self._pending.clear()
         submitted = 0

@@ -85,7 +85,12 @@ class ExportCenter(QDialog):
     def _device_changed(self, device_id):
         session = self.manager.get_session(device_id)
         for job in self._tasks:
-            if job.device_id == device_id and job._running and session.user_id != job.user_id:
+            if job.sources and job._running:
+                for key, lost in job._lost.items():
+                    device, user, *_ = job.sources[key]
+                    if device == device_id and (session.status != "online" or session.user_id != user):
+                        lost.set()
+            elif job.device_id == device_id and job._running and session.user_id != job.user_id:
                 job.cancel_task()
 
     def submit(self, job, start, end, jobs, overwrite):

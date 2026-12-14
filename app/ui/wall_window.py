@@ -66,10 +66,15 @@ class WallWindow(QMainWindow):
         root.addWidget(self.toolbar)
 
         self.grid = VideoGridWidget(sdk, Path(config.capture_dir), self,
-                                    authorize_preview=self._can_preview, grid_size=wall.page_size)
+                                    authorize_preview=self._can_preview, grid_size=wall.layout or wall.page_size)
         root.addWidget(self.grid, 1)
         self.grid.configure_streams(config, self.device_manager)
         self.device_manager.stream_info.connect(self.grid.accept_stream_info)
+        if self._borrowed:
+            for key in self._borrowed:
+                if key in self._admin.ratios:
+                    self.device_manager.ratios[key] = self._admin.ratios[key]
+            self._admin.stream_info.connect(self._borrowed_stream_info)
         self.grid.set_preview_mode(config.preview_mode)
         stream = config.stream_type if wall.stream_type == -1 else wall.stream_type
         self.grid.set_default_stream(stream, config.auto_stream_grid)
@@ -114,6 +119,11 @@ class WallWindow(QMainWindow):
         elif self._wall.rotation_seconds and self.grid.total_pages() > 1:
             self.rotation.start()
             self.rotation_button.setText("暂停轮巡")
+
+    def _borrowed_stream_info(self, device, user, flags):
+        if device in self._borrowed and not self._closing:
+            self.device_manager.ratios[device] = (user, getattr(flags, "ratios", {}))
+            self.grid.accept_stream_info(device, user, flags)
 
     def _session(self, device_id: str):
         manager = self._admin if device_id in self._borrowed else self.device_manager

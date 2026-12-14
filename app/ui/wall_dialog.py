@@ -12,21 +12,27 @@ from PySide6.QtWidgets import (
 
 from app.config import AUTO_STREAM, GRID_SIZES, AppConfig, ConfigStore, WallChannel, WallLayout
 from app.device_manager import DeviceManager
+from app.layouts import Layout
+from app.ui.layout_editor import grid_choices
 from app.security import MIN_WALL_PASSWORD_LENGTH, hash_password, wall_password_error
 from app.ui.wall_window import WallWindow
 
 
 class WallEditor(QDialog):
-    def __init__(self, config: AppConfig, manager: DeviceManager, wall: WallLayout | None, parent=None, *, template: WallLayout | None = None):
+    def __init__(self, config: AppConfig, manager: DeviceManager, wall: WallLayout | None, parent=None, *, template: WallLayout | None = None, kind="wall"):
         super().__init__(parent)
         self.config = config
         self.manager = manager
         self.wall = wall
+        self.kind = kind
+        self.noun = {"wall": "大屏", "views": "画面方案", "favorites": "收藏组"}[kind]
         self.result_layout = None
         self.devices = {device.id: device for device in config.devices if device.enabled}
         source_wall = wall or template
         importing = template is not None and not template.id
         self.setWindowTitle("导入大屏模板" if importing else "编辑大屏" if wall else "复制大屏" if template else "新建大屏")
+        if kind != "wall":
+            self.setWindowTitle(("编辑" if wall else "新建") + self.noun)
         self.resize(850, 630)
 
         layout = QVBoxLayout(self)
@@ -37,15 +43,14 @@ class WallEditor(QDialog):
         elif template:
             self.name.setText(f"{template.name} 副本")
         self.grid_size = QComboBox()
-        self.grid_size.addItem("自动选择分屏", 0)
-        for size in GRID_SIZES:
-            self.grid_size.addItem(f"{size} 画面", size)
-        self.grid_size.setCurrentIndex(self.grid_size.findData(source_wall.grid_size if source_wall else 0))
+        choice = (source_wall.layout or source_wall.grid_size) if source_wall else 0
+        grid_choices(self.grid_size, config.layouts, choice, automatic=True)
+        self.grid_size.setMaximumWidth(350)
         self.password = QLineEdit(self)
         self.confirm = QLineEdit(self)
         for field in (self.password, self.confirm):
             field.setEchoMode(QLineEdit.EchoMode.Password)
-        form.addRow("大屏名称", self.name)
+        form.addRow(self.noun + "名称", self.name)
         display = QHBoxLayout()
         display.addWidget(self.grid_size, 1)
         self.stream = QComboBox()
@@ -71,7 +76,13 @@ class WallEditor(QDialog):
         rotation.addWidget(self.fullscreen)
         rotation.addStretch()
         form.addRow("翻页间隔", rotation)
-        if wall is None:
+        if kind != "wall":
+            self.password.hide()
+            self.confirm.hide()
+            form.setRowVisible(rotation, False)
+            if kind == "favorites":
+                form.setRowVisible(display, False)
+        elif wall is None:
             self.password.setPlaceholderText(f"至少 {MIN_WALL_PASSWORD_LENGTH} 个字符")
             form.addRow("初始查看密码", self.password)
             form.addRow("确认密码", self.confirm)
@@ -125,6 +136,7 @@ class WallEditor(QDialog):
         target.addWidget(self.selected, 1)
         tools = QHBoxLayout()
         blank = QPushButton("添加空位")
+        blank.setVisible(kind != "favorites")
         blank.setToolTip("空位可拖动排序，之后可选中并替换为通道。")
         blank.clicked.connect(lambda: self._append_channel(None))
         remove_button = QPushButton("移除所选位置")
@@ -156,8 +168,9 @@ class WallEditor(QDialog):
 
     def _update_actions(self, *_args) -> None:
         count = self.selected.count()
-        size = self.grid_size.currentData() or GRID_SIZES[-1]
-        self.summary.setText(f"大屏布局 · {count} 格 · {(count + size - 1) // size} 页（拖动排序）")
+        choice = self.grid_size.currentData()
+        size = len(choice.cells) if isinstance(choice, Layout) else choice or GRID_SIZES[-1]
+        self.summary.setText(f"{self.noun} · {count} 格 · {(count + size - 1) // size} 页（拖动排序）")
         self.replace_button.setEnabled(len(self.available.selectedItems()) == len(self.selected.selectedItems()) == 1)
 
     def _filter_channels(self) -> None:
@@ -178,7 +191,7 @@ class WallEditor(QDialog):
         index = self.selected.row(outgoing[0])
         if any(ref and i != index and (ref.device_id, ref.channel_no) == (channel.device_id, channel.channel_no)
                for i, ref in enumerate(self._positions())):
-            QMessageBox.warning(self, "替换通道", "该通道已在大屏中，请拖动已有通道调整位置。")
+            QMessageBox.warning(self, "替换通道", "该通道已在列表中，请拖动已有通道调整位置。")
             return
         self._set_channel(outgoing[0], channel)
 
@@ -269,13 +282,14 @@ class WallEditor(QDialog):
         name = self.name.text().strip()
         channels = self._ordered_channels()
         password = self.password.text()
-        others = [layout for layout in self.config.wall_layouts if layout != self.wall]
-        if not name or not channels:
-            message = "请填写大屏名称，并添加至少一个通道。"
+        layouts = self.config.wall_layouts if self.kind == "wall" else getattr(self.config, self.kind)
+        others = [layout for layout in layouts if layout.id != getattr(self.wall, "id", None)]
+        if not name or (not channels and self.kind != "favorites"):
+            message = "请填写名称，并添加通道。"
         elif name.casefold() in {"管理员", *(layout.name.casefold() for layout in others)}:
-            message = "该名称已使用，请填写其他大屏名称。"
+            message = "该名称已使用，请填写其他名称。"
         else:
-            if self.wall is None:
+            if self.kind == "wall" and self.wall is None:
                 error = wall_password_error(
                     password, self.confirm.text(),
                     [self.config.manage_password, *(wall.password_hash for wall in others)],
@@ -283,16 +297,18 @@ class WallEditor(QDialog):
                 if error:
                     QMessageBox.warning(self, "大屏设置", error)
                     return
+            choice = self.grid_size.currentData()
+            layout = choice if isinstance(choice, Layout) else None
             self.result_layout = WallLayout(
                 self.wall.id if self.wall else uuid4().hex,
-                name, self.wall.password_hash if self.wall else hash_password(password),
-                channels, self.grid_size.currentData(), self.stream.currentData(),
+                name, (self.wall.password_hash if self.wall else hash_password(password)) if self.kind == "wall" else "",
+                channels, 0 if layout else choice, self.stream.currentData(),
                 self.interval.value() if self.rotate.isChecked() else 0,
-                tuple(i for i, ref in enumerate(self._positions()) if ref is None), self.fullscreen.isChecked(),
+                tuple(i for i, ref in enumerate(self._positions()) if ref is None), self.fullscreen.isChecked(), layout,
             )
             self.accept()
             return
-        QMessageBox.warning(self, "大屏设置", message)
+        QMessageBox.warning(self, self.noun, message)
 
 
 class WallManagerDialog(QDialog):

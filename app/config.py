@@ -7,7 +7,7 @@ import hmac
 import json
 import os
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.hcnetsdk import ChannelInfo
 from app.security import parse_hash
+from app.layouts import Layout, remap_positions
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -97,7 +98,13 @@ def _dpapi(data: bytes, *, protect: bool) -> bytes:
         kernel32.LocalFree(output.pbData)
 
 
-GRID_SIZES = (1, 4, 9, 16, 32, 64)
+GRID_SIZES = (1, 4, 6, 8, 9, 16, 25, 36, 64)
+ASPECT_MODES = ("original", "stretch", "16:9", "4:3")
+
+
+def upgrade_grid(value):
+    return 36 if type(value) is int and value == 32 else value
+
 DEFAULT_GRID_SIZE = 16
 AUTO_STREAM_GRIDS = GRID_SIZES[1:]
 DEFAULT_AUTO_GRID = 9
@@ -190,6 +197,18 @@ class WallLayout:
     rotation_seconds: int = 0
     empty_slots: tuple[int, ...] = ()
     start_fullscreen: bool = False
+    layout: Layout | None = None
+
+    def with_layout(self, layout: Layout):
+        items = remap_positions(self.layout, layout, self.positions) if self.layout else self.positions
+        return replace(self, layout=layout, grid_size=0, channels=tuple(c for c in items if c),
+                       empty_slots=tuple(i for i, c in enumerate(items) if not c))
+
+    def config_dict(self):
+        data = asdict(self)
+        if self.layout:
+            data["layout"] = self.layout.id or self.layout.geometry()
+        return data
 
     @property
     def positions(self) -> tuple[WallChannel | None, ...]:
@@ -200,6 +219,8 @@ class WallLayout:
 
     @property
     def page_size(self) -> int:
+        if self.layout:
+            return len(self.layout.cells)
         return self.grid_size or next((n for n in GRID_SIZES if n >= len(self.channels) + len(self.empty_slots)), GRID_SIZES[-1])
 
     @property
@@ -222,6 +243,8 @@ class WallLayout:
             "start_fullscreen": self.start_fullscreen,
             "channels": [{"device_id": ref.device_id, "channel_no": ref.channel_no} for ref in self.channels],
         }
+        if self.layout:
+            payload["layout"] = self.layout.geometry()
         return json.dumps(payload, ensure_ascii=False).encode()
 
     @classmethod
@@ -245,12 +268,12 @@ class WallLayout:
                      if ref and ref.device_id in device_ids else None for ref in draft.positions]
         return cls("", draft.name, "", tuple(ref for ref in positions if ref), draft.grid_size,
                    draft.stream_type, draft.rotation_seconds, tuple(i for i, ref in enumerate(positions) if not ref),
-                   draft.start_fullscreen)
+                   draft.start_fullscreen, draft.layout)
 
     @classmethod
-    def _parse_layout(cls, data: dict, layout_id: str, password_hash: str) -> "WallLayout":
+    def _parse_layout(cls, data: dict, layout_id: str, password_hash: str, *, allow_empty=False) -> "WallLayout":
         name = data["name"]
-        grid_size = data.get("grid_size", 0)
+        grid_size = upgrade_grid(data.get("grid_size", 0))
         if type(grid_size) is not int or grid_size not in (0, *GRID_SIZES):
             raise ValueError("大屏布局分屏数无效")
         stream = data.get("stream_type", -1)
@@ -269,7 +292,7 @@ class WallLayout:
                 raise ValueError("大屏布局包含重复通道")
             seen.add((device_id, channel_no))
             channels.append(WallChannel(device_id, channel_no, str(raw.get("label") or "")))
-        if not channels:
+        if not channels and not allow_empty:
             raise ValueError("大屏布局至少需要一个通道")
         empty = data.get("empty_slots", [])
         fullscreen = data.get("start_fullscreen", False)
@@ -278,8 +301,11 @@ class WallLayout:
             raise ValueError("大屏预留位置无效")
         if type(fullscreen) is not bool:
             raise ValueError("大屏全屏设置无效")
-        return cls(layout_id, name.strip(), password_hash, tuple(channels), grid_size, stream, rotation,
-                   tuple(sorted(empty)), fullscreen)
+        layout = data.get("layout")
+        if layout is not None and not isinstance(layout, Layout):
+            layout = Layout.parse(layout, external=True)
+        return cls(layout_id, name.strip(), password_hash, tuple(channels), 0 if layout else grid_size, stream, rotation,
+                   tuple(sorted(empty)), fullscreen, layout)
 
 
 @dataclass
@@ -309,6 +335,36 @@ class AppConfig:
     remember_streams: bool = True
     substream_timeout: int = 2
     low_load_preview: bool = True
+    aspect_mode: str = "original"
+    views: list[WallLayout] = field(default_factory=list)
+    favorites: list[WallLayout] = field(default_factory=lambda: [WallLayout("default", "我的收藏", "", ())])
+    startup_view: str = ""
+    last_view: str = ""
+    layouts: list[Layout] = field(default_factory=list)
+    default_layout: str = ""
+    auto_hd: bool = True
+    hd_limit: int = 4
+    channel_double_click: str = "locate"
+    highlight_seconds: int = 3
+    locate_auto_page: bool = True
+    locate_priority: bool = True
+    sync_channel_tree: bool = True
+    missing_channel: str = "empty"
+
+    def layout_by_id(self, key):
+        return next((item for item in self.layouts if item.id == key), None)
+
+    @property
+    def default_grid(self):
+        return self.layout_by_id(self.default_layout) or self.grid_size
+
+
+    def collection(self, key):
+        if key == "favorites":
+            unique = {(c.device_id, c.channel_no): c for group in self.favorites for c in group.channels}
+            return WallLayout(key, "全部收藏", "", tuple(unique.values()))
+        return next((item for item in (*self.views, *self.favorites) if item.id == key), None)
+
 
     def wall_usage(self, device_id: str) -> list[tuple[str, int]]:
         return [(wall.name, count) for wall in self.wall_layouts
@@ -335,12 +391,17 @@ class AppConfig:
         return list(dict.fromkeys(name.strip() for name in names if name.strip()))
 
     def startup_connect_mode(self) -> str:
-        """Three-way startup choice derived from the two legacy booleans."""
+        if self.startup_view:
+            return self.startup_view
         if not self.auto_connect_on_start:
             return "none"
         return "all" if self.connect_all_on_start else "first"
 
     def set_startup_connect_mode(self, mode: str) -> None:
+        self.startup_view = mode if mode == "last" or self.collection(mode) else ""
+        if self.startup_view:
+            self.auto_connect_on_start, self.connect_all_on_start = True, False
+            return
         if mode not in STARTUP_CONNECT_MODES:
             mode = DEFAULT_STARTUP_CONNECT_MODE
         self.auto_connect_on_start = mode != "none"
@@ -402,8 +463,41 @@ class ConfigStore:
             raise ValueError("配置文件数据无效。") from exc
         if not isinstance(raw, dict):
             raise ValueError("配置文件必须包含一个对象")
+        rows = raw.get("layouts", [])
+        if not isinstance(rows, list):
+            raise ValueError("自定义布局列表无效")
+        layouts = [Layout.parse(row) for row in rows]
+        library = {item.id: item for item in layouts}
+        if len(library) != len(layouts) or len({item.name.casefold() for item in layouts}) != len(layouts):
+            raise ValueError("自定义布局标识或名称重复")
+        default_layout = raw.get("default_layout", "")
+        auto_hd, hd_limit = raw.get("auto_hd", True), raw.get("hd_limit", 4)
+        if not isinstance(default_layout, str) or default_layout and default_layout not in library:
+            raise ValueError("默认布局不存在")
+        if type(auto_hd) is not bool or type(hd_limit) is not int or not 1 <= hd_limit <= 64:
+            raise ValueError("自动高清设置无效")
+
+        interaction = {key: raw.get(key, True) for key in ("locate_auto_page", "locate_priority", "sync_channel_tree")}
+        click = raw.get("channel_double_click", "locate")
+        highlight = raw.get("highlight_seconds", 3)
+        missing = raw.get("missing_channel", "empty")
+        if (click not in ("locate", "zoom") or missing not in ("empty", "ask", "page")
+                or type(highlight) is not int or not 0 <= highlight <= 15
+                or any(type(v) is not bool for v in interaction.values())):
+            raise ValueError("画面交互设置无效")
+
+        def resolve(row):
+            if not isinstance(row, dict):
+                raise ValueError("方案数据无效")
+            key = row.get("layout")
+            if isinstance(key, str):
+                if key not in library:
+                    raise ValueError("方案引用的布局不存在")
+                return dict(row, layout=library[key])
+            return row
+
         try:
-            wall_layouts = [WallLayout.from_dict(item) for item in raw.get("wall_layouts", [])]
+            wall_layouts = [WallLayout.from_dict(resolve(item)) for item in raw.get("wall_layouts", [])]
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError("大屏布局配置无效") from exc
         if len({wall.id for wall in wall_layouts}) != len(wall_layouts):
@@ -438,8 +532,43 @@ class ConfigStore:
             if not str(item.get("group") or "").strip():
                 device.group = default_group
             devices.append(device)
+        aspect = raw.get("aspect_mode", "original")
+        if aspect not in ASPECT_MODES:
+            raise ValueError("显示比例无效")
+        ids = {"new", "last", "favorites", *STARTUP_CONNECT_MODES}
+
+        def collections(field):
+            values = raw.get(field, [])
+            if not isinstance(values, list):
+                raise ValueError("画面方案或收藏组格式无效")
+            result, names = [], set()
+            for row in values:
+                if not isinstance(row, dict) or not isinstance(row.get("channels"), list):
+                    raise ValueError("画面方案或收藏组格式无效")
+                key, name = row.get("id"), row.get("name")
+                if (not isinstance(key, str) or not key.strip() or key in ids or not isinstance(name, str)
+                        or not name.strip() or name.strip().casefold() in names):
+                    raise ValueError("画面方案或收藏组标识无效或名称重复")
+                ids.add(key)
+                names.add(name.strip().casefold())
+                try:
+                    layout = WallLayout._parse_layout(resolve(row), key, "", allow_empty=field == "favorites")
+                except (KeyError, TypeError, AttributeError) as exc:
+                    raise ValueError("画面方案或收藏组通道格式无效") from exc
+                if any(c.device_id not in seen for c in layout.channels):
+                    raise ValueError("画面方案或收藏组引用了不存在的录像机")
+                if field == "favorites":
+                    layout = WallLayout(layout.id, layout.name, "", layout.channels)
+                result.append(layout)
+            return result
+
+        views = collections("views")
+        favorites = collections("favorites") if "favorites" in raw else AppConfig().favorites
+        targets = [v.id for v in views + favorites]
+        startup = raw.get("startup_view", "")
+        last = raw.get("last_view", "")
         try:
-            grid_size = int(raw.get("grid_size", DEFAULT_GRID_SIZE))
+            grid_size = upgrade_grid(int(raw.get("grid_size", DEFAULT_GRID_SIZE)))
         except (TypeError, ValueError):
             grid_size = DEFAULT_GRID_SIZE
         if grid_size not in GRID_SIZES:
@@ -456,7 +585,7 @@ class ConfigStore:
             log_retention_days = DEFAULT_LOG_RETENTION_DAYS
         log_retention_days = max(LOG_RETENTION_RANGE[0], min(LOG_RETENTION_RANGE[1], log_retention_days))
 
-        auto_grid = raw.get("auto_stream_grid", DEFAULT_AUTO_GRID)
+        auto_grid = upgrade_grid(raw.get("auto_stream_grid", DEFAULT_AUTO_GRID))
         workers = raw.get("download_workers", 2)
         buffer = raw.get("preview_buffer", 0)
         hardware = raw.get("hardware_decode", False)
@@ -482,6 +611,11 @@ class ConfigStore:
             groups = [name.strip() for name in saved_groups if isinstance(name, str) and name.strip()]
         return AppConfig(
             devices=devices,
+            layouts=layouts, default_layout=default_layout, auto_hd=auto_hd, hd_limit=hd_limit,
+            channel_double_click=click, highlight_seconds=highlight, missing_channel=missing, **interaction,
+            aspect_mode=aspect, views=views, favorites=favorites,
+            startup_view=startup if startup in [*targets, "last", "favorites"] else "",
+            last_view=last if last in targets else "",
             groups=groups,
             default_group=default_group,
             grid_size=grid_size, auto_stream_grid=auto_grid, download_workers=workers, preview_mode=mode,
@@ -503,6 +637,17 @@ class ConfigStore:
     def _encode_config(cfg: AppConfig, *, include_local_paths: bool) -> bytes:
         payload = {
             "grid_size": cfg.grid_size,
+            "aspect_mode": cfg.aspect_mode,
+            "layouts": [asdict(item) for item in cfg.layouts],
+            "default_layout": cfg.default_layout,
+            "auto_hd": cfg.auto_hd, "hd_limit": cfg.hd_limit,
+            "channel_double_click": cfg.channel_double_click, "highlight_seconds": cfg.highlight_seconds,
+            "locate_auto_page": cfg.locate_auto_page, "locate_priority": cfg.locate_priority,
+            "sync_channel_tree": cfg.sync_channel_tree, "missing_channel": cfg.missing_channel,
+            "views": [item.config_dict() for item in cfg.views],
+            "favorites": [asdict(item) for item in cfg.favorites],
+            "startup_view": cfg.startup_view,
+            "last_view": cfg.last_view,
             "auto_stream_grid": cfg.auto_stream_grid,
             "download_workers": cfg.download_workers,
             "preview_mode": cfg.preview_mode,
@@ -522,7 +667,7 @@ class ConfigStore:
             "open_password": cfg.open_password,
             "manage_password": cfg.manage_password,
             "wall_access_enabled": cfg.wall_access_enabled,
-            "wall_layouts": [asdict(wall) for wall in cfg.wall_layouts],
+            "wall_layouts": [wall.config_dict() for wall in cfg.wall_layouts],
             "devices": [asdict(device) for device in cfg.devices],
         }
         if include_local_paths:

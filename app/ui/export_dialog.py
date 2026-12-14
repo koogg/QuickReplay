@@ -31,7 +31,7 @@ class ExportDialog(QDialog):
     def __init__(
         self, sdk: HikSDK, user_id: int, channel_no: int, camera_label: str,
         start: datetime, end: datetime, directory: Path, parent=None,
-        *, additional_channels: tuple[tuple[int, str], ...] = (), download_workers: int = 2,
+        *, additional_channels: tuple[tuple[int, str], ...] = (), download_workers: int = 2, sources=None,
     ):
         super().__init__(parent)
         self.sdk = sdk
@@ -42,6 +42,22 @@ class ExportDialog(QDialog):
         self.center = None
         self.device_id = ""
         self.future = None
+        # Mixed batches use local row IDs; the SDK only receives the native channel.
+        self.sources = dict(sources or {})
+        self._lost = {}
+        self._folders = {}
+        for device, _, _, name in self.sources.values():
+            if device in self._folders:
+                continue
+            safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name[:60]) or "录像机"
+            if os.path.isreserved(safe):
+                safe = "_" + safe
+            folder = safe
+            suffix = 2
+            while folder.casefold() in {s.casefold() for s in self._folders.values()}:
+                folder = f"{safe}_{suffix}"
+                suffix += 1
+            self._folders[device] = folder
         self.channels = {channel_no: camera_label}
         self.channels.update(additional_channels)
         self.batch = len(self.channels) > 1
@@ -76,11 +92,13 @@ class ExportDialog(QDialog):
             for channel, name in self.channels.items():
                 row = QHBoxLayout()
                 check = QCheckBox(name)
-                check.setChecked(True)
+                check.setChecked(not self.sources or self.sources[channel][1] >= 0)
                 check.toggled.connect(self._update_export_button)
                 self.channel_checks[channel] = check
                 row.addWidget(check)
                 status = QLabel()
+                if self.sources and self.sources[channel][1] < 0:
+                    status.setText("录像机未连接")
                 status.setWordWrap(True)
                 self.channel_status[channel] = status
                 row.addWidget(status, 1)
@@ -183,7 +201,8 @@ class ExportDialog(QDialog):
         label = self.channels[channel][:80]
         safe_name = "".join(char if char.isalnum() else "_" for char in label)
         if self.batch:
-            safe_name += f"_CH{channel}"
+            number = self.sources[channel][2] if self.sources else channel
+            safe_name += f"_CH{number}"
         return f"{safe_name}_{start:%Y%m%d_%H%M%S}-{end:%Y%m%d_%H%M%S}.mp4"
 
     def _browse(self) -> None:
@@ -218,7 +237,10 @@ class ExportDialog(QDialog):
             if path.exists() and not path.is_dir():
                 self._show_status("请选择文件夹作为保存目录。")
                 return
-            jobs = {channel: path / self._filename(channel, start, end) for channel in channels}
+            jobs = {}
+            for channel in channels:
+                directory = path / self._folders[self.sources[channel][0]] if self.sources else path
+                jobs[channel] = directory / self._filename(channel, start, end)
         else:
             if path.is_dir():
                 self._show_status("请选择文件作为保存位置。")
@@ -237,7 +259,16 @@ class ExportDialog(QDialog):
                     return
             jobs = {channels[0]: path}
 
-        if self.center is not None:
+        if self.center is not None and self.sources:
+            for key in channels:
+                device, _, number, name = self.sources[key]
+                session = self.center.manager.get_session(device)
+                if session.status != "online" or session.user_id < 0:
+                    self._show_status(f"请先连接 {name} 或取消勾选该录像机。")
+                    return
+                self.sources[key] = (device, session.user_id, number, name)
+            self._lost = {key: threading.Event() for key in channels}
+        elif self.center is not None:
             session = self.center.manager.get_session(self.device_id)
             if session.status != "online" or session.user_id != self.user_id:
                 self._show_status("设备会话已变更，请从当前回放重新导出。")
@@ -288,7 +319,7 @@ class ExportDialog(QDialog):
             self.channel_status[channel].setText(message)
             self.channel_status[channel].setToolTip(message)
         if not self._cancel.is_set():
-            self._show_status(f"通道 {channel} · {message}" if self.batch else message)
+            self._show_status(f"{self.channels[channel]} · {message}" if self.batch else message)
         self.changed.emit(self)
 
     def _on_finished(self, results: list[tuple[int, Path | None, str]]) -> None:
@@ -422,7 +453,7 @@ class ExportDialog(QDialog):
             if self._cancel.is_set():
                 shutil.rmtree(staging, ignore_errors=True)
                 return None
-            self.log_emitted.emit("INFO", f"通道 {channel} 下载完成，耗时 {time.perf_counter()-began:.1f} 秒")
+            self.log_emitted.emit("INFO", f"{self.channels[channel]} 下载完成，耗时 {time.perf_counter()-began:.1f} 秒")
             self._progress.emit(channel, 89, "等待封装 MP4…")
             return raw
         except Exception as exc:
@@ -516,7 +547,7 @@ class ExportDialog(QDialog):
                     return None, "已取消导出"
             else:
                 result.rename(path)
-            self.log_emitted.emit("INFO", f"通道 {channel} 封装完成，耗时 {time.perf_counter()-began:.1f} 秒")
+            self.log_emitted.emit("INFO", f"{self.channels[channel]} 封装完成，耗时 {time.perf_counter()-began:.1f} 秒")
             return path, message
         except Exception as exc:
             cleanup = False
@@ -527,13 +558,19 @@ class ExportDialog(QDialog):
                 shutil.rmtree(staging, ignore_errors=True)
 
     def _download(self, channel: int, start: datetime, end: datetime, raw: Path) -> None:
-        handle = self.sdk.start_download_by_time(self.user_id, channel, start, end, raw)
+        lost = self._lost.get(channel)
+        if lost and lost.is_set():
+            raise RuntimeError("录像机连接已变更，请重试")
+        user, number = self.sources[channel][1:3] if self.sources else (self.user_id, channel)
+        handle = self.sdk.start_download_by_time(user, number, start, end, raw)
         try:
             offset, fraction = self._part_progress.get(channel, (0, 1))
             last_position = -1
             last_size = 0
             began = reported = last_progress = time.monotonic()
             while not self._cancel.is_set():
+                if lost and lost.is_set():
+                    raise RuntimeError("录像机连接已变更，请重试")
                 percent = self.sdk.get_download_pos(handle)
                 if not 0 <= percent <= 100:
                     raise RuntimeError("录像机返回下载错误或所选时段没有录像")

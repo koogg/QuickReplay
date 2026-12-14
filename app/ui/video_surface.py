@@ -1,4 +1,4 @@
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtWidgets import QRubberBand, QWidget
 
 
@@ -17,6 +17,25 @@ class VideoSurface(QWidget):
         self._zoom3d_mode = False
         self._zoom3d_origin: QPoint | None = None
         self._zoom3d_band: QRubberBand | None = None
+
+    def fit_video(self, mode, source_ratio=None):
+        stage = self.parentWidget()
+        if not hasattr(self, "_ratio"):
+            stage.installEventFilter(self)
+        self._ratio = {"stretch": 0, "4:3": 4/3, "16:9": 16/9}.get(mode, source_ratio or 16/9)
+        self._fit(stage)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is self.parentWidget():
+            self._fit(watched)
+        return super().eventFilter(watched, event)
+
+    def _fit(self, stage):
+        width, height = stage.width(), stage.height()
+        ratio = self._ratio
+        x = max(0, round((width - height * ratio) / 2)) if ratio else 0
+        y = max(0, round((height - width / ratio) / 2)) if ratio else 0
+        stage.setContentsMargins(x, y, x, y)
 
     @property
     def zoom3d_active(self) -> bool:

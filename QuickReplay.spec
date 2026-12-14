@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 
 import imageio_ffmpeg
+import PySide6
 from PyInstaller.config import CONF
 from PyInstaller.utils.hooks import copy_metadata
 from PyInstaller.utils.win32.versioninfo import (
@@ -47,6 +48,7 @@ analysis = Analysis(
     pathex=[str(build_info.parent)],
     datas=[
         (str(root / "app" / "assets"), "assets"),
+        (str(Path(PySide6.__file__).parent / "translations" / "qtbase_zh_CN.qm"), "PySide6/translations"),
         (str(root / "sdk" / "hikvision-6.1.11.30"), "sdk/hikvision-6.1.11.30"),
         *((str(path), "sdk/dahua") for path in (root / "sdk" / "dahua").iterdir() if path.is_file()),
     ],

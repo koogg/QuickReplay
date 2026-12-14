@@ -49,6 +49,7 @@ from app.ui.export_dialog import ExportDialog
 from app.ui.export_center import ExportCenter
 from app.ui.icons import icon
 from app.ui.video_surface import VideoSurface
+from app.ui.channel_picker import ChannelPicker
 
 
 class PlaybackChannelDelegate(QStyledItemDelegate):
@@ -311,6 +312,7 @@ class _PlaybackStream:
     end: datetime
     cancelled: threading.Event = field(default_factory=threading.Event)
     handle: int = -1
+    drift_count: int = 0
 
 
 class PlaybackTile(QWidget):
@@ -318,10 +320,11 @@ class PlaybackTile(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.channel: int | None = None
+        self.channel: tuple[str, int] | None = None
         self.handle = -1
         self.retry_due: float | None = None
         self.retry_attempts = 0
+        self.corrected_at = float("-inf")
         self.healthy_since = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -389,8 +392,15 @@ class PlaybackPanel(QWidget):
         self._active = False
         self._selected_device: str | None = None
         self._selected_channel: int | None = None
-        self._playback_channels: tuple[int, ...] = ()
-        self._unavailable_day_channels: dict[int, str] = {}
+        self._playback_channels: tuple[tuple[str, int], ...] = ()
+        self._unavailable_day_channels: dict[tuple[str, int], str] = {}
+        self.aspect_mode = "original"
+        self._checked_clocks = set()
+        self._clock_retry = QTimer(self, interval=1000, singleShot=True)
+        self._clock_retry.timeout.connect(self._check_clocks)
+        self._clock_attempts = {}
+        self._clock_alerts = {}
+        self.device_manager.clock_finished.connect(self._clock_result)
         self._devices: dict[str, DeviceConfig] = {}
         self._device_ids: tuple[str, ...] = ()
         self._camera_models: dict[str, tuple[int, tuple[tuple[int, str, str, bool], ...]]] = {}
@@ -710,6 +720,7 @@ class PlaybackPanel(QWidget):
             return False
         self._set_single_view(False)
         if self._primary_tile not in self._streams:
+            self._normalize_selection()
             self._schedule_search(force=True)
         return True
 
@@ -724,9 +735,9 @@ class PlaybackPanel(QWidget):
                 self._set_single_view(True)
 
     def _focus_tile(self, tile: PlaybackTile) -> None:
-        if tile.channel is not None and self._selected_device is not None:
+        if self._key_for(tile.channel) and self._selected_device is not None:
             snapshot = self._snapshot()
-            self._selected_channel = tile.channel
+            self._selected_device, self._selected_channel = tile.channel
             self._single_view = True
             self._schedule_search(force=True)
             if snapshot and (camera := self._camera_key()):
@@ -737,87 +748,110 @@ class PlaybackPanel(QWidget):
         model = self._camera_models.get(self._selected_device) if self._selected_device else None
         return model[1] if model else ()
 
-    def _camera_entries(self) -> tuple[tuple[int, str, str, bool], ...]:
-        return tuple(item for item in self._available_cameras() if item[0] in self._playback_channels)
+    @property
+    def _mixed(self):
+        return len({dev for dev, _ in self._playback_channels}) > 1
 
-    def choose_channels(self) -> None:
-        device_id = self._selected_device
-        entries = self._available_cameras()
-        if device_id is None or not entries:
-            return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("选择回放通道")
-        dialog.resize(470, 485)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(10)
-        header = QHBoxLayout()
-        header.addWidget(QLabel(f"勾选要回放的通道，最多 {self.MAX_CHANNELS} 路"))
-        header.addStretch()
-        count_label = QLabel()
-        header.addWidget(count_label)
-        layout.addLayout(header)
-        cameras = QListWidget()
-        cameras.setAccessibleName("回放通道")
-        cameras.setMouseTracking(True)
-        cameras.setUniformItemSizes(True)
-        cameras.setItemDelegate(PlaybackChannelDelegate(cameras))
-        for channel, name, detail, _ in entries:
-            item = QListWidgetItem(f"{name} · {detail}", cameras)
-            item.setData(Qt.ItemDataRole.UserRole, channel)
-            item.setCheckState(Qt.CheckState.Checked if channel in self._playback_channels else Qt.CheckState.Unchecked)
-            item.setToolTip(item.text())
-        layout.addWidget(cameras)
-        buttons = QDialogButtonBox()
-        apply_button = buttons.addButton("开始回放", QDialogButtonBox.ButtonRole.AcceptRole)
-        apply_button.setProperty("accent", True)
-        apply_button.setStyleSheet("QPushButton:disabled { background: #181d25; color: #8492a4; border-color: #303b4a; }")
-        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+    def _camera_entries(self):
+        visible = []
+        for dev, number in self._playback_channels:
+            model = self._camera_models.get(dev)
+            entry = next((entry for entry in model[1] if entry[0] == number), None) if model else None
+            if not entry and not self._mixed:
+                continue
+            _, label, detail, online = entry or (number, f"通道 {number}", "未连接", False)
+            if self._mixed:
+                label = f"{self._devices[dev].name} · {label}"
+            visible.append(((dev, number), label, detail, online))
+        return tuple(visible)
 
-        def selected_channels() -> tuple[int, ...]:
-            items = (cameras.item(index) for index in range(cameras.count()))
-            return tuple(item.data(Qt.ItemDataRole.UserRole) for item in items if item.checkState() == Qt.CheckState.Checked)
+    def _key_for(self, ref):
+        if not self._active or ref is None:
+            return None
+        dev, channel = ref
+        model = self._camera_models.get(dev)
+        if model and any(c[0] == channel for c in model[1]):
+            return dev, model[0], channel
+        return None
 
-        def update_count() -> None:
-            count = len(selected_channels())
-            over_limit = count > self.MAX_CHANNELS
-            count_label.setText(f"已选 {count} / {self.MAX_CHANNELS}" + (" · 超出上限" if over_limit else ""))
-            background, foreground = ("#55282c", "#ffd1cd") if over_limit else ("#193558", "#c9e0ff")
-            count_label.setStyleSheet(
-                f"background: {background}; color: {foreground}; border-radius: 6px; padding: 5px 9px; font-weight: 600;"
-            )
-            apply_button.setEnabled(1 <= count <= self.MAX_CHANNELS)
-
-        cameras.itemChanged.connect(update_count)
-        update_count()
-        if dialog.exec() and device_id == self._selected_device:
-            self.select_channels(device_id, selected_channels())
+    def choose_channels(self, *, candidates=None) -> None:
+        dialog = ChannelPicker(self._devices.values(), self.device_manager, self, limit=self.MAX_CHANNELS,
+                               selected=self._playback_channels if candidates is None else candidates[:self.MAX_CHANNELS],
+                               delegate=PlaybackChannelDelegate, candidates=candidates)
+        if dialog.exec():
+            self.select_cameras(tuple((c.device_id, c.channel_no) for c in dialog.selected()))
         dialog.deleteLater()
 
     def select_channels(self, device_id: str, channels: tuple[int, ...]) -> None:
-        channels = tuple(dict.fromkeys(channels))
-        if device_id not in self._devices or len(channels) > self.MAX_CHANNELS:
+        self.select_cameras(tuple((device_id, ch) for ch in channels), fallback=device_id)
+
+    def select_cameras(self, refs, *, fallback=None):
+        refs = tuple(dict.fromkeys(refs))
+        if len(refs) > self.MAX_CHANNELS or any(key not in self._devices for key, _ in refs):
             return
-        reselected = device_id == self._selected_device and channels == self._playback_channels
-        self._selected_device = device_id
-        self._playback_channels = channels
-        self._selected_channel = channels[0] if channels else None
+        reselected = refs == self._playback_channels
+        self._playback_channels = refs
+        self._selected_device, self._selected_channel = refs[0] if refs else (fallback, None)
         self._single_view = False
+        self._clock_retry.stop()
+        self._clock_attempts.clear()
+        self._checked_clocks.clear()
+        self._clock_alerts.clear()
+        self.camera_title.setToolTip("")
         self._normalize_selection()
         self._schedule_search(force=True, bypass_cache=reselected)
+        self._check_clocks()
+
+    def _check_clocks(self):
+        if not self._mixed or not self._active or not hasattr(self.sdk, "get_device_time"):
+            return
+        for dev in dict.fromkeys(d for d, _ in self._playback_channels):
+            if dev in self._camera_models:
+                key = (dev, self._camera_models[dev][0])
+                if key not in self._checked_clocks:
+                    try:
+                        self.device_manager.request_device_clock(dev)
+                    except RuntimeError:
+                        self._clock_attempts[key] = self._clock_attempts.get(key, 0) + 1
+                        if self._clock_attempts[key] <= 3:
+                            self._clock_retry.start()
+                        continue
+                    self._checked_clocks.add(key)
+
+    def _clock_result(self, device, sync, reading, error):
+        if not self._active or not self._mixed or not reading or device not in self._devices:
+            return
+        if not any(d == device for d, _ in self._playback_channels):
+            return
+        if not reading.in_sync:
+            message = f"{self._devices[device].name} 时差 {reading.offset_seconds:+d} 秒，请核对录像机时间"
+            self._clock_alerts[device] = message
+            self.log_emitted.emit("WARN", message)
+        else:
+            self._clock_alerts.pop(device, None)
+        self.camera_title.setToolTip("\n".join(self._clock_alerts.values()))
+
+    def fit_surfaces(self):
+        for tile in (self._primary_tile, *self._secondary_tiles):
+            ratio = None
+            if tile.channel:
+                dev, number = tile.channel
+                user, ratios = self.device_manager.ratios.get(dev, (None, {}))
+                if self._camera_models.get(dev, (None,))[0] == user:
+                    ratio = ratios.get((number, 0))
+            tile.surface.fit_video(self.aspect_mode, ratio)
 
     def _layout_playback_grid(self) -> None:
         visible = self._camera_entries()
+        selected = (self._selected_device, self._selected_channel)
+        self._primary_tile.channel = selected if self._selected_channel is not None else None
         key = (
             self._single_view, self._selected_device,
             tuple(item[0] for item in visible), self._selected_channel,
         )
         if key == self._grid_key:
             names = {item[0]: item[1] for item in visible}
-            self._primary_tile.caption.setText(names.get(self._selected_channel, ""))
+            self._primary_tile.caption.setText(names.get(selected, ""))
             for tile in self._secondary_tiles:
                 if tile.channel is not None:
                     tile.caption.setText(names.get(tile.channel, ""))
@@ -832,7 +866,7 @@ class PlaybackPanel(QWidget):
 
         primary = self._primary_tile
         current = next(
-            (item for item in visible if item[0] == self._selected_channel),
+            (item for item in visible if item[0] == selected),
             visible[0] if visible else None,
         )
         primary.caption.setVisible(not self._single_view and current is not None)
@@ -884,15 +918,19 @@ class PlaybackPanel(QWidget):
                 self._start_tile(tile, start=self._tile_start_time)
 
     def _start_tile(self, tile: PlaybackTile, *, start: datetime | None = None) -> bool:
-        camera = self._camera_key()
+        camera = self._key_for(tile.channel)
+        if not camera:
+            tile.placeholder.setText("录像机未连接或通道不可用")
+            return False
         start = start or self._current_time or self._active_play_start
-        end = self._desired_query[-1] if self._desired_query else self._active_play_end
+        end = (self._desired_query[-1] if self._desired_query and tile is not self._primary_tile
+               else self._active_play_end)
         if not camera or tile.channel not in self._playback_channels or not start or not end or start >= end:
             return False
         if tile.channel in self._unavailable_day_channels:
             tile.placeholder.setText(self._unavailable_day_channels[tile.channel])
             return False
-        self._start_stream(tile, (camera[0], camera[1], tile.channel), start, end)
+        self._start_stream(tile, camera, start, end)
         return True
 
     def _start_stream(
@@ -900,6 +938,7 @@ class PlaybackPanel(QWidget):
     ) -> None:
         tile.stage.setCurrentWidget(tile.placeholder)
         tile.placeholder.setText("正在定位回放…")
+        self.fit_surfaces()
         request = _PlaybackStream(camera, start, end)
         self._streams[tile] = request
         submitted = time.monotonic()
@@ -919,11 +958,16 @@ class PlaybackPanel(QWidget):
         def started(_result, error) -> None:
             if self._streams.get(tile) is not request:
                 return
-            camera_now = self._camera_key()
-            if camera_now is None or camera_now[:2] != request.camera[:2]:
+            camera_now = self._key_for(tile.channel)
+            if camera_now != request.camera:
                 self._stop_tile(tile)
                 return
             if error is not None:
+                if self._mixed and not self._single_view and tile is self._primary_tile:
+                    self._retry_tile(tile, str(error))
+                    self._osd_timer.start()
+                    self._start_secondary_tiles()
+                    return
                 if tile is self._primary_tile:
                     resume = self._resume
                     self.stop_playback()
@@ -940,6 +984,10 @@ class PlaybackPanel(QWidget):
                 return
             tile.handle = request.handle
             tile.healthy_since = time.monotonic()
+            if self._mixed and tile is not self._primary_tile and self._play_handle < 0:
+                self._set_transport_enabled(True)
+                self.cap_btn.setEnabled(False)
+                self._osd_timer.start()
             if tile is self._primary_tile:
                 self.log_emitted.emit("INFO", f"通道 {camera[2]} 回放句柄就绪 {(time.monotonic() - submitted)*1000:.0f} ms")
                 self._set_play_time(start)
@@ -1003,9 +1051,10 @@ class PlaybackPanel(QWidget):
     def _stop_secondary_playback(self, *, include_primary: bool = False) -> None:
         self._tile_timer.stop()
         self._tile_start_time = None
-        for tile in self._secondary_tiles:
+        for tile in ([self._primary_tile] if include_primary else []) + self._secondary_tiles:
             tile.retry_due = None
             tile.retry_attempts = 0
+            tile.corrected_at = float("-inf")
         tiles = [*self._secondary_tiles]
         if include_primary:
             tiles.insert(0, self._primary_tile)
@@ -1044,11 +1093,38 @@ class PlaybackPanel(QWidget):
                 and previous == self._devices.get(self._selected_device)):
             return
         old = self._camera_key()
+        if (self._mixed and not self._single_view and self._active_play_start and self._active
+                and all(dev in self._devices for dev, _ in self._playback_channels)):
+            previous_models = self._camera_models
+            self._camera_models, self._device_ids = models, device_ids
+            self._layout_playback_grid()
+            self._check_clocks()
+            for tile in (self._primary_tile, *self._secondary_tiles):
+                if tile.channel is None:
+                    continue
+                dev, number = tile.channel
+                before = previous_models.get(dev)
+                key = self._key_for(tile.channel)
+                if key and before and before[0] == key[1] and any(c[0] == number for c in before[1]):
+                    continue
+                tile.retry_due = None
+                tile.retry_attempts = 0
+                self._stop_tile(tile, "等待录像机重新连接")
+                if key:
+                    if tile is self._primary_tile:
+                        for attr in ("_desired_query", "_result_query"):
+                            query = getattr(self, attr)
+                            if query:
+                                setattr(self, attr, (*key, *query[3:]))
+                    self._start_tile(tile)
+            self.export_btn.setEnabled(any(self._key_for(ref) for ref in self._playback_channels))
+            return
         if old and models.get(old[0], (None,))[0] != old[1]:
             self._restore = self._snapshot() or self._restore
         self._camera_models = models
         self._device_ids = device_ids
         self._normalize_selection()
+        self._check_clocks()
         if self._restore and (self._selected_device, self._selected_channel) != self._restore.camera[::2]:
             self._restore = None
         self._layout_playback_grid()
@@ -1056,18 +1132,22 @@ class PlaybackPanel(QWidget):
             self._schedule_search(refresh=True)
 
     def _normalize_selection(self) -> None:
+        self._playback_channels = tuple(ref for ref in self._playback_channels if ref[0] in self._devices)
         if self._selected_device not in self._devices:
             self._selected_device = None
-            self._playback_channels = ()
-        if self._selected_device in self._camera_models:
+        if self._selected_device in self._camera_models and not self._mixed:
             available = {channel for channel, *_ in self._available_cameras()}
-            self._playback_channels = tuple(channel for channel in self._playback_channels if channel in available)
-        if self._selected_channel not in self._playback_channels:
-            self._selected_channel = next(iter(self._playback_channels), None)
+            self._playback_channels = tuple(ref for ref in self._playback_channels if ref[1] in available)
+        if (self._selected_device, self._selected_channel) not in self._playback_channels:
+            self._selected_device, self._selected_channel = next(iter(self._playback_channels), (self._selected_device, None))
+        if self._mixed and not self._camera_key() and not self._single_view:
+            active = next((ref for ref in self._playback_channels if self._key_for(ref)), None)
+            if active:
+                self._selected_device, self._selected_channel = active
 
     def select_camera(self, device_id: str, channel_no: int | None = None) -> None:
         channels = () if channel_no is None else (channel_no,)
-        if self._selected_device != device_id or channels != self._playback_channels:
+        if self._selected_device != device_id or tuple((device_id, n) for n in channels) != self._playback_channels:
             self.select_channels(device_id, channels)
 
     def select_device_channel(self, device_id: str, channel_no: int) -> None:
@@ -1108,7 +1188,7 @@ class PlaybackPanel(QWidget):
         desired = (*camera, start, end) if camera and start < end else None
         self.search_btn.setEnabled(camera is not None)
         self.export_btn.setEnabled(camera is not None)
-        self.choose_channels_btn.setEnabled(bool(self._available_cameras()))
+        self.choose_channels_btn.setEnabled(bool(self._devices))
         selection = self._selected_device_channel()
         if selection:
             _, _, device_name, channel_name = selection
@@ -1304,14 +1384,14 @@ class PlaybackPanel(QWidget):
         _, _, channel, start, end = key
         intervals = [seg for seg in segments if seg.stop_time > start and seg.start_time < end]
         if (error or not intervals) and not self._single_view and not self._restore and not self._user_stopped:
-            self._unavailable_day_channels[channel] = "录像查询失败" if error else "所选时段没有录像"
+            self._unavailable_day_channels[key[0], channel] = "录像查询失败" if error else "所选时段没有录像"
             next_channel = next(
-                (number for number in self._playback_channels if number not in self._unavailable_day_channels), None,
+                (ref for ref in self._playback_channels if ref not in self._unavailable_day_channels and self._key_for(ref)), None,
             )
             if next_channel is not None:
                 if error:
                     self.log_emitted.emit("WARN", f"通道 {channel} 查询录像失败：{error}")
-                self._selected_channel = next_channel
+                self._selected_device, self._selected_channel = next_channel
                 self._schedule_search(try_next_channel=True)
                 return
         if error:
@@ -1441,14 +1521,17 @@ class PlaybackPanel(QWidget):
                 target_dt = min(candidates)
 
         stop = max(last for _, last in ranges)
-        if self._play_handle >= 0 and self._active_play_start <= target_dt < self._active_play_end:
+        # A replacement waiting behind native stop calls has no handle to seek.
+        # Cancel it now, before the worker can start the obsolete time range.
+        can_seek = any(t.handle >= 0 for t in self._streams) or not self._camera_key()
+        if self._streams and can_seek and self._active_play_start <= target_dt < self._active_play_end:
             self._seek_playback(target_dt, stop)
         else:
             self._start_playback_range(target_dt, stop, speed=self._speed, paused=self._is_paused)
             self._update_seek_editor(target_dt)
 
     def _seek_playback(self, target: datetime, end: datetime) -> None:
-        primary = self._streams[self._primary_tile]
+        primary = self._streams.get(self._primary_tile)
         streams = tuple(self._streams.items())
         if self._seek_pending is not None:
             self._seek_pending.set()
@@ -1478,7 +1561,7 @@ class PlaybackPanel(QWidget):
             if self._streams.get(self._primary_tile) is not primary:
                 return
             failures = list(filter(None, results or ()))
-            if error is not None or len(failures) == len(streams):
+            if self._camera_key() and (error is not None or len(failures) == len(streams)):
                 self._start_playback_range(target, end, speed=self._speed, paused=self._is_paused)
                 return
             self._resume = None
@@ -1501,6 +1584,11 @@ class PlaybackPanel(QWidget):
             self._on_timeline_seek(self._current_time + timedelta(seconds=seconds), backwards=seconds < 0)
 
     def stop_by_user(self, device_id: str | None = None) -> None:
+        if device_id and self._mixed and not self._single_view:
+            for tile in tuple(self._streams):
+                if tile.channel and tile.channel[0] == device_id:
+                    self._stop_tile(tile, "已断开录像机")
+            return
         if device_id is not None and self._selected_device != device_id:
             return
         self._user_stopped = True
@@ -1604,7 +1692,7 @@ class PlaybackPanel(QWidget):
             return
         if self._control_pending is None:
             now = time.monotonic()
-            for tile in self._secondary_tiles:
+            for tile in (self._primary_tile, *self._secondary_tiles):
                 if tile.retry_due is not None and now >= tile.retry_due:
                     tile.retry_due = None
                     tile.retry_attempts += 1
@@ -1616,6 +1704,7 @@ class PlaybackPanel(QWidget):
             return
         self._poll_pending = True
         primary = self._primary_tile
+        mixed = self._mixed and not self._single_view
 
         def read_status(item):
             tile, request = item
@@ -1623,7 +1712,13 @@ class PlaybackPanel(QWidget):
                 return None
             try:
                 progress = self.sdk.playback_progress(request.handle)
-                position = self.sdk.playback_osd_time(request.handle) if tile is primary and 0 <= progress < 100 else None
+                position = None
+                if (tile is primary or mixed) and 0 <= progress < 100:
+                    try:
+                        position = self.sdk.playback_osd_time(request.handle)
+                    except Exception:
+                        if not mixed:
+                            raise
                 return tile, request, progress, position, ""
             except Exception as exc:
                 return tile, request, 200, None, str(exc)
@@ -1635,6 +1730,12 @@ class PlaybackPanel(QWidget):
             self._poll_pending = False
             if self._seek_pending is not None or error is not None:
                 return
+            reference = next((pos for t, r, pct, pos, _ in statuses
+                              if t is primary and pos and self._streams.get(t) is r), None)
+            if mixed and reference is None:
+                alternate = next((pos for t, r, _, pos, _ in statuses if pos and self._streams.get(t) is r), None)
+                if alternate:
+                    self._set_play_time(alternate)
             for tile, request, progress, position, error in statuses:
                 if self._streams.get(tile) is not request:
                     continue
@@ -1642,7 +1743,7 @@ class PlaybackPanel(QWidget):
                     tile.retry_attempts = 0
                 if progress < 0 or progress > 100:
                     reason = error or f"SDK 回放状态 {progress}"
-                    if tile is self._primary_tile:
+                    if tile is self._primary_tile and not mixed:
                         self._on_playback_interrupted(reason)
                         return
                     self._retry_tile(tile, reason)
@@ -1651,7 +1752,17 @@ class PlaybackPanel(QWidget):
                     if tile is self._primary_tile:
                         self.cap_btn.setEnabled(False)
                         self.osd_label.setText("主画面回放已结束")
-                elif position is not None:
+                elif position is not None and tile is not primary and reference:
+                    # Only correct sustained drift. Avoid seek storms across gaps.
+                    delta = abs((position - reference).total_seconds())
+                    drift = (not self._is_paused and not self._control_pending and
+                             request.start <= reference < request.end and delta > max(3, self._speed))
+                    request.drift_count = request.drift_count + 1 if drift else 0
+                    if request.drift_count >= 3 and time.monotonic() - tile.corrected_at >= 15:
+                        request.drift_count = 0
+                        tile.corrected_at = time.monotonic()
+                        self._correct_drift(tile, request, reference)
+                elif position is not None and tile is primary:
                     self._set_play_time(position)
                     if self._resume and position >= self._resume.position + timedelta(seconds=10):
                         self._resume = None
@@ -1659,9 +1770,21 @@ class PlaybackPanel(QWidget):
 
         self._submit_playback(poll, finished)
 
+    def _correct_drift(self, tile, request, target):
+        def seek():
+            if not request.cancelled.is_set():
+                self.sdk.playback_seek_time(request.handle, target)
+
+        def finished(_, error):
+            if error and self._streams.get(tile) is request and not self._seek_pending:
+                self._stop_tile(tile)
+                self._start_tile(tile, start=self._current_time or target)
+
+        self._submit_playback(seek, finished)
+
     def _finish_playback_if_idle(self) -> None:
         if (self._active_play_start is not None and not self._streams and not self._tile_timer.isActive()
-                and not any(tile.retry_due is not None for tile in self._secondary_tiles)):
+                and not any(tile.retry_due is not None for tile in (self._primary_tile, *self._secondary_tiles))):
             self.stop_playback()
             self.osd_label.setText("回放已结束")
             self.video_placeholder.setText("回放已结束")
@@ -1782,22 +1905,40 @@ class PlaybackPanel(QWidget):
         self.export_btn.setToolTip(f"上次保存位置：{self.export_dir}")
 
     def _on_export_clicked(self) -> None:
-        selection = self._selected_device_channel()
-        if selection is None:
-            return
-        dev_id, channel_no, device_name, channel_name = selection
-        session = self.device_manager.get_session(dev_id)
-        if session.status != "online" or session.user_id < 0:
-            return
-
         start, end = self._export_range()
-        additional_channels = tuple(
-            (number, f"{device_name} · {label}")
-            for number, label, *_ in self._camera_entries() if number != channel_no
-        )
+        sources = {}
+        if self._mixed:
+            labels = []
+            for index, (ref, label, *_) in enumerate(self._camera_entries()):
+                device, number = ref
+                session = self.device_manager.get_session(device)
+                user = session.user_id if session.status == "online" and self._key_for(ref) else -1
+                sources[index] = (device, user, number, self._devices[device].name)
+                labels.append(label)
+            active = next((row for row in sources.values() if row[1] >= 0), None)
+            if not active:
+                return
+            dev_id, user_id = active[:2]
+            channel_no, camera_label = 0, labels[0]
+            additional_channels = tuple(enumerate(labels[1:], 1))
+        else:
+            selection = self._selected_device_channel()
+            if not selection:
+                return
+            dev_id, channel_no, device_name, channel_name = selection
+            session = self.device_manager.get_session(dev_id)
+            if session.status != "online" or session.user_id < 0:
+                return
+            user_id = session.user_id
+            camera_label = f"{device_name} · {channel_name}"
+            additional_channels = tuple(
+                (number, f"{device_name} · {label}")
+                for (_, number), label, *_ in self._camera_entries() if number != channel_no
+            )
         dialog = ExportDialog(
-            self.sdk, session.user_id, channel_no, f"{device_name} · {channel_name}",
-            start, end, self.export_dir, self.window(), additional_channels=additional_channels, download_workers=self.download_workers,
+            self.sdk, user_id, channel_no, camera_label,
+            start, end, self.export_dir, self.window(), additional_channels=additional_channels,
+            download_workers=self.download_workers, sources=sources,
         )
         dialog.center = self.exports
         dialog.device_id = dev_id

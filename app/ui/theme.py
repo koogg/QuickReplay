@@ -258,8 +258,8 @@ QDialog#SecuritySettings QTabBar::tab {
     border: 1px solid #303b4a;
     border-top-left-radius: 5px;
     border-top-right-radius: 5px;
-    padding: 8px 15px;
-    margin-right: 4px;
+    padding: 8px 9px;
+    margin-right: 2px;
 }
 
 QDialog#SecuritySettings QTabBar::tab:selected {

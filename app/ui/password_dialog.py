@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -25,8 +26,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.layouts import Layout
+from app.ui.layout_editor import LayoutPage, grid_choices
 from app.config import (
-    AUTO_STREAM, AUTO_STREAM_GRIDS, GRID_SIZES,
+    AUTO_STREAM, AUTO_STREAM_GRIDS,
     LOG_RETENTION_RANGE,
     AppConfig,
     ConfigStore,
@@ -175,7 +178,7 @@ class SecurityDialog(QDialog):
         self.setWindowTitle("配置管理")
         self.setObjectName("SecuritySettings")
         self.setModal(True)
-        self.setMinimumWidth(610)
+        self.setMinimumWidth(840)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 16)
@@ -217,6 +220,15 @@ class SecurityDialog(QDialog):
         self.open_edit.setDisabled(self.open_off.isChecked())
         self.open_confirm.setDisabled(self.open_off.isChecked())
         admin_layout.addStretch(1)
+
+        self._collections = {"views": list(config.views), "favorites": list(config.favorites)}
+        self.layout_page = LayoutPage(self)
+        tabs.addTab(self.layout_page, "布局管理")
+        tabs.currentChanged.connect(lambda _: self.layout_page.preview())
+        self._lists = {}
+        self._collection_page("views", "画面方案")
+        self._collection_page("favorites", "收藏管理")
+        self._refresh_collections(config.startup_connect_mode())
 
         wall_page = QWidget()
         wall_page.setObjectName("WallSecurityPage")
@@ -278,7 +290,13 @@ class SecurityDialog(QDialog):
         scroll.setWidget(page)
         scroll.setMinimumHeight(385)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        tabs.addTab(scroll, "启动设置")
+        startup = QWidget()
+        startup_layout = QVBoxLayout(startup)
+        startup_form = QFormLayout()
+        startup_layout.addLayout(startup_form)
+        startup_layout.addStretch()
+        tabs.addTab(startup, "启动设置")
+        tabs.addTab(scroll, "预览与码流")
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -323,15 +341,25 @@ class SecurityDialog(QDialog):
         form.addRow("主码流预览", self.low_load_preview)
 
         self.grid_choice = QComboBox()
-        for size in GRID_SIZES:
-            self.grid_choice.addItem(f"{size} 画面", size)
-        self.grid_choice.setCurrentIndex(self.grid_choice.findData(config.grid_size))
+        grid_choices(self.grid_choice, config.layouts, config.default_grid)
+        self.grid_choice.setMaximumWidth(360)
         form.addRow("默认分屏", self.grid_choice)
         self.threshold_choice = QComboBox()
         for size in AUTO_STREAM_GRIDS:
             self.threshold_choice.addItem(f"{size} 画面及以上使用子码流", size)
         self.threshold_choice.setCurrentIndex(self.threshold_choice.findData(config.auto_stream_grid))
         form.addRow("自动码流规则", self.threshold_choice)
+        self.auto_hd = QCheckBox("重点窗口优先，按合并面积从大到小使用主码流")
+        self.auto_hd.setChecked(config.auto_hd)
+        self.hd_limit = QSpinBox()
+        self.hd_limit.setRange(1, 64)
+        self.hd_limit.setValue(config.hd_limit)
+        self.hd_limit.setSuffix(" 路")
+        self.hd_limit.setEnabled(config.auto_hd)
+        self.auto_hd.toggled.connect(self.hd_limit.setEnabled)
+        self.hd_limit.setToolTip("只限制自动提升的窗口，不限制手动主码流、放大和无子码流的通道。")
+        form.addRow("大窗口自动高清", self.auto_hd)
+        form.addRow("自动高清上限", self.hd_limit)
 
         self.preview_choice = QComboBox()
         for value, label in (("compatible", "兼容（每屏 4 路，单台 2 路）"),
@@ -352,31 +380,64 @@ class SecurityDialog(QDialog):
         self.hardware_decode.setChecked(config.hardware_decode)
         self.hardware_decode.setToolTip("仅本机有效。若显卡或驱动不兼容，请关闭此项并重新打开画面。")
         form.addRow("视频解码", self.hardware_decode)
+        self.aspect_choice = QComboBox()
+        for label, key in (("保持原始比例（未知时按 16:9）", "original"), ("拉伸填充", "stretch"),
+                           ("固定 16:9", "16:9"), ("固定 4:3", "4:3")):
+            self.aspect_choice.addItem(label, key)
+        self.aspect_choice.setCurrentIndex(self.aspect_choice.findData(config.aspect_mode))
+        form.addRow("画面显示比例", self.aspect_choice)
         self.startup_choice = QComboBox()
         for value, label in (
             ("first", "只打开第一台启用的录像机"),
             ("all", "打开全部已启用录像机"),
             ("none", "不打开，等待手动连接"),
+            ("last", "恢复上次使用的画面方案"),
         ):
             self.startup_choice.addItem(label, value)
         self.startup_choice.setCurrentIndex(
             max(0, self.startup_choice.findData(config.startup_connect_mode()))
         )
-        form.addRow("启动时", self.startup_choice)
+        startup_form.addRow("启动时", self.startup_choice)
         self.close_choice = QComboBox()
         for label, action in (("每次询问", "ask"), ("最小化到托盘", "tray"), ("退出程序", "exit")):
             self.close_choice.addItem(label, action)
         self.close_choice.setCurrentIndex(max(0, self.close_choice.findData(config.close_action)))
-        form.addRow("关闭主窗口时", self.close_choice)
+        startup_form.addRow("关闭主窗口时", self.close_choice)
 
         self.suspend_live = QCheckBox("回放时暂停实时取流，返回实时后恢复")
         self.suspend_live.setChecked(config.suspend_live_on_playback)
         form.addRow("节省带宽", self.suspend_live)
+        form.addRow(QLabel("画面交互"))
+        self.channel_action = QComboBox()
+        self.channel_action.addItem("定位并高亮", "locate")
+        self.channel_action.addItem("单画面查看", "zoom")
+        self.channel_action.setCurrentIndex(self.channel_action.findData(config.channel_double_click))
+        form.addRow("双击左侧通道", self.channel_action)
+        self.highlight_seconds = QSpinBox()
+        self.highlight_seconds.setRange(0, 15)
+        self.highlight_seconds.setSpecialValueText("仅显示选中边框")
+        self.highlight_seconds.setSuffix(" 秒")
+        self.highlight_seconds.setValue(config.highlight_seconds)
+        form.addRow("定位高亮时间", self.highlight_seconds)
+        self.locate_auto_page = QCheckBox("自动跳转到目标页（关闭后先询问）")
+        self.locate_priority = QCheckBox("优先启动定位通道")
+        self.sync_channel_tree = QCheckBox("点击视频时选中设备树中的对应通道")
+        for box, value in ((self.locate_auto_page, config.locate_auto_page),
+                           (self.locate_priority, config.locate_priority),
+                           (self.sync_channel_tree, config.sync_channel_tree)):
+            box.setChecked(value)
+            form.addRow("", box)
+        self.missing_channel = QComboBox()
+        self.missing_channel.addItem("优先使用空位，无空位时询问", "empty")
+        self.missing_channel.addItem("每次询问", "ask")
+        self.missing_channel.addItem("追加到新的一页", "page")
+        self.missing_channel.setCurrentIndex(self.missing_channel.findData(config.missing_channel))
+        form.addRow("方案中未找到通道", self.missing_channel)
         self.retention_spin = QSpinBox()
         self.retention_spin.setRange(*LOG_RETENTION_RANGE)
         self.retention_spin.setSuffix(" 天")
         self.retention_spin.setValue(config.log_retention_days)
-        form.addRow("日志保留", self.retention_spin)
+        startup_form.addRow("日志保留", self.retention_spin)
         layout.addLayout(form)
 
         hint = QLabel(
@@ -551,6 +612,86 @@ class SecurityDialog(QDialog):
         self.remove_manage_button.setText("撤销移除" if self._remove_manage_password else "移除管理密码")
         self._update_login_settings()
 
+    def _collection_page(self, kind, name):
+        page = QWidget()
+        self.tabs.addTab(page, name)
+        layout = QVBoxLayout(page)
+        layout.addWidget(QLabel("双击编辑。可在编辑窗口拖动排序，点击下方保存后生效。"))
+        box = self._lists[kind] = QListWidget()
+        layout.addWidget(box)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        labels = [("新建", "new"), ("编辑", "edit"), ("复制", "copy"), ("删除", "delete"),
+                  ("复制为大屏" if kind == "views" else "保存为画面方案", "convert")]
+        box.itemDoubleClicked.connect(lambda *_: self._edit_collection(kind, "edit"))
+        for label, action in labels:
+            button = QPushButton(label)
+            button.clicked.connect(lambda _, task=action: self._edit_collection(kind, task))
+            row.addWidget(button)
+
+    def _refresh_collections(self, startup):
+        while self.startup_choice.count() > 4:
+            self.startup_choice.removeItem(4)
+        self.startup_choice.addItem("全部收藏", "favorites")
+        for kind, box in self._lists.items():
+            selection = box.currentRow()
+            box.clear()
+            for item in self._collections[kind]:
+                prefix = "收藏组" if kind == "favorites" else "画面方案"
+                self.startup_choice.addItem(f"{prefix} · {item.name}", item.id)
+                count = f"{len(item.channels)} 路"
+                if kind == "views":
+                    count += f" · {item.page_size} 画面 · {len(item.empty_slots)} 空位"
+                box.addItem(f"{item.name}    {count}")
+            if box.count():
+                box.setCurrentRow(min(max(0, selection), box.count()-1))
+        index = self.startup_choice.findData(startup)
+        self.startup_choice.setCurrentIndex(index if index >= 0 else self.startup_choice.findData("none"))
+
+    def _edit_collection(self, kind, action):
+        from app.ui.wall_dialog import WallEditor
+
+        row = self._lists[kind].currentRow()
+        items = self._collections[kind]
+        if row < 0 and action != "new":
+            return
+        current = items[row] if row >= 0 else None
+        if action == "delete":
+            if QMessageBox.question(self, "确认删除", f"删除“{current.name}”？不会删除录像机。") != QMessageBox.StandardButton.Yes:
+                return
+            items.pop(row)
+        else:
+            manager = getattr(self.parentWidget(), "device_manager", None)
+            if not manager:
+                return
+            target = kind
+            if action == "convert":
+                target = "views" if kind == "favorites" else "wall"
+            if target == "wall" and (not self.config.manage_password or self._remove_manage_password):
+                QMessageBox.information(self, "复制为大屏", "请先设置并保存管理密码。")
+                return
+            draft = replace(self.config, layouts=self.layout_page.items, wall_layouts=self._wall_layouts, **self._collections)
+            editor = WallEditor(draft, manager, current if action == "edit" else None, self,
+                                template=current if action in ("copy", "convert") else None, kind=target)
+            accepted = editor.exec()
+            result = editor.result_layout
+            editor.deleteLater()
+            if not accepted or result is None:
+                return
+            if target == "wall":
+                self._wall_layouts.append(result)
+                self.wall_choice.addItem(result.name, result.id)
+                self.wall_choice.show()
+                self.wall_access.show()
+                self.reset_wall_button.show()
+                self.tabs.setCurrentWidget(self.wall_choice.parentWidget())
+                self.wall_status.setText("已复制为大屏。请确认登录选项后保存。")
+            elif action == "edit":
+                items[row] = result
+            else:
+                self._collections[target].append(result)
+        self._refresh_collections(self.startup_choice.currentData())
+
     def _manage_layouts(self) -> None:
         from app.ui.wall_dialog import WallManagerDialog
 
@@ -558,7 +699,7 @@ class SecurityDialog(QDialog):
             QMessageBox.information(self, "大屏管理", "创建首个大屏前，请在“登录与管理”中设置并保存管理密码。")
             self.tabs.setCurrentWidget(self.admin_page)
             return
-        draft = replace(self.config, wall_layouts=list(self._wall_layouts),
+        draft = replace(self.config, layouts=self.layout_page.items, wall_layouts=list(self._wall_layouts),
                         wall_access_enabled=self.wall_access.isChecked())
         dialog = WallManagerDialog(draft, None, self.parentWidget().device_manager, self)
         dialog.exec()
@@ -701,9 +842,26 @@ class SecurityDialog(QDialog):
         self.config.manage_password = manage_password
         self.config.wall_access_enabled = wall_access_enabled
         self.config.wall_layouts = self._wall_layouts
+        self.config.views = self._collections["views"]
+        self.config.favorites = self._collections["favorites"]
+        if not self.config.collection(self.config.last_view):
+            self.config.last_view = ""
+        self.config.aspect_mode = self.aspect_choice.currentData()
         self.config.stream_type = int(self.stream_choice.currentData())
         self.config.auto_stream_grid = self.threshold_choice.currentData()
-        self.config.grid_size = self.grid_choice.currentData()
+        self.config.layouts = self.layout_page.items
+        self.config.auto_hd = self.auto_hd.isChecked()
+        self.config.hd_limit = self.hd_limit.value()
+        self.config.channel_double_click = self.channel_action.currentData()
+        self.config.highlight_seconds = self.highlight_seconds.value()
+        self.config.locate_auto_page = self.locate_auto_page.isChecked()
+        self.config.locate_priority = self.locate_priority.isChecked()
+        self.config.sync_channel_tree = self.sync_channel_tree.isChecked()
+        self.config.missing_channel = self.missing_channel.currentData()
+        grid = self.grid_choice.currentData()
+        self.config.default_layout = grid.id if isinstance(grid, Layout) else ""
+        if isinstance(grid, int):
+            self.config.grid_size = grid
         self.config.download_workers = self.download_choice.currentData()
         self.config.preview_mode = self.preview_choice.currentData()
         self.config.preview_buffer = self.buffer_choice.currentData()

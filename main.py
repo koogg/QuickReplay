@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QLibraryInfo, QTranslator
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.app_info import load_app_info
@@ -69,7 +69,7 @@ def load_session(store: ConfigStore) -> tuple[AppConfig | None, WallLayout | Non
         device_ids = {channel.device_id for channel in wall.channels}
         config = replace(
             config, devices=[device for device in config.devices if device.id in device_ids],
-            open_password="", manage_password="", wall_layouts=[],
+            open_password="", manage_password="", layouts=[], default_layout="", wall_layouts=[], views=[], favorites=[], startup_view="", last_view="",
         )
     return config, wall, 0
 
@@ -101,6 +101,12 @@ def start(data_dir: Path) -> int:
     # Keep native decoder windows from turning adjacent Qt controls into HWNDs.
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     app = QApplication(sys.argv)
+    translator = QTranslator(app)
+    translated = translator.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
+    if translated:
+        app.installTranslator(translator)
+    if "--self-test" in sys.argv and (not translated or app.translate("QPlatformTheme", "Save") != "保存"):
+        raise RuntimeError("Qt 简体中文翻译加载失败")
     title, version = load_app_info()
     app.setApplicationName(title)
     app.setApplicationVersion(version)

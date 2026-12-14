@@ -10,7 +10,7 @@ from time import monotonic
 from typing import Callable
 
 from app.hcnetsdk import (
-    ChannelInfo, LoginResult, RecordSegment, decode_device_text, is_default_channel_name,
+    ChannelInfo, LoginResult, RecordSegment, StreamFlags, decode_device_text, is_default_channel_name,
     is_suspicious_channel_name,
     NET_DVR_PLAYFAST, NET_DVR_PLAYNORMAL, NET_DVR_PLAYPAUSE,
     NET_DVR_PLAYRESTART, NET_DVR_PLAYSLOW,
@@ -246,11 +246,17 @@ class DahuaSDK:
         table = data.get("table") if isinstance(data, dict) else data
         if not isinstance(table, list):
             return {}
-        result = {}
+        result = StreamFlags()
         for ch in channels:
             index = ch.channel_no
             if not 0 <= index < len(table) or not isinstance(table[index], dict):
                 continue
+            for stream, key in enumerate(("MainFormat", "ExtraFormat")):
+                formats = table[index].get(key)
+                if isinstance(formats, list) and formats and isinstance(formats[0], dict):
+                    video = formats[0].get("Video")
+                    if isinstance(video, dict):
+                        result.dimensions(index, stream, video.get("Width"), video.get("Height"))
             extra = table[index].get("ExtraFormat")
             if isinstance(extra, list) and extra and isinstance(extra[0], dict):
                 flag = extra[0].get("VideoEnable")

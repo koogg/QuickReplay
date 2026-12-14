@@ -628,6 +628,21 @@ class _CompressionConfig(ctypes.Structure):
     ]
 
 
+class StreamFlags(dict):
+    """Optional source dimensions travel with the same per-login encoding query."""
+    def __init__(self):
+        super().__init__()
+        self.ratios = {}
+
+    def dimensions(self, channel, stream, width, height):
+        try:
+            width, height = int(width), int(height)
+        except (ValueError, TypeError, OverflowError):
+            return
+        if 0 < width <= 32768 and 0 < height <= 32768 and 0.1 <= width / height <= 10:
+            self.ratios[channel, stream] = width / height
+
+
 class HikSDKError(RuntimeError):
     def __init__(self, message: str, error_code: int = -1):
         self.error_code = error_code
@@ -1082,13 +1097,17 @@ class HikSDK:
             return {}
         # Missing channels are inconclusive on NVRs with partial ISAPI support.
         mapping = {ch.display_index: ch.channel_no for ch in channels}
-        result = {}
+        result = StreamFlags()
         for node in root.findall(".//{*}StreamingChannel"):
             identifier = node.findtext("{*}id", "").strip()
             if not identifier.isdecimal() or len(identifier) > 9:
                 continue
             index, stream = divmod(int(identifier), 100)
-            if stream != 2 or index not in mapping:
+            if index not in mapping or stream not in (1, 2):
+                continue
+            result.dimensions(mapping[index], stream - 1, node.findtext("{*}Video/{*}videoResolutionWidth"),
+                              node.findtext("{*}Video/{*}videoResolutionHeight"))
+            if stream != 2:
                 continue
             flag = node.findtext("{*}Video/{*}enabled", node.findtext("{*}enabled", "")).strip().lower()
             if flag in ("true", "false", "0", "1"):
