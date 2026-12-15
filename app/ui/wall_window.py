@@ -12,10 +12,15 @@ from app.ui.video_grid import VideoGridWidget
 class WallWindow(QMainWindow):
     """View-only session for a single authenticated layout."""
 
-    def __init__(self, sdk, config: AppConfig, wall: WallLayout, parent=None, *, admin_manager: DeviceManager | None = None):
+    def __init__(self, sdk, config: AppConfig, wall: WallLayout, parent=None, *, admin_manager: DeviceManager | None = None, session_current=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.switch_login = False
         self._closing = False
+        self._session_current = session_current
+        self._watch = QTimer(self, interval=500)
+        if session_current:
+            self._watch.timeout.connect(self._check_session)
+            self._watch.start()
         self._wall = wall
         self._positions = wall.positions
         self._indices = {}
@@ -131,8 +136,14 @@ class WallWindow(QMainWindow):
         manager = self._admin if device_id in self._borrowed else self.device_manager
         return manager.get_session(device_id)
 
+    def _check_session(self):
+        if not self._closing and self._session_current and not self._session_current():
+            self.close()
+
     def _can_preview(self, device_id: str, user_id: int, channel_no: int) -> bool:
         if self._closing or device_id not in self._devices or (device_id, channel_no) not in self._authorized:
+            return False
+        if self._session_current and not self._session_current():
             return False
         session = self._session(device_id)
         return (
@@ -141,7 +152,7 @@ class WallWindow(QMainWindow):
         )
 
     def _connect(self) -> None:
-        if not self._closing:
+        if not self._closing and (not self._session_current or self._session_current()):
             # Layout order puts the first page ahead of later recorders.
             self.device_manager.connect_all([self._devices[key] for key in self._indices
                                              if key in self._devices and key not in self._borrowed])
@@ -221,6 +232,7 @@ class WallWindow(QMainWindow):
         self.close()
 
     def closeEvent(self, event) -> None:
+        self._watch.stop()
         self._closing = True
         self.rotation.stop()
         self._toolbar_timer.stop()

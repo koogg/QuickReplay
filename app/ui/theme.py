@@ -194,20 +194,64 @@ QWidget#ExportChannelList QCheckBox:focus {
     border-color: #83b7ff;
 }
 
-QWidget#ExportChannelList QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
-    border: 1px solid #879bb3;
+QCheckBox {
+    spacing: 7px;
+    padding: 2px 0;
+}
+QCheckBox:disabled {
+    color: #8594a8;
+}
+QCheckBox::indicator, QAbstractItemView::indicator, QMenu::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid #778da7;
     border-radius: 4px;
-    background-color: #141d27;
+    background: #101822;
 }
-
-QWidget#ExportChannelList QCheckBox::indicator:checked {
-    background-color: #2563c9;
-    border-color: #6eafff;
-    image: url("@EXPORT_CHECK_ICON@");
+QCheckBox::indicator:hover, QAbstractItemView::indicator:hover {
+    border-color: #96c7ff;
 }
-
+QCheckBox::indicator:checked, QAbstractItemView::indicator:checked, QMenu::indicator:checked {
+    background: #216add;
+    border-color: #6caaff;
+    image: url("@CHECK_ICON@");
+}
+QCheckBox::indicator:indeterminate, QAbstractItemView::indicator:indeterminate {
+    background: #285895;
+    border-color: #6caaff;
+    image: url("@PARTIAL_ICON@");
+}
+QCheckBox::indicator:disabled, QAbstractItemView::indicator:disabled, QMenu::indicator:disabled {
+    background: #222e3d;
+    border-color: #48576b;
+}
+QCheckBox::indicator:checked:disabled, QAbstractItemView::indicator:checked:disabled,
+QMenu::indicator:checked:disabled {
+    background: #395478;
+    image: url("@CHECK_ICON@");
+}
+QCheckBox::indicator:focus {
+    border-color: #b2d8ff;
+}
+QMessageBox#ClosePrompt QLabel#qt_msgbox_label {
+    font-size: 15px;
+    font-weight: 600;
+    padding: 6px 0;
+}
+QMessageBox#ClosePrompt QCheckBox {
+    color: #b5c5d9;
+    padding: 6px 0 12px;
+}
+QMessageBox#ClosePrompt QPushButton {
+    padding: 7px 14px;
+}
+QMessageBox#ClosePrompt QPushButton#ExitProgram {
+    color: #ffaaa6;
+}
+QMessageBox#ClosePrompt QPushButton#ExitProgram:hover {
+    background: #50262b;
+    border-color: #ad4e56;
+}
 QWidget#ExportChannelList QCheckBox:disabled {
     color: #9fb0c4;
 }
@@ -329,4 +373,4 @@ QStatusBar QLabel {
     color: #9fb0c4;
     padding: 2px 8px;
 }
-""".replace("@EXPORT_CHECK_ICON@", icon_path("check").as_posix())
+""".replace("@CHECK_ICON@", icon_path("checked").as_posix()).replace("@PARTIAL_ICON@", icon_path("partial").as_posix())

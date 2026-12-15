@@ -82,6 +82,10 @@ class WallEditor(QDialog):
             form.setRowVisible(rotation, False)
             if kind == "favorites":
                 form.setRowVisible(display, False)
+        elif config.account_mode:
+            self.password.hide()
+            self.confirm.hide()
+            form.addRow(QLabel("此大屏通过查看账号授权，新增通道不会自动授权。"))
         elif wall is None:
             self.password.setPlaceholderText(f"至少 {MIN_WALL_PASSWORD_LENGTH} 个字符")
             form.addRow("初始查看密码", self.password)
@@ -290,7 +294,7 @@ class WallEditor(QDialog):
         elif name.casefold() in {"管理员", *(layout.name.casefold() for layout in others)}:
             message = "该名称已使用，请填写其他名称。"
         else:
-            if self.kind == "wall" and self.wall is None:
+            if self.kind == "wall" and self.wall is None and not self.config.account_mode:
                 error = wall_password_error(
                     password, self.confirm.text(),
                     [self.config.manage_password, *(wall.password_hash for wall in others)],
@@ -302,7 +306,8 @@ class WallEditor(QDialog):
             layout = choice if isinstance(choice, Layout) else None
             self.result_layout = WallLayout(
                 self.wall.id if self.wall else uuid4().hex,
-                name, (self.wall.password_hash if self.wall else hash_password(password)) if self.kind == "wall" else "",
+                name, (self.wall.password_hash if self.wall else hash_password(password))
+                if self.kind == "wall" and not self.config.account_mode else "",
                 channels, 0 if layout else choice, self.stream.currentData(),
                 self.interval.value() if self.rotate.isChecked() else 0,
                 tuple(i for i, ref in enumerate(self._positions()) if ref is None), self.fullscreen.isChecked(), layout,
@@ -361,7 +366,9 @@ class WallManagerDialog(QDialog):
     def _refresh(self, wall_id: str = "") -> None:
         self.list.clear()
         login = "已启用大屏密码登录" if self.config.wall_access_enabled else "未启用大屏密码登录"
-        if self.config.wall_access_enabled and not self.config.wall_layouts:
+        if self.config.account_mode:
+            login = "独立账号登录 · 请在大屏管理中分配通道"
+        elif self.config.wall_access_enabled and not self.config.wall_layouts:
             login = "仅管理员可登录，可在配置管理中恢复普通登录"
         self.status.setText(f"{len(self.config.wall_layouts)} 个大屏 · {login}")
         enabled = {dev.id for dev in self.config.devices if dev.enabled}
@@ -394,17 +401,17 @@ class WallManagerDialog(QDialog):
             button.setEnabled(self._current() is not None)
 
     def _commit(self, walls: list[WallLayout], wall_id: str = "") -> None:
-        first_wall = bool(walls and not self.config.wall_layouts)
-        enabled = self.config.wall_access_enabled or (first_wall and bool(self.config.manage_password))
+        from app.config import prune_grants
+        users = prune_grants(self.config.viewers, walls, self.config.devices)
         if self.store is not None:
-            next_config = replace(self.config, wall_layouts=walls, wall_access_enabled=enabled)
+            next_config = replace(self.config, wall_layouts=walls, viewers=users)
             try:
                 self.store.save(next_config)
             except OSError as exc:
                 QMessageBox.warning(self, "保存大屏失败", str(exc))
                 return
         self.config.wall_layouts = walls
-        self.config.wall_access_enabled = enabled
+        self.config.viewers = users
         self._refresh(wall_id)
 
     def _export_template(self) -> None:
@@ -460,8 +467,8 @@ class WallManagerDialog(QDialog):
         wall = self._current()
         if wall is None:
             return
-        message = f"确定删除“{wall.name}”及其查看密码？"
-        if len(self.config.wall_layouts) == 1 and self.config.wall_access_enabled:
+        message = f"确定删除“{wall.name}”及其查看权限？"
+        if len(self.config.wall_layouts) == 1 and self.config.wall_access_enabled and not self.config.account_mode:
             message += "\n删除后仍需使用管理密码登录。可在配置管理中关闭大屏密码登录。"
         if QMessageBox.question(self, "删除大屏", message, defaultButton=QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
             self._commit([item for item in self.config.wall_layouts if item.id != wall.id])

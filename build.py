@@ -55,7 +55,7 @@ def run(*command: str) -> None:
 
 def check_prerequisites() -> str:
     for path in (SPEC, ROOT / "app" / "assets" / "quickreplay.ico",
-                 ROOT / "sdk" / "hikvision-6.1.11.30" / "HCNetSDK.dll",
+                 ROOT / "sdk" / "hikvision-6.1.11.40" / "HCNetSDK.dll",
                  ROOT / "sdk" / "dahua" / "dhnetsdk.dll"):
         if not path.is_file():
             raise FileNotFoundError(f"缺少构建文件 {path}")

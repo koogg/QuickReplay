@@ -20,7 +20,7 @@
   Specifically, the following software included in this product is
   subject to the ZLib License:
    
-    TinyXML 2.6.0
+    TinyXML 11.0.0
    
   All software listed above is copyright by the respective author.
   Please see the source code for detailed information.
@@ -30,7 +30,7 @@
   This product includes the following software copyright by The OpenSSL
   Project:
   
-    OpenSSL 1.0.2
+    OpenSSL 3.0.22
   
   Please see Appendix I below for the terms under which this software is
   distributed.
@@ -48,7 +48,7 @@
    
   All software listed above is copyright by the respective author.
   Please see the source code for detailed information.
-  
+
 5. Software Licensed under the MIT License
      
   This product includes software licensed under the MIT License.  
@@ -57,11 +57,10 @@
   Specifically, the following software included in this product is
   subject to the MIT License:
    
-    cJSON
+    cJSON 1.7.19
    
   All software listed above is copyright by the respective author.
   Please see the source code for detailed information.  
-  
 Appendix A
 
   		    GNU GENERAL PUBLIC LICENSE
@@ -2146,8 +2145,9 @@ Appendix O
    STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
    ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
    OF THE POSSIBILITY OF SUCH DAMAGE.
- 
- Appendix P
+   
+   
+Appendix P
     Copyright (C) <year> <copyright holders>
 
 　　Permission is hereby granted, free of charge, to any person 
@@ -2168,3 +2168,4 @@ Appendix O
     ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN 
     CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE 
     SOFTWARE.
+ 

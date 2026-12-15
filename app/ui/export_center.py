@@ -123,6 +123,9 @@ class ExportCenter(QDialog):
             self.saved.emit(job.output_path)
         self._update(job)
 
+    def has_active_tasks(self) -> bool:
+        return any(task._running for task in self._tasks)
+
     def shutdown(self):
         self._closing = True
         for job in self._tasks:

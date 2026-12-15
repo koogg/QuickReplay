@@ -71,10 +71,11 @@ class LiveViews:
         self.save_button = QPushButton("保存方案")
         self.save_button.clicked.connect(lambda: self.save())
         toolbar.addWidget(self.save_button)
-        more = QPushButton("更多")
+        more = QPushButton("画面管理")
         self.menu = QMenu(more)
         self.menu.addAction("新建布局…", lambda: self.design(blank=True))
         self.menu.addAction("编辑并另存当前布局…", lambda: self.design())
+        self.menu.addAction("当前分屏设为默认", window._save_default_grid)
         self.menu.addAction("布局管理…", lambda: window._on_security_settings(section="layouts"))
         self.menu.addSeparator()
         self.menu.addAction("画面方案另存为…", lambda: self.save(copy=True))
@@ -139,6 +140,7 @@ class LiveViews:
     def leave(self):
         if self.current is None:
             return
+        self.win.patrol.stop()
         self.current = None
         self.dirty = False
         self.grid.stop_all()
@@ -151,6 +153,7 @@ class LiveViews:
         if item is None or not self.can_leave():
             return
         win = self.win
+        win.patrol.stop()
         win._active_device_id = None
         win._pending_location = None
         win._auto_preview = True

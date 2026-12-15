@@ -49,7 +49,7 @@ analysis = Analysis(
     datas=[
         (str(root / "app" / "assets"), "assets"),
         (str(Path(PySide6.__file__).parent / "translations" / "qtbase_zh_CN.qm"), "PySide6/translations"),
-        (str(root / "sdk" / "hikvision-6.1.11.30"), "sdk/hikvision-6.1.11.30"),
+        (str(root / "sdk" / "hikvision-6.1.11.40"), "sdk/hikvision-6.1.11.40"),
         *((str(path), "sdk/dahua") for path in (root / "sdk" / "dahua").iterdir() if path.is_file()),
     ],
     excludes=["imageio_ffmpeg"],

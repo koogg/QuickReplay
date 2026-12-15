@@ -70,14 +70,21 @@ def load_session(store: ConfigStore) -> tuple[AppConfig | None, WallLayout | Non
     except (OSError, ValueError) as exc:
         QMessageBox.critical(None, "配置加载失败", f"无法读取配置。\n{store.data_dir}\n{exc}")
         return None, None, 1
-    authenticated, wall = request_session(None, config)
+    if config.account_mode:
+        audit = RuntimeLogs(store.data_dir)
+        authenticated, wall = request_session(None, config, audit=audit.write)
+        if authenticated and not store.session_current():
+            QMessageBox.warning(None, "登录已失效", "登录期间配置发生变化，请重新启动。")
+            return None, None, 1
+    else:
+        authenticated, wall = request_session(None, config)
     if not authenticated:
         return None, None, 0
     if wall is not None:
         device_ids = {channel.device_id for channel in wall.channels}
         config = replace(
             config, devices=[device for device in config.devices if device.id in device_ids],
-            open_password="", manage_password="", layouts=[], default_layout="", wall_layouts=[], views=[], favorites=[], startup_view="", last_view="",
+            viewers=(), patrol_targets=(), open_password="", manage_password="", layouts=[], default_layout="", wall_layouts=[], views=[], favorites=[], startup_view="", last_view="",
         )
     return config, wall, 0
 
@@ -162,7 +169,9 @@ def run_client(
     try:
         if self_test:
             try:
-                sdk.init()
+                sdk.warm_preview()
+                if sdk.sdk_version_text() != "V6.1.11.40":
+                    raise RuntimeError(f"海康运行库版本不符，实际加载 {sdk.sdk_version_text()}")
                 logs.write("INFO", f"海康 SDK {sdk.sdk_version_text()} · {sdk.sdk_lib_dir}")
                 check_runtime(dahua, lambda message: logs.write("INFO", message))
             except (OSError, RuntimeError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
@@ -174,7 +183,7 @@ def run_client(
             logs.set_retention(config.log_retention_days)
             devices.configure_video(config.preview_buffer, config.hardware_decode)
             if wall is not None:
-                win = WallWindow(devices, config, wall)
+                win = WallWindow(devices, config, wall, session_current=store.session_current)
             else:
                 win = MainWindow(
                     devices, store, config, logs,

@@ -71,9 +71,9 @@ class MotionDetectDialog(QDialog):
         root.addWidget(intro)
 
         self.motion_check = QCheckBox("启用移动侦测")
-        self.display_check = QCheckBox("启用动态分析（预览中显示移动目标绿色方格）")
+        self.display_check = QCheckBox("启用动态分析（设备端移动侦测方格）")
         self.display_check.setToolTip(
-            "与设备 Web 的“启用动态分析”相同；需要移动侦测启用且灵敏度不为 0。"
+            "此项修改设备配置。仅需隐藏本机绿色方格时，请使用配置管理中的“启动与预览 → 预览叠加”。"
         )
         root.addWidget(self.motion_check)
         root.addWidget(self.display_check)

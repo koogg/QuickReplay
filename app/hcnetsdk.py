@@ -663,10 +663,10 @@ class HikSDKError(RuntimeError):
 
 
 def find_sdk_lib_dir() -> Path:
-    path = Path(__file__).resolve().parent.parent / "sdk" / "hikvision-6.1.11.30"
+    path = Path(__file__).resolve().parent.parent / "sdk" / "hikvision-6.1.11.40"
     if (path / "HCNetSDK.dll").is_file():
         return path
-    raise FileNotFoundError("未找到 sdk/hikvision-6.1.11.30/HCNetSDK.dll")
+    raise FileNotFoundError("未找到 sdk/hikvision-6.1.11.40/HCNetSDK.dll")
 
 
 def is_default_channel_name(name: str, *channel_numbers: int) -> bool:
@@ -891,6 +891,8 @@ class HikSDK:
         dll.NET_DVR_Logout.argtypes = [LONG]
         dll.NET_DVR_Logout.restype = BOOL
 
+        dll.NET_DVR_RenderPrivateData.argtypes = [LONG, ctypes.c_int, BOOL]
+        dll.NET_DVR_RenderPrivateData.restype = BOOL
         dll.NET_DVR_GetDVRConfig.argtypes = [
             LONG,
             DWORD,
@@ -1311,7 +1313,6 @@ class HikSDK:
             group_count = (ip_num + MAX_CHANNUM_V30 - 1) // MAX_CHANNUM_V30
             ip_cfg = NET_DVR_IPPARACFG_V40()
             returned = DWORD(0)
-            got_any_group = False
 
             for group_no in range(group_count):
                 ctypes.memset(ctypes.byref(ip_cfg), 0, ctypes.sizeof(ip_cfg))
@@ -1324,15 +1325,20 @@ class HikSDK:
                     ctypes.sizeof(ip_cfg),
                     ctypes.byref(returned),
                 )
-                if not ok:
+                if not ok or (not ip_cfg.dwDChanNum and not ip_cfg.dwStartDChan
+                              and not any(bytes(ip_cfg.struStreamMode))):
                     if previous is not None:
                         return [
                             replace(ch, name=channel_name(ch.channel_no, ch.display_index, f"通道{ch.display_index}"))
                             for ch in previous
                         ]
+                    # A failed group query is not proof of empty inputs.
+                    first = group_no * MAX_CHANNUM_V30
+                    for idx in range(first, min(first + MAX_CHANNUM_V30, ip_num)):
+                        channels.append(ChannelInfo(ip_start + idx, channel_name(ip_start + idx, idx + 1, f"通道{idx+1}"),
+                                                    status_known=False, display_index=idx + 1))
                     continue
 
-                got_any_group = True
                 if group_no == 0:
                     for i in range(min(analog_num, MAX_CHANNUM_V30)):
                         ch_no = analog_start + i
@@ -1363,7 +1369,9 @@ class HikSDK:
                     if mode == 0:
                         cinfo = sm.uGetStream.struChanInfo
                         ip_id = int(cinfo.byIPID) + (int(cinfo.byIPIDHigh) << 8)
-                        if ip_id == 0:
+                        # Only an unbound, disabled input is an empty slot. An
+                        # assigned but disconnected camera stays visible.
+                        if ip_id == 0 and not cinfo.byEnable:
                             continue
                         online = bool(cinfo.byEnable)
                         if 0 < ip_id <= MAX_IP_DEVICE_V40:
@@ -1393,21 +1401,6 @@ class HikSDK:
                         )
                     )
 
-            if not got_any_group:
-                for i in range(ip_num):
-                    ch_no = ip_start + i
-                    display_idx = i + 1
-                    cname = channel_name(ch_no, display_idx, f"通道{display_idx}")
-                    channels.append(
-                        ChannelInfo(
-                            channel_no=ch_no,
-                            name=cname,
-                            online=True,
-                            status_known=False,
-                            is_digital=True,
-                            display_index=display_idx,
-                        )
-                    )
         else:
             for i in range(max(1, analog_num)):
                 ch_no = analog_start + i
@@ -1548,6 +1541,20 @@ class HikSDK:
         closed = dll.NET_DVR_CloseSoundShare(handle) if self._preview_sound_shared else dll.NET_DVR_CloseSound()
         if not closed:
             raise HikSDKError("关闭预览声音失败", int(dll.NET_DVR_GetLastError()))
+
+    def set_motion_overlay(self, handle, visible):
+        # RENDER_MD only. Never write the device-side motion configuration.
+        dll = self._require_dll()
+        if dll.NET_DVR_RenderPrivateData(handle, 0x02, int(visible)):
+            return True
+        port = int(dll.NET_DVR_GetRealPlayerIndex(handle))
+        if port < 0:
+            return None
+        player = ctypes.WinDLL(str(self.sdk_lib_dir / "PlayCtrl.dll"))
+        render = player.PlayM4_RenderPrivateData
+        render.argtypes = [LONG, ctypes.c_int, BOOL]
+        render.restype = BOOL
+        return bool(render(port, 0x02, int(visible)))
 
     def set_preview_load(self, handle: int, reduced: bool) -> bool | None:
         port = int(self._require_dll().NET_DVR_GetRealPlayerIndex(handle))

@@ -5,7 +5,7 @@ from datetime import datetime
 from time import monotonic
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QInputDialog,
     QMainWindow,
+    QLineEdit,
+    QToolTip,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -41,6 +43,7 @@ from app.device_manager import DeviceManager
 from app.hcnetsdk import HikSDK
 from app.runtime_logs import RuntimeLogs
 from app.device_sdk import DeviceSDK
+from app.ui.patrol import Patrol
 from app.ui.channel_order_dialog import ChannelOrderDialog
 from app.ui.device_dialog import DeviceDialog, device_management_url
 from app.ui.device_order_dialog import DeviceOrderDialog
@@ -51,7 +54,6 @@ from app.ui.ptz_dialog import PtzDialog
 from app.ui.video_grid import VideoGridWidget
 from app.ui.icons import app_icon, icon
 from app.ui.password_dialog import SecurityDialog, request_manage_password
-from app.ui.wall_dialog import WallManagerDialog
 
 
 class MainWindow(QMainWindow):
@@ -86,6 +88,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._tree_refresh = QTimer(self, singleShot=True, interval=120)
         self._tree_refresh.timeout.connect(self._rebuild_device_tree)
+        self._wheel_delta = 0
         self._fullscreen_toolbar_timer = QTimer(self)
         self._fullscreen_toolbar_timer.setInterval(100)
         self._fullscreen_toolbar_timer.timeout.connect(self._update_fullscreen_toolbar)
@@ -152,6 +155,12 @@ class MainWindow(QMainWindow):
         wall_row.addWidget(self.switch_login_btn)
         side_layout.addLayout(wall_row)
 
+        self.tree_search = QLineEdit()
+        self.tree_search.setPlaceholderText("搜索设备、通道、编号、备注或 IP")
+        self.tree_search.setClearButtonEnabled(True)
+        self.tree_search.setToolTip("Ctrl+F 搜索，可输入通道编号、设备 IP 或收藏组名称")
+        side_layout.addWidget(self.tree_search)
+        self._show_hidden = set()
         self.device_tree = ChannelTree()
         self.device_tree.setHeaderLabels(["设备 / 通道", "状态"])
         header = self.device_tree.header()
@@ -166,6 +175,8 @@ class MainWindow(QMainWindow):
         self.device_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
         self.device_tree.currentItemChanged.connect(self._on_tree_selection_changed)
         side_layout.addWidget(self.device_tree, 1)
+        self.tree_search.textChanged.connect(self._filter_tree)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
 
         self.hint_lbl = QLabel("双击通道查看，双击视频放大或还原。右键通道可定位、回放或添加到收藏组。")
         self.hint_lbl.setProperty("muted", True)
@@ -237,13 +248,15 @@ class MainWindow(QMainWindow):
         lt_layout.addWidget(self.prev_page_btn)
         lt_layout.addWidget(self.next_page_btn)
         self.fullscreen_btn = QPushButton(icon("fullscreen"), "全屏")
-        self.fullscreen_btn.setToolTip("F11 全屏，Esc 返回")
+        self.fullscreen_btn.setToolTip("F11 全屏，Esc 返回。多画面全屏下滚轮翻页，中键开始或暂停轮巡。")
         self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
         lt_layout.addWidget(self.fullscreen_btn)
 
         live_layout.addWidget(live_toolbar)
 
         self.video_grid = VideoGridWidget(self.sdk, Path(self.config.capture_dir), self, grid_size=self.config.default_grid)
+        self.patrol = Patrol(self, lt_layout)
+        self._rotation = self.patrol.timer
         self.video_grid.view_action.connect(self.views.edit)
         self.video_grid.favorite_menu.connect(self.views.favorite_menu)
         self.video_grid.configure_streams(self.config, self.device_manager)
@@ -341,11 +354,41 @@ class MainWindow(QMainWindow):
     def _update_paging(self) -> None:
         # The device tree can also navigate directly to another page.
         if self._preview_page != self.video_grid.current_page:
+            if self._rotation.isActive():
+                self._rotation.start()
             self._preview_page = self.video_grid.current_page
             self._restore_stream_mode()
         has_pages = self.video_grid.total_pages() > 1
         self.prev_page_btn.setEnabled(has_pages)
         self.next_page_btn.setEnabled(has_pages)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if (kind in (QEvent.Type.Wheel, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+                and isinstance(watched, QWidget) and self.isFullScreen()
+                and self.workspace_stack.currentIndex() == 0 and not self.video_grid.is_zoomed
+                and (watched is self.video_grid or self.video_grid.isAncestorOf(watched))
+                and (self.video_grid.total_pages() > 1 or (kind != QEvent.Type.Wheel and self.patrol.mode))
+                and not QApplication.activePopupWidget()
+                and not QApplication.activeModalWidget()):
+            if kind == QEvent.Type.Wheel:
+                self._wheel_delta += event.angleDelta().y()
+                if abs(self._wheel_delta) >= 120:
+                    if self._wheel_delta > 0:
+                        self.video_grid.prev_page()
+                    else:
+                        self.video_grid.next_page()
+                    self._wheel_delta = 0
+                    if self._rotation.isActive():
+                        self._rotation.start()
+                event.accept()
+                return True
+            if event.button() == Qt.MouseButton.MiddleButton:
+                if kind == QEvent.Type.MouseButtonPress:
+                    self.patrol.toggle()
+                    QToolTip.showText(QCursor.pos(), f"每 {self.config.patrol_seconds} 秒轮巡" if self._rotation.isActive() else "已暂停轮巡", self)
+                return True
+        return super().eventFilter(watched, event)
 
     def _toggle_fullscreen(self) -> None:
         fullscreen = not self.isFullScreen()
@@ -367,8 +410,12 @@ class MainWindow(QMainWindow):
             self.centralWidget().layout().activate()
             self.layout().activate()
             self.showFullScreen()
+            QApplication.instance().installEventFilter(self)
             self._fullscreen_toolbar_timer.start()
         else:
+            QApplication.instance().removeEventFilter(self)
+            self.patrol.stop()
+            self._wheel_delta = 0
             self._fullscreen_toolbar_timer.stop()
 
     def _update_fullscreen_toolbar(self) -> None:
@@ -413,6 +460,8 @@ class MainWindow(QMainWindow):
             # Device sessions keep changing while live preview is showing; refresh the
             # playback model on entry instead of on every live tree rebuild.
             self.playback_panel.refresh_devices(self.config.devices)
+        if index != 0:
+            self.patrol.stop()
         self.workspace_stack.setCurrentIndex(index)
         if self.isFullScreen():
             self.live_toolbar.hide()
@@ -450,7 +499,7 @@ class MainWindow(QMainWindow):
         if not self.config.sync_channel_tree or self.workspace_stack.currentIndex() != 0:
             return
         item = self._channel_items.get((device_id, channel_no))
-        if item is None:
+        if item is None or item.isHidden() or self.tree_search.text().strip():
             return
         with QSignalBlocker(self.device_tree):
             device = item.parent()
@@ -493,11 +542,24 @@ class MainWindow(QMainWindow):
 
     def _commit_settings(self, **changes) -> bool:
         candidate = replace(self.config, **changes)
+        if {"views", "favorites", "devices"} & changes.keys():
+            available = {"device:" + d.id for d in candidate.devices} | {"group:favorites"}
+            available.update("group:" + g.id for g in (*candidate.views, *candidate.favorites))
+            route = tuple(k for k in candidate.patrol_targets if k in available)
+            if route != candidate.patrol_targets:
+                candidate.patrol_targets = changes["patrol_targets"] = route
         try:
             self.store.save(candidate)
         except OSError as exc:
             QMessageBox.warning(self, "保存配置失败", str(exc))
             return False
+        if "patrol_targets" in changes:
+            self.patrol.stop()
+        if {"viewers", "account_mode"} & changes.keys():
+            before = {u.id: u for u in self.config.viewers}
+            after = {u.id: u for u in candidate.viewers}
+            affected = [uid for uid in before.keys() | after.keys() if before.get(uid) != after.get(uid)]
+            self._append_log("INFO", f"管理员保存账号授权 · 独立登录={candidate.account_mode} · 变更账号 ID={affected}")
         for name, value in changes.items():
             setattr(self.config, name, value)
         if "devices" in changes:
@@ -512,10 +574,20 @@ class MainWindow(QMainWindow):
             if self.views.current in self.config.views or not self.views.current.id:
                 self.views.dirty = True
                 self.views.refresh_combo()
-        elif self._commit_settings(**({"default_layout": size.id} if isinstance(size, Layout)
-                                     else {"grid_size": size, "default_layout": ""})):
+        else:
             self.video_grid.set_grid_size(size)
         self._update_grid_choice()
+
+    def _save_default_grid(self):
+        if not self._require_manage_password():
+            return
+        size = self.video_grid.grid_choice
+        if isinstance(size, Layout) and size not in self.config.layouts:
+            QMessageBox.information(self, "默认分屏", "请先将当前布局另存为自定义布局。")
+            return
+        if self._commit_settings(**({"default_layout": size.id} if isinstance(size, Layout)
+                                    else {"grid_size": size, "default_layout": ""})):
+            self._append_log("INFO", "已将当前分屏设为默认")
 
     def _on_toggle_preview_stream(self) -> None:
         self._set_stream_mode(1 if self.video_grid.default_stream == 0 else 0)
@@ -529,9 +601,74 @@ class MainWindow(QMainWindow):
         self._set_stream_mode(item.stream_type if item and item.stream_type != -1 else self.config.stream_type)
 
     def _stop_live_preview(self) -> None:
+        self.patrol.stop()
         self._pending_location = None
         self.video_grid.stop_all()
         self._restore_stream_mode()
+
+    def _focus_search(self):
+        if self.side_panel.isVisible():
+            self.tree_search.setFocus()
+            self.tree_search.selectAll()
+
+    def _filter_tree(self):
+        query = self.tree_search.text().strip().casefold()
+        tree = self.device_tree
+        role = Qt.ItemDataRole.UserRole
+        devices = {d.id: d for d in self.config.devices}
+        matches = set()
+        number = query.removeprefix("通道").strip()
+        numeric = number.isdecimal() and len(number) <= 9
+
+        def visit(node, inherited=False):
+            meta = node.data(0, role)
+            fields = [node.text(0)]
+            if meta[0] in ("device", "channel", "saved"):
+                dev = devices.get(meta[1])
+                if dev:
+                    fields.extend((dev.host, dev.display_name))
+                fields.append(node.data(0, role + 1) or "")
+            if numeric:
+                matched = False
+                if meta[0] in ("channel", "saved"):
+                    source = self._channel_items.get((meta[1], meta[2]))
+                    index = source.data(0, role + 2) if source else None
+                    matched = int(number) in (index, meta[2])
+            else:
+                matched = inherited or any(query in field.casefold() for field in fields)
+            visible = matched
+            for i in range(node.childCount()):
+                if visit(node.child(i), matched):
+                    visible = True
+            node.setHidden(not visible)
+            if visible and query:
+                if node.childCount():
+                    node.setExpanded(True)
+                if meta[0] in ("channel", "saved"):
+                    matches.add(tuple(meta[1:3]))
+            return visible
+
+        with QSignalBlocker(tree):
+            for i in range(tree.topLevelItemCount()):
+                visit(tree.topLevelItem(i))
+            if not query:
+                self.tree_state.restore(tree.currentItem())
+            tree.headerItem().setText(0, f"匹配 {len(matches)} 路" if query else "设备 / 通道")
+
+    def _set_hidden_channels(self, dev, numbers):
+        if not self._require_manage_password():
+            return
+        hidden = tuple(sorted(numbers))
+        old = set(dev.hidden_channels)
+        devices = [replace(d, hidden_channels=hidden) if d.id == dev.id else d for d in self.config.devices]
+        if not self._commit_settings(devices=devices):
+            return
+        dev.hidden_channels = hidden
+        if not hidden or set(hidden) - old:
+            self._show_hidden.discard(dev.id)
+        self._rebuild_device_tree()
+        if self._auto_preview and not self.views.current and self._active_device_id == dev.id:
+            self._refresh_preview()
 
     def _rebuild_device_tree(self) -> None:
         self._tree_refresh.stop()
@@ -591,6 +728,9 @@ class MainWindow(QMainWindow):
                 keep_selected = dev_item
 
             for ch in dev.ordered_channels(sess.channels):
+                hidden = ch.channel_no in dev.hidden_channels
+                if hidden and dev.id not in self._show_hidden:
+                    continue
                 channel_online = sess.status == "online" and ch.online
                 ch_status = "状态未知" if channel_online and not ch.status_known else ("在线" if channel_online else "离线")
                 label = dev.channel_label(ch)
@@ -602,6 +742,11 @@ class MainWindow(QMainWindow):
                 else:
                     ch_item = QTreeWidgetItem([label, ch_status])
                     dev_item.addChild(ch_item)
+                if hidden:
+                    ch_item.setText(1, "已隐藏")
+                ch_item.setData(0, Qt.ItemDataRole.UserRole + 2, ch.display_index)
+                ch_item.setData(0, Qt.ItemDataRole.UserRole + 1,
+                                f"{ch.name} {label} 通道{ch.display_index} 通道 {ch.display_index} {ch.channel_no} {ch.ip_address}")
                 ch_item.setToolTip(0, f"{vendor} · {dev.host}:{dev.port} · 通道 {ch.display_index} · {label}")
                 ch_item.setData(0, Qt.ItemDataRole.UserRole, ("channel", dev.id, ch.channel_no, label))
                 ch_item.setForeground(1, QColor("#3fb950" if channel_online else "#6e7681"))
@@ -615,6 +760,8 @@ class MainWindow(QMainWindow):
         if self.workspace_stack.currentIndex() == 1:
             self.playback_panel.refresh_devices(self.config.devices)
         self.tree_state.restore(keep_selected)
+        if self.tree_search.text().strip():
+            self._filter_tree()
         current_device = self._find_device(self._active_device_id)
         current_text = f"当前设备 · {current_device.name}" if current_device else "未选择设备"
         if self.views.current:
@@ -669,13 +816,21 @@ class MainWindow(QMainWindow):
             return
         updated = replace(self.config)
         dialog = SecurityDialog(updated, self, store=self.store)
+        if section in ("layouts", "views", "favorites"):
+            dialog.setWindowTitle("画面管理")
+            dialog.tabs.hide()
+            dialog.picture_tabs.show()
         if section == "layouts":
-            dialog.tabs.setCurrentWidget(dialog.layout_page)
+            dialog.picture_tabs.setCurrentWidget(dialog.layout_page)
             current = self.video_grid.custom_layout
             if current in dialog.layout_page.items:
                 dialog.layout_page.list.setCurrentRow(dialog.layout_page.items.index(current))
-        elif section:
-            dialog.tabs.setCurrentWidget(dialog._lists[section].parentWidget())
+        elif section in ("views", "favorites"):
+            dialog.picture_tabs.setCurrentWidget(dialog._lists[section].parentWidget())
+        elif section == "wall":
+            dialog.tabs.setCurrentWidget(dialog.wall_page)
+        elif section == "tree":
+            dialog.tree_toggle.setChecked(True)
         if show_login:
             dialog.tabs.setCurrentWidget(dialog.admin_page)
         accepted = dialog.exec()
@@ -744,22 +899,7 @@ class MainWindow(QMainWindow):
             self._append_log("INFO", "配置管理已更新")
 
     def _on_wall_management(self) -> None:
-        if not self.config.manage_password and not self.config.wall_layouts:
-            QMessageBox.information(self, "大屏管理", "请先设置管理密码。启用大屏后，管理员使用此密码登录。")
-            self._on_security_settings(show_login=True)
-            if not self.config.manage_password:
-                return
-        elif self.config.manage_password:
-            if not self._require_manage_password():
-                return
-        elif not request_manage_password(self, self.config.open_password, using_open_password=True):
-            return
-        dialog = WallManagerDialog(self.config, self.store, self.device_manager, self)
-        dialog.exec()
-        dialog.deleteLater()
-        if self.config.wall_access_enabled:
-            self._admin_authenticated = True
-        self.switch_login_btn.setVisible(self.config.wall_access_enabled)
+        self._on_security_settings(section="wall")
 
     def _switch_login(self) -> None:
         self.switch_login = True
@@ -1091,31 +1231,13 @@ class MainWindow(QMainWindow):
         else:
             self._activate_device(device)
 
-    def _set_connect_all_on_start(self, enabled: bool) -> None:
-        if not enabled and self.config.startup_connect_mode() == "none":
-            return
-        updated = replace(self.config)
-        if not self._require_manage_password():
-            return
-        updated.set_startup_connect_mode("all" if enabled else "first")
-        try:
-            self.store.save(updated)
-        except OSError as exc:
-            QMessageBox.warning(self, "保存启动设置失败", str(exc))
-            return
-        self.config.startup_view = updated.startup_view
-        self.config.connect_all_on_start = updated.connect_all_on_start
-        self.config.auto_connect_on_start = updated.auto_connect_on_start
-        message = "下次启动时登录所有已启用设备" if enabled else "下次启动时仅连接首台启用设备"
-        self._append_log("INFO", message)
-
     def _connect_on_start(self) -> None:
         if self._closing or not self._auto_preview or self.workspace_stack.currentIndex() != 0:
             return
         mode = self.config.startup_connect_mode()
         item = self.config.collection(self.config.last_view if mode == "last" else mode)
         if item:
-            self.views.open(item)
+            self.views.open(item, remember=False)
             return
         if mode == "none":
             return
@@ -1135,6 +1257,7 @@ class MainWindow(QMainWindow):
             return
         if not self.views.can_leave():
             return
+        self.patrol.stop()
         self.views.leave()
         changed = self._active_device_id != device.id
         self._active_device_id = device.id
@@ -1176,7 +1299,7 @@ class MainWindow(QMainWindow):
         user_id = sess.user_id if sess.status == "online" else -1
         return [
             (dev.id, dev.name, user_id if ch.online else -1, ch.channel_no, dev.channel_label(ch))
-            for ch in dev.ordered_channels(sess.channels)
+            for ch in dev.ordered_channels(sess.channels) if ch.channel_no not in dev.hidden_channels
         ]
 
     def _refresh_preview(self, *, reset_page: bool = False) -> None:
@@ -1296,10 +1419,8 @@ class MainWindow(QMainWindow):
             menu.addAction(icon("disconnect"), "断开全部设备", self._on_disconnect_all)
             menu.addSeparator()
             menu.addAction(icon("ordered-list"), "录像机排序…", self._on_order_devices)
-            startup_action = menu.addAction("启动时登录所有已启用设备")
-            startup_action.setCheckable(True)
-            startup_action.setChecked(self.config.connect_all_on_start)
-            startup_action.triggered.connect(self._set_connect_all_on_start)
+            menu.addAction("启动与预览设置…", self._on_security_settings)
+            menu.addAction("设备列表显示…", lambda: self._on_security_settings(section="tree"))
             menu.addAction(icon("lock"), "配置管理", self._on_security_settings)
             menu.exec(self.device_tree.viewport().mapToGlobal(pos))
             return
@@ -1336,6 +1457,9 @@ class MainWindow(QMainWindow):
             self.views.navigation_menu(menu, WallChannel(dev_id, ch_no, ch_name))
             act_pb = menu.addAction(icon("play-circle"), "录像回放与导出")
             self.views.favorite_menu(menu, WallChannel(dev_id, ch_no, ch_name))
+            hidden = ch_no in dev.hidden_channels
+            act_hide = menu.addAction("恢复显示此通道" if hidden else "从本机实时列表隐藏（不改变权限）")
+            act_hide.setToolTip("仅影响本机设备树和普通分页预览，收藏、方案、回放和大屏保留")
             act_remark = menu.addAction(icon("edit"), "编辑通道备注")
             act_motion = None
             if dev.vendor == "hikvision":
@@ -1354,6 +1478,8 @@ class MainWindow(QMainWindow):
                 self._open_ptz(dev_id, ch_no)
             elif act_motion is not None and chosen == act_motion:
                 self._open_channel_motion(dev, ch_no, ch_name)
+            elif chosen == act_hide:
+                self._set_hidden_channels(dev, set(dev.hidden_channels) ^ {ch_no})
             elif chosen == act_remark:
                 if not self._require_manage_password():
                     return
@@ -1386,6 +1512,14 @@ class MainWindow(QMainWindow):
         act_pb = menu.addAction(icon("play-circle"), "录像回放")
         act_pb.setEnabled(dev.enabled)
         act_web = menu.addAction(icon("link"), "打开网页管理")
+        scan = menu.addAction("重新扫描通道")
+        scan.setEnabled(sess.status == "online")
+        show_hidden = menu.addAction(f"显示隐藏通道（{len(dev.hidden_channels)}）")
+        show_hidden.setCheckable(True)
+        show_hidden.setChecked(dev_id in self._show_hidden)
+        show_hidden.setEnabled(bool(dev.hidden_channels))
+        restore = menu.addAction("恢复全部隐藏通道")
+        restore.setEnabled(bool(dev.hidden_channels))
         act_sync_time = menu.addAction(icon("reload"), "同步时间…")
         act_sync_time.setEnabled(sess.status == "online")
         act_disconnect = menu.addAction(icon("disconnect"), "断开此设备")
@@ -1413,9 +1547,19 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(self, "无法打开网页管理", "请在“编辑设备”中检查设备地址或网页管理地址。")
                 elif not QDesktopServices.openUrl(url):
                     QMessageBox.warning(self, "无法打开网页管理", "请检查 Windows 的默认浏览器设置。")
+            elif chosen == scan:
+                self.device_manager.refresh_connections({dev_id})
+                self.statusBar().showMessage("正在后台重新扫描通道", 3000)
+            elif chosen == show_hidden:
+                self._show_hidden.symmetric_difference_update({dev_id})
+                self._rebuild_device_tree()
+            elif chosen == restore:
+                self._set_hidden_channels(dev, set())
             elif chosen == act_sync_time:
                 self._open_device_time(dev)
             elif chosen == act_disconnect:
+                if self.patrol.mode == "route":
+                    self.patrol.stop()
                 if self._playback_panel is not None:
                     self._playback_panel.stop_by_user(dev_id)
                 if dev_id == self._active_device_id:
@@ -1436,6 +1580,7 @@ class MainWindow(QMainWindow):
         return dispatch
 
     def _hide_to_tray(self) -> None:
+        self.patrol.stop()
         if self._tray_icon is None:
             tray = QSystemTrayIcon(self.windowIcon(), self)
             tray.setToolTip(self.windowTitle())
@@ -1469,12 +1614,18 @@ class MainWindow(QMainWindow):
     def _ask_close_action(self) -> str:
         prompt = QMessageBox(self)
         prompt.setWindowTitle("关闭 QuickReplay")
-        prompt.setText("关闭主窗口后，如何处理程序？")
-        prompt.setInformativeText("最小化到托盘可继续监控和下载。退出程序将中止未完成的下载。")
-        remember = QCheckBox("记住我的选择（可在配置管理 → 启动设置中修改）")
+        prompt.setObjectName("ClosePrompt")
+        pending = self._playback_panel is not None and self._playback_panel.exports.has_active_tasks()
+        prompt.setText("退出将中断下载，最小化可继续。" if pending else "最小化后可继续监控。")
+        remember = QCheckBox("记住我的选择")
+        remember.setToolTip("可在「配置管理 → 启动与预览」中修改")
         prompt.setCheckBox(remember)
-        tray = prompt.addButton("最小化到托盘", QMessageBox.ButtonRole.AcceptRole)
-        leave = prompt.addButton("退出程序", QMessageBox.ButtonRole.DestructiveRole)
+        tray = QPushButton("最小化到托盘", prompt)
+        tray.setProperty("accent", True)
+        leave = QPushButton("退出程序", prompt)
+        leave.setObjectName("ExitProgram")
+        prompt.addButton(tray, QMessageBox.ButtonRole.AcceptRole)
+        prompt.addButton(leave, QMessageBox.ButtonRole.DestructiveRole)
         cancel = prompt.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         prompt.setDefaultButton(tray)
         prompt.setEscapeButton(cancel)
@@ -1505,6 +1656,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._closing = True
+        QApplication.instance().removeEventFilter(self)
+        self.patrol.stop()
         self.tree_state.flush()
         self._tree_refresh.stop()
         if self._tray_icon is not None:

@@ -342,6 +342,15 @@ class DeviceSDK:
         get_activity = getattr(backend, "preview_last_data", None)
         return get_activity(native) if get_activity is not None else None
 
+    def set_motion_overlay(self, handle, visible):
+        lock = self._stream_lock(handle)
+        if lock is None:
+            return False
+        with lock:
+            backend, native = self._target(handle)
+            render = getattr(backend, "set_motion_overlay", None)
+            return render(native, visible) if render else True
+
     def set_preview_load(self, handle, reduced):
         lock = self._stream_lock(handle)
         if lock is None:
