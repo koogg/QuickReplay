@@ -1,0 +1,205 @@
+"""Offline validation of QuickReplay device lists. Never log source rows."""
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field
+from io import BytesIO, StringIO
+from ipaddress import ip_address
+from pathlib import Path
+import re
+from zipfile import ZipFile
+
+from app.config import DeviceConfig, VENDOR_PORTS
+
+HEADERS = ("设备名称", "设备品牌", "IP或域名", "服务端口", "用户名", "密码", "分组", "列表类型", "启用", "网页管理地址", "备注")
+SHEET = "设备清单"
+LIMIT = 1000
+MAX_BYTES = 5 * 1024 * 1024
+VENDORS = {"海康": "hikvision", "海康威视": "hikvision", "hikvision": "hikvision",
+           "大华": "dahua", "dahua": "dahua"}
+KINDS = {"": "auto", "自动识别": "auto", "自动": "auto", "录像机": "recorder",
+         "摄像头": "camera", "单通道摄像头": "camera", "nvr": "recorder", "ipc": "camera"}
+ENABLED = {"": True, "是": True, "启用": True, "1": True, "true": True,
+           "否": False, "禁用": False, "0": False, "false": False}
+
+
+class ImportFormatError(ValueError):
+    """A safe, user-facing error that does not include any file data."""
+
+
+@dataclass
+class ImportRow:
+    number: int
+    device: DeviceConfig | None = field(default=None, repr=False)
+    error: str = ""
+    duplicate: str = ""
+
+
+def template_bytes() -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    book = Workbook()
+    data = book.active
+    data.title = SHEET
+    guide = book.create_sheet("填写说明")
+    for sheet in (data, guide):
+        sheet.append(HEADERS)
+        sheet.freeze_panes = "C2"
+        sheet.sheet_view.showGridLines = False
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.sheet_properties.tabColor = "12675F"
+        sheet.row_dimensions[1].height = 30
+        for cell, width in zip(sheet[1], (23, 16, 27, 14, 16, 20, 18, 17, 10, 36, 30)):
+            dim = sheet.column_dimensions[cell.column_letter]
+            dim.width = width
+            dim.number_format = "@"
+            cell.font = Font(name="微软雅黑", color="FFFFFF", bold=True)
+            cell.fill = PatternFill("solid", fgColor="12675F" if cell.column in (2, 3) else "1B3553")
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+    data.sheet_view.showGridLines = True
+    for column, choices in (("B", "海康威视,大华"), ("H", "自动识别,录像机,摄像头"), ("I", "是,否")):
+        rule = DataValidation(type="list", formula1=f'"{choices}"', allow_blank=True, showErrorMessage=True)
+        rule.error = "请选择下拉列表中的值。"
+        data.add_data_validation(rule)
+        rule.add(f"{column}2:{column}{LIMIT + 1}")
+    guide.append(["示例 · 仓库录像机", "海康威视", "192.0.2.10", "8000", "admin", "", "仓库", "录像机", "是", "", "使用导入窗口的统一密码"])
+    guide.append(["示例 · 大门", "大华", "192.0.2.11", "37777", "admin", "", "门岗", "摄像头", "否", "https://192.0.2.11", "暂不启用"])
+    for i, line in enumerate((
+        "QuickReplay   /   设备导入填写说明",
+        "只读取「设备清单」工作表，从第 2 行开始，每行一台。保留表头，单次最多 1000 台。此页示例不会导入。",
+        "绿色表头必填。品牌选海康威视或大华，地址填 IP 或域名，不带协议和端口。服务端口留空时分别使用 8000、37777。",
+        "用户名默认 admin。建议将密码列留空，在导入时统一填写。单行填写的密码优先，保留前后空格。请勿使用公式。",
+        "分组留空使用导入时选中的分组，新分组自动创建。列表类型默认自动识别，启用默认是。设备名称留空时自动生成。",
+        "网页管理地址可留空，或填写完整的 HTTP/HTTPS 地址，不含账号密码。同品牌、地址和服务端口的设备只保留第一条。",
+        "表格中的密码以明文保存，请妥善保管。导入只新增设备，不覆盖已有设备，不会立即批量连接。",
+    ), 5):
+        guide.merge_cells(start_row=i, start_column=1, end_row=i, end_column=11)
+        cell = guide.cell(i, 1, line)
+        cell.font = Font(name="微软雅黑", size=13 if i == 5 else 11, bold=i == 5, color="12675F" if i == 5 else "1B3553")
+        cell.fill = PatternFill("solid", fgColor="E6F4F1" if i == 5 else "F3F6FA")
+        cell.alignment = Alignment(indent=1, vertical="center")
+        guide.row_dimensions[i].height = 32
+    stream = BytesIO()
+    book.save(stream)
+    return stream.getvalue()
+
+
+def _excel_rows(content):
+    from openpyxl import DEFUSEDXML, load_workbook
+
+    if not DEFUSEDXML:
+        raise ImportError("defusedxml")
+
+    with ZipFile(BytesIO(content)) as archive:
+        if len(archive.filelist) > 500 or sum(f.file_size for f in archive.filelist) > 24 * 1024 * 1024:
+            raise ImportFormatError("Excel 文件解压后过大，请用空白模板重新填写。")
+    book = load_workbook(BytesIO(content), read_only=True, keep_links=False, data_only=False)
+    try:
+        if SHEET not in book.sheetnames:
+            raise ImportFormatError("找不到「设备清单」工作表，请使用导入模板。")
+        sheet = book[SHEET]
+        sheet.reset_dimensions()
+        for row in sheet.iter_rows():
+            if any(c.data_type in ("f", "e") for c in row):
+                yield None
+            else:
+                yield [str(c.value) if c.value is not None else "" for c in row]
+    finally:
+        book.close()
+
+
+def _valid_host(host):
+    try:
+        ip_address(host)
+        return "%" not in host
+    except ValueError:
+        if not host or len(host) > 253 or re.fullmatch(r"[\d.]+", host):
+            return False
+        try:
+            domain = host.encode("idna").decode()
+        except UnicodeError:
+            return False
+        return all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                   for part in domain.split("."))
+
+
+def _device(values, group, common_password):
+    from app.ui.device_dialog import device_management_url
+
+    name, brand, host, port, user, _, folder, kind, enabled, url, note = (v.strip() for v in values)
+    vendor = VENDORS.get(brand.lower())
+    if not vendor:
+        raise ImportFormatError("品牌请选择海康威视或大华")
+    if not _valid_host(host):
+        raise ImportFormatError("请填写正确的 IP 或域名，不含协议、路径和端口")
+    if port and (not re.fullmatch("[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
+        raise ImportFormatError("服务端口应为 1 至 65535 的整数")
+    password = values[5] or common_password
+    if kind.lower() not in KINDS:
+        raise ImportFormatError("列表类型请选择自动识别、录像机或摄像头")
+    if enabled.lower() not in ENABLED:
+        raise ImportFormatError("启用请选择是或否")
+    if url and device_management_url("", url).isEmpty():
+        raise ImportFormatError("网页管理地址应为不含账号密码的 HTTP 或 HTTPS 地址")
+    device = DeviceConfig(name=name, vendor=vendor, host=host, port=int(port) if port else VENDOR_PORTS[vendor],
+                          username=user or "admin", password=password, group=folder or group,
+                          device_kind=KINDS[kind.lower()], enabled=ENABLED[enabled.lower()], web_url=url, remark=note)
+    if not name:
+        device.name = device.display_name
+    return device
+
+
+def _validate(rows, existing, group, common_password):
+    header = next(rows, None)
+    if not header or tuple(s.strip() for s in header[:len(HEADERS)]) != HEADERS or any(header[len(HEADERS):]):
+        raise ImportFormatError("表头与模板不符，请保留模板第一行及列顺序。")
+    known = {d.endpoint: "已存在" for d in existing}
+    results = []
+    for number, row in enumerate(rows, 2):
+        if number > LIMIT + 1:
+            raise ImportFormatError(f"单次最多导入 {LIMIT} 行，请分批导入。")
+        if row is None:
+            results.append(ImportRow(number, error="存在公式或错误值，请改为文本"))
+            continue
+        if not any(value.strip() for value in row):
+            continue
+        if any(row[len(HEADERS):]) or any("\x00" in x or len(x) > 2048 for x in row):
+            results.append(ImportRow(number, error="多余列、无效字符或字段过长"))
+            continue
+        try:
+            dev = _device((row + [""] * len(HEADERS))[:len(HEADERS)], group, common_password)
+        except ImportFormatError as exc:
+            results.append(ImportRow(number, error=str(exc)))
+            continue
+        duplicate = known.get(dev.endpoint, "")
+        if not duplicate and not dev.password:
+            results.append(ImportRow(number, error="请填写单行密码或统一密码"))
+            continue
+        if not duplicate:
+            known[dev.endpoint] = f"与第 {number} 行重复"
+        results.append(ImportRow(number, dev, duplicate=duplicate))
+    if not results:
+        raise ImportFormatError("设备清单为空，请从第 2 行开始填写。")
+    return results
+
+
+def read_devices(path: Path, existing, group: str, common_password: str = ""):
+    with path.open("rb") as source:
+        content = source.read(MAX_BYTES + 1)
+    if len(content) > MAX_BYTES:
+        raise ImportFormatError("导入文件不能超过 5 MB。")
+    if path.suffix.lower() == ".csv":
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = content.decode("gb18030")
+        return _validate(csv.reader(StringIO(text, newline=""), strict=True), existing, group, common_password)
+    if path.suffix.lower() != ".xlsx":
+        raise ImportFormatError("请选择 .xlsx 或 .csv 文件。")
+    rows = _excel_rows(content)
+    try:
+        return _validate(rows, existing, group, common_password)
+    finally:
+        rows.close()

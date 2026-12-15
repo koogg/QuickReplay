@@ -68,6 +68,8 @@ class WallWindow(QMainWindow):
         self.grid = VideoGridWidget(sdk, Path(config.capture_dir), self,
                                     authorize_preview=self._can_preview, grid_size=wall.layout or wall.page_size)
         root.addWidget(self.grid, 1)
+        if callable(getattr(sdk, "log_preview", None)):
+            self.grid.log_emitted.connect(sdk.log_preview)
         self.grid.configure_streams(config, self.device_manager)
         self.device_manager.stream_info.connect(self.grid.accept_stream_info)
         if self._borrowed:

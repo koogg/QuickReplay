@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from app.preview_errors import PreviewErrors
 from app.preview_activity import PreviewActivity, PreviewMonitor
 
 # Type aliases matching Win64 HCNetSDK.h
@@ -758,6 +759,9 @@ class HikSDK:
         self._player_sound: tuple[int, int] | None = None
         self._lock = threading.Lock()
         self._monitor = PreviewMonitor()
+        self._login_hosts = {}
+        self._preview_errors = PreviewErrors()
+        self._warm_modules = []
         self._frame_counter = None
         callback_type = ctypes.WINFUNCTYPE(None, LONG, DWORD, ctypes.c_void_p, DWORD, ctypes.c_void_p)
         self._preview_callback = callback_type(self._on_preview_data)
@@ -826,6 +830,7 @@ class HikSDK:
                 finally:
                     self._initialized = False
                     self._dll = self._decoder = self._throw_b = self._player = self._player_sound = None
+                    self._warm_modules.clear()
                     self._dll_dirs.close()
                     self._frame_counter = None
                     self._monitor.streams.clear()
@@ -998,6 +1003,12 @@ class HikSDK:
         assert self._dll is not None
         return self._dll
 
+    def warm_preview(self):
+        self.init()
+        # Load only the two local preview modules. No login, decoder port or live stream.
+        for relative in ("PlayCtrl.dll", "HCNetSDKCom/HCPreview.dll"):
+            self._warm_modules.append(ctypes.WinDLL(str(self.sdk_lib_dir / relative)))
+
     def get_last_error(self) -> int:
         if self._dll is None:
             return -1
@@ -1028,6 +1039,7 @@ class HikSDK:
             err = int(dll.NET_DVR_GetLastError())
             raise HikSDKError(f"登录 {host}:{port} 失败", err)
 
+        self._login_hosts[user_id] = host.strip().lower()
         v30 = dev_info.struDeviceV30
         serial = _decode_bytes(bytes(v30.sSerialNumber))
         analog_num = int(v30.byChanNum)
@@ -1058,6 +1070,7 @@ class HikSDK:
         owned = self._monitor.owned(user_id)
         if not self._dll.NET_DVR_Logout(int(user_id)):
             raise HikSDKError("注销设备失败", int(self._dll.NET_DVR_GetLastError()))
+        self._login_hosts.pop(user_id, None)
         for stream, state in owned:
             self._monitor.release(stream, state)
 
@@ -1471,6 +1484,13 @@ class HikSDK:
         if data_type == 2 and size:  # NET_DVR_STREAMDATA, including video-only payloads
             self._monitor.data(handle, _user)
 
+    def poll_preview_errors(self):
+        self._preview_errors.poll(self.log_dir, self._monitor.streams)
+
+    def preview_error(self, handle):
+        state = self._monitor.streams.get(handle)
+        return state.failure if state else 0
+
     def preview_last_data(self, handle: int) -> float | None:
         return self._monitor.last_data(handle)
 
@@ -1491,7 +1511,9 @@ class HikSDK:
         info.bBlocked = 0  # Non-blocking pull for smooth multi-view
         info.dwDisplayBufNum = self.preview_buffer or 1
 
-        state = PreviewActivity(user_id)
+        host = self._login_hosts.get(user_id)
+        state = PreviewActivity(user_id, endpoint=(host, channel_no) if host else None,
+                                started=time.time(), sub=stream_type == 1)
         handle = int(dll.NET_DVR_RealPlay_V40(int(user_id), ctypes.byref(info), self._preview_callback, state.token))
         if handle < 0:
             err = int(dll.NET_DVR_GetLastError())

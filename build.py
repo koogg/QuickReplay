@@ -22,6 +22,8 @@ BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 APP_DIR = DIST / "QuickReplay"
 DEPENDENCIES = {
+    "openpyxl": "openpyxl==3.1.5",
+    "defusedxml": "defusedxml==0.7.1",
     "PyInstaller": "PyInstaller==6.22.0",
     "PySide6": "PySide6==6.12.1",
     "imageio_ffmpeg": "imageio-ffmpeg==0.8.2",

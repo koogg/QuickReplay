@@ -33,6 +33,14 @@ def data_directory() -> Path:
 
 
 def check_runtime(dahua: DahuaSDK, log: Callable[[str], None]) -> None:
+    from app.device_import import HEADERS, _excel_rows, template_bytes
+
+    log("正在检查设备导入模板")
+    try:
+        if list(_excel_rows(template_bytes())) != [list(HEADERS)]:
+            raise ValueError("模板表头不匹配")
+    except Exception as exc:
+        raise RuntimeError("Excel 设备导入组件自检失败") from exc
     log("正在初始化大华 SDK")
     dahua.init()
     log("正在加载程序图标")
@@ -175,6 +183,7 @@ def run_client(
             if instance is not None:
                 instance.window = win
             win.show()
+            devices.warm_preview(config.devices)
             exit_code = app.exec()
             switch_login = win.switch_login
             if instance is not None:

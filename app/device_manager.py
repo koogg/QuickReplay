@@ -278,6 +278,9 @@ class DeviceManager(QObject):
         if not result.serial_number or result.serial_number != sess.serial_number:
             sess._named_channels.clear()
         sess.serial_number = result.serial_number
+        memory = getattr(self.sdk, "stream_memory", None)
+        if memory is not None:
+            memory.bind(sess.device_id, sess.serial_number)
         online = sum(channel.online for channel in result.channels)
         watch.status_fallback = self._assume_channels_online(result.channels)
         if watch.status_fallback:

@@ -3,6 +3,9 @@ from contextlib import ExitStack
 from dataclasses import replace
 from itertools import count
 from threading import Event, Lock
+from time import monotonic
+
+from app.preview_budget import PreviewBudget
 
 
 class DeviceSDK:
@@ -13,6 +16,7 @@ class DeviceSDK:
     STREAM_LANES = 4
 
     def __init__(self, hikvision, dahua, *, log=None):
+        self.preview_budget = PreviewBudget()
         self._backends = {"hikvision": hikvision, "dahua": dahua}
         self._handles = {}
         self._session_locks = {}
@@ -23,8 +27,35 @@ class DeviceSDK:
         self._decoder_running = False
         self._decoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="decoder")
         self._shutdown = Event()
+        self._warm_future = None
         self._ids = count(1)
         self._lock = Lock()
+
+    def log_preview(self, level, message):
+        if self._log:
+            self._log(level, message)
+
+    def warm_preview(self, devices):
+        if not any(d.enabled and d.vendor == "hikvision" for d in devices):
+            return
+        warm = getattr(self._backends["hikvision"], "warm_preview", None)
+        if not callable(warm):
+            return
+
+        def run():
+            started = monotonic()
+            try:
+                warm()
+            except Exception as exc:
+                if self._log:
+                    self._log("WARN", f"海康预览预热失败，使用正常启动流程 · {exc}")
+            else:
+                if self._log:
+                    self._log("INFO", f"海康预览组件预热完成 {(monotonic()-started)*1000:.0f} ms")
+
+        with self._lock:
+            if self._warm_future is None and not self._shutdown.is_set():
+                self._warm_future = self._decoder_pool.submit(run)
 
     def configure_video(self, preview_buffer: int, hardware_decode: bool) -> None:
         with self._lock:
@@ -284,6 +315,17 @@ class DeviceSDK:
             backend, native = self._target(handle)
             query = getattr(backend, "preview_frames", None)
             return query(native) if query else None
+
+    def poll_preview_errors(self):
+        poll = getattr(self._backends["hikvision"], "poll_preview_errors", None)
+        if poll:
+            poll()
+
+    def preview_error(self, handle):
+        with self._lock:
+            target = self._handles.get(handle)
+        query = getattr(target[0], "preview_error", None) if target else None
+        return query(target[1]) if query else 0
 
     def preview_recovering(self, handle):
         with self._lock:

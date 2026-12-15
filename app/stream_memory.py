@@ -17,13 +17,15 @@ class StreamMemory:
     MONTH = 30 * DAY
     # Retain expired hints for the next independent trial. The original three
     # mode names keep existing encrypted cache files readable.
-    TTL = {"trial": DAY, "main": WEEK, "confirmed": MONTH, "sub": MONTH}
+    TTL = {"trial": DAY, "main": WEEK, "confirmed": MONTH, "missing": MONTH, "sub": MONTH}
 
     def __init__(self, path: Path | None = None, log=None):
         self.path = path
         self.log = log
         self.entries = {}
         self.devices = {}
+        self.identities = {}
+        self.bound = {}
         self.enabled = True
         self._writer = None
         self._future = None
@@ -47,14 +49,47 @@ class StreamMemory:
     def configure(self, cfg, *, edited=False):
         devices = {d.id: sha256(repr((d.id, d.endpoint, d.username)).encode()).hexdigest()
                    for d in cfg.devices}
-        removed = {key for dev, key in self.devices.items() if devices.get(dev) != key}
-        self.devices = devices
+        # Retain only serial-verified fingerprints across deletion/reimport.
+        removed = {key for dev, key in self.devices.items() if devices.get(dev) != key and dev not in self.bound}
+        self.bound = {dev: key for dev, key in self.bound.items()
+                      if dev in devices and self.identities.get(dev) == devices[dev]}
+        self.identities = devices
+        self.devices = devices | self.bound
+        self.endpoints = {d.id: (d.endpoint, d.username) for d in cfg.devices}
         if edited and removed:
             self.entries = {k: v for k, v in self.entries.items() if k.partition(":")[0] not in removed}
             self._changed()
         if self.enabled and not cfg.remember_streams:
             self.clear()
         self.enabled = cfg.remember_streams
+
+    def bind(self, device, serial):
+        if device not in self.identities:
+            return
+        if serial and serial.strip(" 0-") and serial.lower() not in ("unknown", "未知"):
+            key = sha256(repr((self.endpoints[device], serial)).encode()).hexdigest()
+            self.bound[device] = key
+            self.devices[device] = key
+        else:
+            self.bound.pop(device, None)
+            self.devices[device] = self.identities[device]
+
+    def main_preferred(self, device, channel, *, infer=True):
+        direct = self.preferred(device, channel)
+        if direct is not None or not self.enabled or not infer:
+            return direct == 0
+        # Only hard rejections from distinct channels justify a short recorder hint.
+        prefix = self._key(device, "")
+        now = time()
+        count = 0
+        for key, (mode, stamp) in self.entries.items():
+            if not key.startswith(prefix) or not 0 <= now - stamp < self.MONTH:
+                continue
+            if mode == "sub":
+                return False
+            if mode == "missing" and now - stamp < self.DAY:
+                count += 1
+        return count >= 4
 
     def forget_device(self, device):
         prefix = self.devices.get(device, device) + ":"
@@ -77,7 +112,7 @@ class StreamMemory:
             return None
         return int(mode == "sub") if mode else None
 
-    def observe(self, device, channel, *, sub, explicit=False):
+    def observe(self, device, channel, *, sub, explicit=False, missing=False):
         if not self.enabled:
             return
         key = self._key(device, channel)
@@ -88,13 +123,13 @@ class StreamMemory:
             if old == "sub" and 0 <= age < self.DAY:
                 return
             mode = "sub"
-        elif explicit:
-            if old == "confirmed" and 0 <= age < self.MONTH:
+        elif missing or explicit:
+            mode = "missing" if missing else "confirmed"
+            if old in (mode, "missing") and 0 <= age < self.MONTH:
                 return
-            mode = "confirmed"
         else:
             # Simultaneous views of one channel count as one failed attempt.
-            if old in ("trial", "main", "confirmed") and 0 <= age < self.TTL[old]:
+            if old in ("trial", "main", "confirmed", "missing") and 0 <= age < self.TTL[old]:
                 return
             if not 0 <= age < self.MONTH:
                 old = ""

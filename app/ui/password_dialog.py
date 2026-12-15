@@ -323,7 +323,7 @@ class SecurityDialog(QDialog):
         self.substream_timeout = QDoubleSpinBox()
         self.substream_timeout.setDecimals(1)
         self.substream_timeout.setSingleStep(0.5)
-        self.substream_timeout.setToolTip("只限制子码流首次无数据的等待时间。已正常播放后断流，仍由 SDK 优先恢复。")
+        self.substream_timeout.setToolTip("子码流首次等待的基准值。多路同时起播缓慢时，低于 3 秒的设置可临时延长至最多 3 秒。")
         self.substream_timeout.setRange(1, 10)
         self.substream_timeout.setSuffix(" 秒")
         self.substream_timeout.setValue(config.substream_timeout)
@@ -371,7 +371,7 @@ class SecurityDialog(QDialog):
                              ("fast", "高性能（每屏 8 路，单台 4 路）")):
             self.preview_choice.addItem(label, value)
         self.preview_choice.setCurrentIndex(self.preview_choice.findData(config.preview_mode))
-        self.preview_choice.setToolTip("限制同一窗口内同时启动的预览数，不限制已播放的画面数量。")
+        self.preview_choice.setToolTip("每屏单独计数，单台录像机的名额由主窗口和大屏共享。收到数据或首帧后释放名额。")
         form.addRow("预览启动并发", self.preview_choice)
         self.buffer_choice = QComboBox()
         for frames, label in ((0, "默认（海康 1 帧，大华按 SDK 默认）"), (1, "低延迟（1 帧）"),

@@ -1700,6 +1700,185 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertIs(sdk._callbacks[key], new)
         self.assertEqual(sdk.playback_progress(7), 2)
 
+    def test_preview_warm_once_only_for_enabled_hik_devices(self):
+        backend = Mock()
+        sdk = DeviceSDK(backend, None)
+        self.addCleanup(sdk.cleanup)
+        dev = DeviceConfig(host="nvr.local")
+        sdk.warm_preview([replace(dev, enabled=False), replace(dev, vendor="dahua")])
+        self.assertIsNone(sdk._warm_future)
+        sdk.warm_preview([dev])
+        sdk.warm_preview([dev])
+        sdk._warm_future.result(timeout=2)
+        backend.warm_preview.assert_called_once_with()
+        backend.login.assert_not_called()
+
+    def test_page_stats_wall_login_refresh_snapshot_and_finish(self):
+        from types import SimpleNamespace
+        from app.preview_stats import PageStats
+        records = []
+        stats = PageStats("大屏", lambda level, message: records.append(message))
+        a, b = ("A", "A", 1, 33, "a"), ("B", "B", 2, 34, "b")
+        stats.begin(0, [a, ("B", "B", -1, 34, "b"), ("", "", -1, -1, "")], set(), 10)
+        ready = {0: SimpleNamespace(item=a, ready=True, has_counter=True)}
+        stats.update(ready, 10.5)
+        stats.begin(0, [a, b], set(), 12)
+        stats.issue(1, "带宽不足")
+        stats.update(ready, 25)
+        stats.update(ready, 26)
+        self.assertEqual(len(records), 1)
+        self.assertIn("带宽不足 1 路", records[0])
+        ready[1] = SimpleNamespace(item=b, ready=True, has_counter=False)
+        stats.update(ready, 27)
+        stats.finish("切换", 28)
+        self.assertEqual(len(records), 2)
+        for value in ("2/2", "首路 500 ms", "页面耗时 17000 ms", "按收包判断 1 路"):
+            self.assertIn(value, records[-1])
+        stats.begin(1, [a, b], {("B", 34)}, 29)
+        stats.finish("切换", 29.1)
+        self.assertIn("0/1", records[-1])
+        self.assertNotIn("全部就绪", records[-1])
+
+    def test_stream_decision_trace_and_actual_page_ready(self):
+        sdk = SimulatedSDK()
+        sdk.preview_last_data = lambda handle: float("inf")
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        messages = []
+        grid.log_emitted.connect(lambda level, message: messages.append(message))
+        for ch in range(4):
+            grid.memory.observe("A", ch, sub=False, missing=True)
+        grid.stats.activation = ("A", 0)
+        grid.set_playlist_and_play([("A", "A", 1, ch, str(ch)) for ch in (1, 33)])
+        self._wait_until(lambda: all(slot.assignment for slot in grid.slots[:2]))
+        grid._check_previews()
+        for value in ("整机记忆命中", "通道记忆命中", "含登录等待", "就绪 2/2"):
+            self.assertTrue(any(value in msg for msg in messages), value)
+
+    def test_recorder_memory_survives_reimport_but_not_replacement(self):
+        memory = StreamMemory()
+        dev = DeviceConfig(host="camera.local")
+        memory.configure(AppConfig(devices=[dev]))
+        memory.bind(dev.id, "recorder-A")
+        for ch in range(4):
+            memory.observe(dev.id, ch, sub=False, missing=True)
+        memory.configure(AppConfig(devices=[]), edited=True)
+        dev = replace(dev, id="new")
+        memory.configure(AppConfig(devices=[dev]), edited=True)
+        self.assertFalse(memory.main_preferred(dev.id, 33))
+        memory.bind(dev.id, "recorder-A")
+        self.assertTrue(memory.main_preferred(dev.id, 33))
+        memory.observe(dev.id, 34, sub=True)
+        self.assertFalse(memory.main_preferred(dev.id, 33))
+        self.assertTrue(memory.main_preferred(dev.id, 1))
+        memory.bind(dev.id, "recorder-B")
+        self.assertFalse(memory.main_preferred(dev.id, 1))
+
+    def test_preview_log_matches_only_fresh_unambiguous_errors(self):
+        from app.preview_activity import PreviewActivity
+        from app.preview_errors import PreviewErrors, BANDWIDTH, NO_SUB, LINK_FAILED
+
+        reader = PreviewErrors()
+        state = PreviewActivity(1, endpoint=("192.0.2.1", 33), sub=True)
+        line = (b"[2025-01-01 00:00:00.123][ERR] ID-IP-CHAN[2-192.0.2.1-33] "
+                b"[CGetTCPStream::LinkToDvr] struOut.dwDevState[57] dwErrCode[0x00600010] "
+                b"CommandThread callback exception\r\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            path = directory / "SdkLog_1_W.log"
+            path.write_bytes(line)
+            reader.poll(directory, {1: state, 2: replace(state)})
+            self.assertEqual(state.failure, 0)
+            state.started = 2000000000
+            reader.poll(directory, {1: state})
+            self.assertEqual(state.failure, 0)
+            state.started = 0
+            reader.poll(directory, {1: state})
+            self.assertEqual(state.failure, 0)
+            for status, code, expected in [(57, b"00600010", NO_SUB), (800, b"00100105", BANDWIDTH),
+                                            (0, b"00000000", LINK_FAILED), (57, b"ffffffff", 57)]:
+                with path.open("ab") as f:
+                    f.write(line.replace(b"00600010", code).replace(b"[57]", f"[{status}]".encode()))
+                reader.poll(directory, {1: state})
+                self.assertEqual(state.failure, expected)
+
+    def test_preview_admission_shared_until_payload_and_slow_group_grace(self):
+        from app.preview_budget import PreviewBudget
+        sdk = SimulatedSDK()
+        sdk.preview_budget = PreviewBudget()
+        activity = {}
+        sdk.preview_last_data = lambda handle: activity.get(handle, 0)
+        grids = [VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4) for _ in range(2)]
+        a, b = grids
+        for grid in grids:
+            grid.set_preview_mode("compatible")
+            self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            for idx in range(2):
+                a.play_in_slot(idx, "A", "A", 1, idx, str(idx))
+            self._wait_until(lambda: all(s.assignment for s in a.slots[:2]))
+            b.play_in_slot(0, "A", "A", 1, 33, "33")
+            self.assertIn(0, b._retries)
+            b.play_in_slot(1, "B", "B", 2, 1, "1")
+            self._wait_until(lambda: b.slots[1].assignment)
+            clock.return_value += 1.6
+            a._check_previews()
+            self.assertTrue(all(s.assignment.stream_type == 1 for s in a.slots[:2]))
+            activity[a.slots[0].assignment.real_handle] = 101.7
+            clock.return_value = 101.8
+            a._check_previews()
+            b._check_previews()
+            self._wait_until(lambda: b.slots[0].assignment)
+            self.assertEqual(a._starting_counts()["A"], 2)
+            clock.return_value = 103.1
+            a._check_previews()
+            self._wait_until(lambda: a.slots[1].assignment and a.slots[1].assignment.stream_type == 0)
+
+    def test_preview_async_rejection_and_bandwidth_cooldown(self):
+        from app.preview_errors import BANDWIDTH, NO_SUB
+        sdk = SimulatedSDK()
+        sdk.preview_last_data = lambda handle: 0
+        sdk.preview_error = lambda handle: NO_SUB if handle == 1 else BANDWIDTH
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            grid.play_in_slot(0, "A", "A", 1, 33, "33")
+            self._wait_until(lambda: grid.slots[0].assignment)
+            clock.return_value += 0.25
+            grid._check_previews()
+            self._wait_until(lambda: grid.slots[0].assignment and grid.slots[0].assignment.stream_type == 0)
+            grid._check_previews()
+            self.assertEqual(grid._retries[0].due, 115.25)
+            grid.retry_failed_previews()
+            self.assertIsNone(grid.slots[0].assignment)
+            self.assertEqual(grid._limit("B"), 4)
+            clock.return_value += 15
+            grid._check_previews()
+            self._wait_until(lambda: grid.slots[0].assignment)
+            self.assertEqual(grid.slots[0].assignment.stream_type, 0)
+            self.assertEqual(grid._limit("A"), 2)
+
+    def test_initial_link_failure_fast_retry_live_disconnect_backoff(self):
+        from app.preview_errors import LINK_FAILED
+        sdk = SimulatedSDK()
+        sdk.preview_last_data = lambda handle: 0 if handle == 1 else 101
+        sdk.preview_error = lambda handle: LINK_FAILED
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            grid.play_in_slot(0, "A", "A", 1, 33, "33", stream_type=0)
+            self._wait_until(lambda: grid.slots[0].assignment)
+            grid._check_previews()
+            self.assertEqual(grid._retries[0].due, 100.5)
+            clock.return_value = 100.5
+            grid._check_previews()
+            self._wait_until(lambda: grid.slots[0].assignment)
+            clock.return_value = 101
+            grid._check_previews()
+            clock.return_value += grid._stall_timeout + 1
+            grid._check_previews()
+            self.assertGreaterEqual(grid._retries[0].due, clock.return_value + 3)
+
     def test_preview_retries_with_the_other_stream_after_a_failed_start(self) -> None:
         sdk = SimulatedSDK()
         start = sdk.start_realplay
@@ -2781,6 +2960,137 @@ class TestSurveillanceClient(unittest.TestCase):
         self._wait_until(lambda: grid.slots[0].assignment)
         self.assertNotIn(original, sdk._streams)
         self.assertEqual(list(backend.live.values())[0][0], 34)
+
+    def test_device_import_excel_template_and_row_validation(self):
+        from openpyxl import load_workbook
+        from app.device_import import HEADERS, ImportFormatError, read_devices, template_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "list.xlsx"
+            path.write_bytes(template_bytes())
+            with self.assertRaisesRegex(ImportFormatError, "为空"):
+                read_devices(path, (), "默认")
+            book = load_workbook(path)
+            sheet = book["设备清单"]
+            self.assertEqual(tuple(cell.value for cell in sheet[1]), HEADERS)
+            self.assertEqual(len(sheet.data_validations.dataValidation), 3)
+            self.assertEqual(sheet.column_dimensions["F"].number_format, "@")
+            sheet.append(["旧设备", "海康", "REC.LOCAL"])
+            sheet.append(["门口", "大华", "192.0.2.1", None, None, " 00123 ", "车间", "摄像头", "否",
+                          "https://192.0.2.1", "门岗"])
+            sheet.append(["重复", "大华", "192.0.2.1", 37777])
+            sheet.append(["", "海康威视", "192.0.2.1", 8000, "operator"])
+            sheet.append(["", "海康", "bad/address"])
+            sheet.append(["", "无效", "rec.local"])
+            sheet.append(["", "海康", "rec.local", 65536])
+            sheet.append(["", "海康", "rec.local", 9000, "a", "=1+2"])
+            sheet.append(["", "海康", "rec.local", 9000, "", "", "", "", "", "https://u:pass@rec.local/"])
+            sheet.append(["", "大华", "rec.local", "", "", "", "", "错误类型"])
+            sheet.append(["", "大华", "rec.local", "", "", "", "", "", "不明"])
+            book.save(path)
+            book.close()
+            existing = DeviceConfig(host="rec.local", password="old")
+            rows = read_devices(path, [existing], "当前组", "shared")
+            self.assertEqual(rows[0].duplicate, "已存在")
+            self.assertEqual(existing.password, "old")
+            self.assertEqual(rows[2].duplicate, "与第 3 行重复")
+            d = rows[1].device
+            self.assertEqual((d.vendor, d.port, d.username, d.password), ("dahua", 37777, "admin", " 00123 "))
+            self.assertEqual((d.group, d.enabled, d.device_kind, d.remark), ("车间", False, "camera", "门岗"))
+            self.assertEqual((rows[3].device.password, rows[3].device.group), ("shared", "当前组"))
+            self.assertTrue(rows[3].device.name)
+            self.assertTrue(all(r.error and not r.device for r in rows[4:]))
+            self.assertNotIn("00123", repr(rows))
+            self.assertNotIn("pass@", repr(rows))
+
+    def test_device_import_csv_formats_and_limits(self):
+        from app.device_import import HEADERS, ImportFormatError, read_devices
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "批量.csv"
+            header = ",".join(HEADERS) + chr(10)
+            row = '库房,海康,rec.local,8001,user,"ab,001",,录像机,是,,备注' + chr(10)
+            for encoding in ("utf-8-sig", "gb18030"):
+                path.write_bytes((header + row).encode(encoding))
+                dev = read_devices(path, (), "仓库")[0].device
+                self.assertEqual((dev.password, dev.device_kind, dev.port), ("ab,001", "recorder", 8001))
+            path.write_bytes(row.encode())
+            with self.assertRaisesRegex(ImportFormatError, "表头"):
+                read_devices(path, (), "仓库")
+            path.write_bytes((header + row * 1001).encode())
+            with self.assertRaisesRegex(ImportFormatError, "1000"):
+                read_devices(path, (), "仓库")
+
+    def test_device_import_dialog_hides_password_and_revalidates(self):
+        from app.device_import import HEADERS
+        from app.ui.device_import_dialog import DeviceImportDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dialog = DeviceImportDialog((), "办公室")
+            self.addCleanup(dialog.close)
+            path = Path(tmp) / "模板.xlsx"
+            with patch("app.ui.device_import_dialog.QFileDialog.getSaveFileName", return_value=(str(path), "")), \
+                    patch.object(QMessageBox, "information") as message:
+                dialog.save_template()
+                self.assertTrue(path.is_file())
+                message.assert_called_once()
+            path = Path(tmp) / "list.csv"
+            lines = [",".join(HEADERS), "一号,大华,a.local,,,secret", "二号,海康,b.local"]
+            path.write_bytes(chr(10).join(lines).encode())
+            with patch("app.ui.device_import_dialog.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                dialog.choose_file()
+            self.assertFalse(dialog.confirm.isEnabled())
+            self.assertFalse(dialog.devices)
+            self.assertEqual(dialog.table.item(1, 0).text(), "3")
+            dialog.password.setText("shared")
+            dialog.preview()
+            self.assertTrue(dialog.confirm.isEnabled())
+            self.assertEqual([d.password for d in dialog.devices], ["secret", "shared"])
+            for row in range(2):
+                for col in range(dialog.table.columnCount()):
+                    self.assertNotRegex(dialog.table.item(row, col).text(), "secret|shared")
+            dialog.password.clear()
+            self.assertFalse(dialog.confirm.isEnabled())
+            self.assertFalse(dialog.devices)
+            path.write_bytes(b"secret,wrongformat")
+            dialog.preview()
+            self.assertNotIn("secret", dialog.summary.text())
+
+    def test_device_import_permissions_cancel_atomic_save_and_no_auto_login(self):
+        from app.ui.device_import_dialog import DeviceImportDialog
+        old = DeviceConfig(name="保留", host="existing.local")
+        cfg = AppConfig(devices=[old], auto_connect_on_start=False)
+        store = Mock(spec=ConfigStore)
+        win = MainWindow(SimulatedSDK(), store, cfg)
+        self.addCleanup(win.close)
+        new = [DeviceConfig(name="新增", host="new.local", group="新组")]
+        with patch.object(win, "_require_manage_password", return_value=False), \
+                patch.object(DeviceImportDialog, "exec") as show:
+            win.import_dev_btn.click()
+            show.assert_not_called()
+        with patch.object(DeviceImportDialog, "exec", return_value=0):
+            win._on_import_devices()
+        store.save.assert_not_called()
+
+        def approve(dialog):
+            dialog.devices = new
+            return 1
+
+        with patch.object(DeviceImportDialog, "exec", approve):
+            store.save.side_effect = OSError("write failed")
+            with patch.object(QMessageBox, "warning") as warning:
+                win._on_import_devices()
+                warning.assert_called_once()
+            self.assertEqual(cfg.devices, [old])
+            self.assertNotIn("新组", cfg.groups)
+            store.save.side_effect = None
+            store.save.reset_mock()
+            win.import_dev_btn.click()
+            store.save.assert_called_once()
+            self.assertEqual(cfg.devices, [old, *new])
+            self.assertIn("新组", cfg.groups)
+            self.assertEqual(win._selected_device_id(), new[0].id)
+            self.assertFalse(win.sdk.logins)
 
     def test_adding_device_preserves_tree_collapse_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

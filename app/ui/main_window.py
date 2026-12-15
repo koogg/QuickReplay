@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import fields, replace
 from datetime import datetime
+from time import monotonic
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer
@@ -140,6 +141,10 @@ class MainWindow(QMainWindow):
         wall_row = QHBoxLayout()
         walls_btn = QPushButton("大屏管理")
         walls_btn.clicked.connect(self._on_wall_management)
+        self.import_dev_btn = QPushButton("导入设备")
+        self.import_dev_btn.setToolTip("下载 Excel 模板，批量导入设备")
+        self.import_dev_btn.clicked.connect(self._on_import_devices)
+        wall_row.addWidget(self.import_dev_btn, 1)
         wall_row.addWidget(walls_btn, 1)
         self.switch_login_btn = QPushButton("切换登录")
         self.switch_login_btn.setVisible(self.config.wall_access_enabled)
@@ -497,6 +502,8 @@ class MainWindow(QMainWindow):
             setattr(self.config, name, value)
         if "devices" in changes:
             self.video_grid.memory.configure(self.config, edited=True)
+            if isinstance(self.sdk, DeviceSDK):
+                self.sdk.warm_preview(self.config.devices)
         return True
 
     def _on_grid_changed(self, size: int | Layout) -> None:
@@ -888,9 +895,7 @@ class MainWindow(QMainWindow):
         self.config.groups = updated.groups
         self._rebuild_device_tree()
 
-    def _on_add_device(self) -> None:
-        if not self._require_manage_password():
-            return
+    def _device_target_group(self) -> str:
         current = self.device_tree.currentItem()
         group = self.config.default_group
         while current is not None:
@@ -899,6 +904,34 @@ class MainWindow(QMainWindow):
                 group = meta[1]
                 break
             current = current.parent()
+        return group
+
+    def _on_import_devices(self) -> None:
+        if not self._require_manage_password():
+            return
+        from app.ui.device_import_dialog import DeviceImportDialog
+
+        dialog = DeviceImportDialog(tuple(self.config.devices), self._device_target_group(), self)
+        try:
+            if not dialog.exec() or not dialog.devices:
+                return
+            added = dialog.devices
+            devices = [*self.config.devices, *added]
+            groups = replace(self.config, devices=devices).group_names()
+            if not self._commit_settings(devices=devices, groups=groups):
+                return
+            self._rebuild_device_tree()
+            self._focus_device_item(added[0].id)
+            message = f"已导入 {len(added)} 台设备，双击设备可连接预览。"
+            self._append_log("INFO", message)
+            self.statusBar().showMessage(message, 8000)
+        finally:
+            dialog.deleteLater()
+
+    def _on_add_device(self) -> None:
+        if not self._require_manage_password():
+            return
+        group = self._device_target_group()
         dlg = DeviceDialog(
             self.device_manager, parent=self, groups=self.config.group_names(), selected_group=group,
             default_group=self.config.default_group, existing_devices=tuple(self.config.devices),
@@ -1109,6 +1142,7 @@ class MainWindow(QMainWindow):
         self._switch_tab(0)
         if changed:
             self._stop_live_preview()
+            self.video_grid.stats.activation = (device.id, monotonic())
             self._append_log("INFO", f"正在切换录像机：{device.name}")
         self._pending_location = location
         self.device_manager.connect_device(device)
@@ -1281,6 +1315,7 @@ class MainWindow(QMainWindow):
             menu.exec(self.device_tree.viewport().mapToGlobal(pos))
         elif meta[0] == "group":
             menu.addAction(icon("plus"), "向此分组添加设备", self._on_add_device)
+            menu.addAction("导入到此分组…", self._on_import_devices)
             menu.addAction(icon("folder-add"), "新建分组", self._on_add_group)
             self._add_group_actions(menu)
             menu.exec(self.device_tree.viewport().mapToGlobal(pos))

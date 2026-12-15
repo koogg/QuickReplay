@@ -14,6 +14,10 @@ class PreviewActivity:
     token: int = field(default_factory=lambda: next(_tokens))
     last: float | None = 0.0
     recovering: float = 0.0
+    endpoint: tuple[str, int] | None = None
+    started: float = 0.0
+    sub: bool = False
+    failure: int = 0
 
 
 class PreviewMonitor:
