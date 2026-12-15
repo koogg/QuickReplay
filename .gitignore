@@ -8,3 +8,5 @@ __pycache__/
 *.py[cod]
 
 /migrate_site_remarks.py
+
+/SDKall/

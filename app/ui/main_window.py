@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from app.app_info import load_app_info
 from app.layouts import Layout
 from app.ui.layout_editor import grid_choices
+from app.ui.tree_state import TreeState
 from app.config import AUTO_STREAM, AppConfig, ConfigStore, DeviceConfig, WallChannel, WallLayout
 from app.ui.live_views import ChannelTree, LiveViews
 from app.device_manager import DeviceManager
@@ -156,6 +157,7 @@ class MainWindow(QMainWindow):
         self.device_tree.setMinimumHeight(120)
         self.device_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.device_tree.customContextMenuRequested.connect(self._on_tree_context_menu)
+        self.tree_state = TreeState(self.device_tree, self.store, self.config)
         self.device_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
         self.device_tree.currentItemChanged.connect(self._on_tree_selection_changed)
         side_layout.addWidget(self.device_tree, 1)
@@ -447,8 +449,12 @@ class MainWindow(QMainWindow):
             return
         with QSignalBlocker(self.device_tree):
             device = item.parent()
-            device.parent().setExpanded(True)
+            if device.parent():
+                device.parent().setExpanded(True)
+                self.tree_state.changed(device.parent())
             device.setExpanded(True)
+            self.tree_state.changed(device)
+            self.tree_state.select(item)
             self.device_tree.setCurrentItem(item)
             self.device_tree.scrollToItem(item)
 
@@ -522,25 +528,15 @@ class MainWindow(QMainWindow):
 
     def _rebuild_device_tree(self) -> None:
         self._tree_refresh.stop()
-        # Keep the user's expand / collapse state across rebuilds.
-        expanded_devices: dict[str, bool] = {}
-        expanded_groups: dict[str, bool] = {}
-        for index in range(self.device_tree.topLevelItemCount()):
-            old_group = self.device_tree.topLevelItem(index)
-            expanded_groups[old_group.text(0)] = old_group.isExpanded()
-            for child_index in range(old_group.childCount()):
-                old_item = old_group.child(child_index)
-                meta = old_item.data(0, Qt.ItemDataRole.UserRole)
-                if meta and meta[0] == "favorite":
-                    expanded_groups[tuple(meta)] = old_item.isExpanded()
-                if meta and meta[0] == "device":
-                    expanded_devices[meta[1]] = old_item.isExpanded()
+        with QSignalBlocker(self.device_tree):
+            self._populate_device_tree()
+
+    def _populate_device_tree(self):
         item = self.device_tree.currentItem()
         current = item.data(0, Qt.ItemDataRole.UserRole) if item else None
-        keep_selected = None
         self._channel_items = {}
         self.device_tree.clear()
-        keep_selected = self.views.build_tree(self.device_tree, expanded_groups, current)
+        keep_selected = self.views.build_tree(self.device_tree, {}, current)
         groups: dict[str, QTreeWidgetItem] = {}
 
         online_devices = 0
@@ -549,7 +545,6 @@ class MainWindow(QMainWindow):
             group_item = QTreeWidgetItem([group_name, ""])
             group_item.setData(0, Qt.ItemDataRole.UserRole, ("group", group_name))
             self.device_tree.addTopLevelItem(group_item)
-            group_item.setExpanded(expanded_groups.get(group_name, True))
             groups[group_name] = group_item
             if current == ("group", group_name):
                 keep_selected = group_item
@@ -573,7 +568,10 @@ class MainWindow(QMainWindow):
             if sess.status == "online":
                 online_devices += 1
 
-            dev_item = QTreeWidgetItem([f"{dev.name} ({dev.host})", st_text])
+            suffix = f" ({dev.host})" if self.config.show_device_ip else ""
+            compact = (self.config.compact_cameras and sess.status == "online" and len(sess.channels) == 1 and
+                       (dev.device_kind == "camera" or (dev.device_kind == "auto" and sess.single_camera)))
+            dev_item = QTreeWidgetItem([dev.display_name + suffix, st_text])
             dev_item.setData(0, Qt.ItemDataRole.UserRole, ("device", dev.id))
             vendor = "大华" if dev.vendor == "dahua" else "海康"
             dev_item.setToolTip(0, f"{vendor} · {dev.host}:{dev.port}")
@@ -589,25 +587,27 @@ class MainWindow(QMainWindow):
                 channel_online = sess.status == "online" and ch.online
                 ch_status = "状态未知" if channel_online and not ch.status_known else ("在线" if channel_online else "离线")
                 label = dev.channel_label(ch)
-                ch_item = QTreeWidgetItem([label, ch_status])
-                ch_item.setToolTip(0, f"通道 {ch.display_index} · {label}")
+                if compact:
+                    ch_item = dev_item
+                    text = dev.channel_remarks.get(str(ch.channel_no), "").strip() or dev.display_name
+                    ch_item.setText(0, text + suffix)
+                    ch_item.setText(1, ch_status)
+                else:
+                    ch_item = QTreeWidgetItem([label, ch_status])
+                    dev_item.addChild(ch_item)
+                ch_item.setToolTip(0, f"{vendor} · {dev.host}:{dev.port} · 通道 {ch.display_index} · {label}")
                 ch_item.setData(0, Qt.ItemDataRole.UserRole, ("channel", dev.id, ch.channel_no, label))
                 ch_item.setForeground(1, QColor("#3fb950" if channel_online else "#6e7681"))
-                dev_item.addChild(ch_item)
                 self._channel_items[dev.id, ch.channel_no] = ch_item
                 if current and current[:3] == ("channel", dev.id, ch.channel_no):
                     keep_selected = ch_item
 
-            dev_item.setExpanded(expanded_devices.get(dev.id, False))
             if dev.id == self._active_device_id:
                 dev_item.setForeground(0, QColor("#79c0ff"))
 
         if self.workspace_stack.currentIndex() == 1:
             self.playback_panel.refresh_devices(self.config.devices)
-        if keep_selected is not None:
-            self.device_tree.blockSignals(True)
-            self.device_tree.setCurrentItem(keep_selected)
-            self.device_tree.blockSignals(False)
+        self.tree_state.restore(keep_selected)
         current_device = self._find_device(self._active_device_id)
         current_text = f"当前设备 · {current_device.name}" if current_device else "未选择设备"
         if self.views.current:
@@ -684,6 +684,11 @@ class MainWindow(QMainWindow):
                 return
             if changes and not self._commit_settings(**changes):
                 return
+            if {"tree_mode", "remember_selection", "compact_cameras", "show_device_ip",
+                "expand_new_groups", "expand_new_recorders"} & changes.keys():
+                if "tree_mode" in changes or "remember_selection" in changes:
+                    self.tree_state.reset()
+                self._rebuild_device_tree()
             self.video_grid.configure_streams(updated, self.device_manager, reset=reset)
             if reset:
                 self._append_log("INFO", "已清除本机码流记录，正在重新检测在线录像机")
@@ -778,7 +783,7 @@ class MainWindow(QMainWindow):
             for child_index in range(group_item.childCount()):
                 child = group_item.child(child_index)
                 meta = child.data(0, Qt.ItemDataRole.UserRole)
-                if meta and meta[0] == "device" and meta[1] == device_id:
+                if meta and meta[0] in ("device", "channel") and meta[1] == device_id:
                     group_item.setExpanded(True)
                     if self.workspace_stack.currentIndex() == 0:
                         self.device_tree.setCurrentItem(child)
@@ -1285,56 +1290,8 @@ class MainWindow(QMainWindow):
             if dev is None:
                 return
             sess = self.device_manager.get_session(dev_id)
-            act_conn = menu.addAction(icon("video-camera" if sess.status == "online" else "link"),
-                                      "预览此设备" if sess.status == "online" else "连接并预览")
-            act_pb = menu.addAction(icon("play-circle"), "录像回放")
-            act_pb.setEnabled(dev.enabled)
-            act_web = menu.addAction(icon("link"), "打开网页管理")
-            act_sync_time = menu.addAction(icon("reload"), "同步时间…")
-            act_sync_time.setEnabled(sess.status == "online")
-            act_disconnect = menu.addAction(icon("disconnect"), "断开此设备")
-            act_disconnect.setEnabled(self.device_manager.is_requested(dev_id))
-            act_disconnect_all = menu.addAction(icon("disconnect"), "断开全部设备")
-            act_disconnect_all.setEnabled(any(
-                self.device_manager.is_requested(item.id)
-                for item in self.config.devices
-            ))
-            act_edit = menu.addAction(icon("edit"), "编辑设备")
-            act_order = menu.addAction(icon("ordered-list"), "录像机排序…")
-            act_channel_order = menu.addAction(icon("ordered-list"), "实时通道排序…")
-            act_channel_order.setEnabled(sess.status == "online" and bool(sess.channels))
-            act_del = menu.addAction(icon("delete"), "删除设备")
-            chosen = menu.exec(self.device_tree.viewport().mapToGlobal(pos))
-            if chosen == act_conn:
-                self._activate_device(dev)
-            elif chosen == act_pb:
-                self._switch_tab(1, camera=(dev_id, None))
-                self.playback_panel.choose_channels()
-            elif chosen == act_web:
-                url = device_management_url(dev.host, dev.web_url)
-                if url.isEmpty():
-                    QMessageBox.warning(self, "无法打开网页管理", "请在“编辑设备”中检查设备地址或网页管理地址。")
-                elif not QDesktopServices.openUrl(url):
-                    QMessageBox.warning(self, "无法打开网页管理", "请检查 Windows 的默认浏览器设置。")
-            elif chosen == act_sync_time:
-                self._open_device_time(dev)
-            elif chosen == act_disconnect:
-                if self._playback_panel is not None:
-                    self._playback_panel.stop_by_user(dev_id)
-                if dev_id == self._active_device_id:
-                    self._on_disconnect_current()
-                else:
-                    self.device_manager.disconnect_device(dev_id)
-            elif chosen == act_disconnect_all:
-                self._on_disconnect_all()
-            elif chosen == act_edit:
-                self._on_edit_selected_device()
-            elif chosen == act_order:
-                self._on_order_devices()
-            elif chosen == act_channel_order:
-                self._on_order_channels(dev)
-            elif chosen == act_del:
-                self._on_delete_selected_device()
+            dispatch = self._device_menu(menu, dev, sess)
+            dispatch(menu.exec(self.device_tree.viewport().mapToGlobal(pos)))
         elif meta[0] == "channel":
             _, dev_id, ch_no, ch_name = meta
             dev = self._find_device(dev_id)
@@ -1350,7 +1307,12 @@ class MainWindow(QMainWindow):
                 act_motion = menu.addAction(icon("control"), "移动侦测设置…")
             act_ptz = menu.addAction(icon("control"), "云台控制")
             act_ptz.setEnabled(any(ch.channel_no == ch_no and ch.online for ch in sess.channels))
+            dispatch = None
+            if item.parent().parent() is None:
+                dispatch = self._device_menu(menu.addMenu("设备管理"), dev, sess)
             chosen = menu.exec(self.device_tree.viewport().mapToGlobal(pos))
+            if dispatch and chosen:
+                dispatch(chosen)
             if chosen == act_pb:
                 self._jump_to_playback(dev_id, ch_no)
             elif chosen == act_ptz:
@@ -1381,6 +1343,62 @@ class MainWindow(QMainWindow):
                     self._rebuild_device_tree()
                     if self._auto_preview:
                         self._refresh_preview()
+
+    def _device_menu(self, menu, dev, sess):
+        dev_id = dev.id
+        act_conn = menu.addAction(icon("video-camera" if sess.status == "online" else "link"),
+                                  "预览此设备" if sess.status == "online" else "连接并预览")
+        act_pb = menu.addAction(icon("play-circle"), "录像回放")
+        act_pb.setEnabled(dev.enabled)
+        act_web = menu.addAction(icon("link"), "打开网页管理")
+        act_sync_time = menu.addAction(icon("reload"), "同步时间…")
+        act_sync_time.setEnabled(sess.status == "online")
+        act_disconnect = menu.addAction(icon("disconnect"), "断开此设备")
+        act_disconnect.setEnabled(self.device_manager.is_requested(dev_id))
+        act_disconnect_all = menu.addAction(icon("disconnect"), "断开全部设备")
+        act_disconnect_all.setEnabled(any(
+            self.device_manager.is_requested(item.id)
+            for item in self.config.devices
+        ))
+        act_edit = menu.addAction(icon("edit"), "编辑设备")
+        act_order = menu.addAction(icon("ordered-list"), "录像机排序…")
+        act_channel_order = menu.addAction(icon("ordered-list"), "实时通道排序…")
+        act_channel_order.setEnabled(sess.status == "online" and bool(sess.channels))
+        act_del = menu.addAction(icon("delete"), "删除设备")
+
+        def dispatch(chosen):
+            if chosen == act_conn:
+                self._activate_device(dev)
+            elif chosen == act_pb:
+                self._switch_tab(1, camera=(dev_id, None))
+                self.playback_panel.choose_channels()
+            elif chosen == act_web:
+                url = device_management_url(dev.host, dev.web_url)
+                if url.isEmpty():
+                    QMessageBox.warning(self, "无法打开网页管理", "请在“编辑设备”中检查设备地址或网页管理地址。")
+                elif not QDesktopServices.openUrl(url):
+                    QMessageBox.warning(self, "无法打开网页管理", "请检查 Windows 的默认浏览器设置。")
+            elif chosen == act_sync_time:
+                self._open_device_time(dev)
+            elif chosen == act_disconnect:
+                if self._playback_panel is not None:
+                    self._playback_panel.stop_by_user(dev_id)
+                if dev_id == self._active_device_id:
+                    self._on_disconnect_current()
+                else:
+                    self.device_manager.disconnect_device(dev_id)
+            elif chosen == act_disconnect_all:
+                self._on_disconnect_all()
+            elif chosen == act_edit:
+                self._on_edit_selected_device()
+            elif chosen == act_order:
+                self._on_order_devices()
+            elif chosen == act_channel_order:
+                self._on_order_channels(dev)
+            elif chosen == act_del:
+                self._on_delete_selected_device()
+
+        return dispatch
 
     def _hide_to_tray(self) -> None:
         if self._tray_icon is None:
@@ -1452,6 +1470,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._closing = True
+        self.tree_state.flush()
         self._tree_refresh.stop()
         if self._tray_icon is not None:
             self._tray_icon.hide()

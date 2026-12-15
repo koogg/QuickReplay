@@ -19,6 +19,7 @@ DeviceStatus = Literal["offline", "connecting", "online", "error"]
 @dataclass
 class DeviceSession:
     device_id: str
+    single_camera: bool = False
     status: DeviceStatus = "offline"
     user_id: int = -1
     serial_number: str = ""
@@ -273,6 +274,7 @@ class DeviceManager(QObject):
         watch.due = monotonic() + (0 if result.names_pending else self.CHECK_INTERVAL)
         sess.status = "online"
         sess.user_id = result.user_id
+        sess.single_camera = result.device_kind == "camera" and result.analog_chan_num + result.ip_chan_num == 1
         if not result.serial_number or result.serial_number != sess.serial_number:
             sess._named_channels.clear()
         sess.serial_number = result.serial_number

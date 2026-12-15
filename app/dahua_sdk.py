@@ -9,6 +9,8 @@ from threading import Lock
 from time import monotonic
 from typing import Callable
 
+from app.preview_activity import PreviewActivity, PreviewMonitor
+
 from app.hcnetsdk import (
     ChannelInfo, LoginResult, RecordSegment, StreamFlags, decode_device_text, is_default_channel_name,
     is_suspicious_channel_name,
@@ -114,7 +116,7 @@ class DahuaSDK:
         self._init_lock = Lock()
         self._callbacks = {}
         self._states: dict[tuple[str, int], list[int]] = {}
-        self._preview_activity: dict[int, float] = {}
+        self._monitor = PreviewMonitor()
         self._preview_callback = _RealDataCallback(self._on_preview_data)
 
     def init(self) -> None:
@@ -189,7 +191,7 @@ class DahuaSDK:
                 self._dll = None
                 self._callbacks.clear()
                 self._states.clear()
-                self._preview_activity.clear()
+                self._monitor.streams.clear()
                 self._directory_handle.close()
                 self._directory_handle = None
 
@@ -229,7 +231,8 @@ class DahuaSDK:
                 )
                 for n in range(count) if states.get(n) != 4
             ]
-            return LoginResult(handle, _decode_device_text(result.info.serial), 0, 0, count, 0, channels, names_pending=True)
+            return LoginResult(handle, _decode_device_text(result.info.serial), 0, 0, count, 0, channels,
+                               names_pending=True, device_kind="camera" if result.info.kind == 20 else "recorder")
         except Exception:
             self.logout(handle)
             raise
@@ -297,7 +300,11 @@ class DahuaSDK:
 
     def logout(self, handle: int) -> None:
         if self._dll is not None:
-            self._dll.CLIENT_Logout(handle)
+            owned = self._monitor.owned(handle)
+            if not self._dll.CLIENT_Logout(handle):
+                raise self._error("注销大华设备失败")
+            for stream, state in owned:
+                self._monitor.release(stream, state)
 
     def get_device_time(self, handle: int) -> datetime:
         clock = _Time()
@@ -344,11 +351,11 @@ class DahuaSDK:
         ]
 
     def _on_preview_data(self, handle: int, data_type: int, _data, size: int, _param, _user) -> None:
-        if data_type == 0 and size and handle in self._preview_activity:
-            self._preview_activity[handle] = monotonic()
+        if data_type == 0 and size:
+            self._monitor.data(handle, _user)
 
     def preview_last_data(self, handle: int) -> float | None:
-        return self._preview_activity.get(handle)
+        return self._monitor.last_data(handle)
 
     def start_realplay(self, handle: int, channel: int, hwnd: int, stream_type: int = 0) -> int:
         real = self._dll.CLIENT_RealPlayEx(handle, channel, hwnd, 0 if stream_type == 0 else 3)
@@ -363,14 +370,19 @@ class DahuaSDK:
                 accepted = False
             if not accepted and self.video_log:
                 self.video_log("WARN", f"大华通道 {channel} 未接受 {frames} 帧预览缓冲，保留 SDK 默认值")
-        self._preview_activity[real] = monotonic()
-        if not self._dll.CLIENT_SetRealDataCallBackEx2(real, self._preview_callback, 0, 0x01):
-            self._preview_activity.pop(real, None)
+        state = PreviewActivity(handle)
+        self._monitor.register(real, state)
+        if not self._dll.CLIENT_SetRealDataCallBackEx2(real, self._preview_callback, state.token, 0x01):
+            state.last = None
+            if self.video_log:
+                self.video_log("WARN", f"大华通道 {channel} 未能注册收流回调，保留预览并跳过断流检测")
         return real
 
     def stop_realplay(self, handle: int) -> None:
-        self._preview_activity.pop(handle, None)
-        self._dll.CLIENT_StopRealPlayEx(handle)
+        state = self._monitor.streams.get(handle)
+        if not self._dll.CLIENT_StopRealPlayEx(handle):
+            raise self._error("停止大华预览失败")
+        self._monitor.release(handle, state)
 
     def set_preview_sound(self, handle: int, enabled: bool) -> None:
         ok = self._dll.CLIENT_OpenSound(handle) if enabled else self._dll.CLIENT_CloseSound()

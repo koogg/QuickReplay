@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QDoubleSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -314,12 +315,15 @@ class SecurityDialog(QDialog):
         self.detect_streams.setToolTip("子码流不可用时尝试主码流。关闭后不自动切换码流。")
         self.remember_streams = QCheckBox("记忆通道码流能力")
         self.remember_streams.setChecked(config.remember_streams)
-        self.remember_streams.setToolTip("仅本机保存。取消勾选并保存后清除本机记录。")
+        self.remember_streams.setToolTip("主码流验证成功后，按失败次数记忆 1、7 或 30 天。仅本机保存，取消勾选并保存后清除。")
         detection = QHBoxLayout()
         detection.addWidget(self.detect_streams)
         detection.addWidget(self.remember_streams)
         form.addRow("码流识别", detection)
-        self.substream_timeout = QSpinBox()
+        self.substream_timeout = QDoubleSpinBox()
+        self.substream_timeout.setDecimals(1)
+        self.substream_timeout.setSingleStep(0.5)
+        self.substream_timeout.setToolTip("只限制子码流首次无数据的等待时间。已正常播放后断流，仍由 SDK 优先恢复。")
         self.substream_timeout.setRange(1, 10)
         self.substream_timeout.setSuffix(" 秒")
         self.substream_timeout.setValue(config.substream_timeout)
@@ -380,6 +384,16 @@ class SecurityDialog(QDialog):
         self.hardware_decode.setChecked(config.hardware_decode)
         self.hardware_decode.setToolTip("仅本机有效。若显卡或驱动不兼容，请关闭此项并重新打开画面。")
         form.addRow("视频解码", self.hardware_decode)
+        self.first_frame_timeout = QSpinBox()
+        self.preview_stall_timeout = QSpinBox()
+        for widget, title, low, high, value in (
+            (self.first_frame_timeout, "预览首帧等待", 3, 30, config.first_frame_timeout),
+            (self.preview_stall_timeout, "预览停滞超时", 10, 120, config.preview_stall_timeout),
+        ):
+            widget.setRange(low, high)
+            widget.setSuffix(" 秒")
+            widget.setValue(value)
+            form.addRow(title, widget)
         self.aspect_choice = QComboBox()
         for label, key in (("保持原始比例（未知时按 16:9）", "original"), ("拉伸填充", "stretch"),
                            ("固定 16:9", "16:9"), ("固定 4:3", "4:3")):
@@ -438,6 +452,27 @@ class SecurityDialog(QDialog):
         self.retention_spin.setSuffix(" 天")
         self.retention_spin.setValue(config.log_retention_days)
         startup_form.addRow("日志保留", self.retention_spin)
+        self.tree_mode = QComboBox()
+        for key, title in (("remember", "记住上次展开状态"), ("expand", "全部展开"), ("collapse", "全部折叠")):
+            self.tree_mode.addItem(title, key)
+        self.tree_mode.setCurrentIndex(self.tree_mode.findData(config.tree_mode))
+        startup_form.addRow("设备列表", self.tree_mode)
+        self.tree_options = {}
+        for key, title in (("compact_cameras", "单通道摄像头直接显示为可播放通道"),
+                           ("expand_new_groups", "新分组默认展开"),
+                           ("expand_new_recorders", "新录像机默认展开"),
+                           ("remember_selection", "记住上次选中项"), ("show_device_ip", "设备列表显示 IP 地址")):
+            box = QCheckBox(title)
+            box.setChecked(getattr(config, key))
+            self.tree_options[key] = box
+            startup_form.addRow("", box)
+
+        def update_tree_options():
+            for key in ("expand_new_groups", "expand_new_recorders"):
+                self.tree_options[key].setEnabled(self.tree_mode.currentData() == "remember")
+
+        self.tree_mode.currentIndexChanged.connect(update_tree_options)
+        update_tree_options()
         layout.addLayout(form)
 
         hint = QLabel(
@@ -865,6 +900,11 @@ class SecurityDialog(QDialog):
         self.config.download_workers = self.download_choice.currentData()
         self.config.preview_mode = self.preview_choice.currentData()
         self.config.preview_buffer = self.buffer_choice.currentData()
+        self.config.tree_mode = self.tree_mode.currentData()
+        for key, box in self.tree_options.items():
+            setattr(self.config, key, box.isChecked())
+        self.config.first_frame_timeout = self.first_frame_timeout.value()
+        self.config.preview_stall_timeout = self.preview_stall_timeout.value()
         self.config.hardware_decode = self.hardware_decode.isChecked()
         self.config.detect_streams = self.detect_streams.isChecked()
         self.config.remember_streams = self.remember_streams.isChecked()

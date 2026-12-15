@@ -98,7 +98,8 @@ class WallEditor(QDialog):
         device_row = QHBoxLayout()
         self.device_combo = QComboBox()
         for device in self.devices.values():
-            self.device_combo.addItem(device.name, device.id)
+            self.device_combo.addItem(device.display_name, device.id)
+            self.device_combo.setItemData(self.device_combo.count() - 1, device.host, Qt.ItemDataRole.ToolTipRole)
         device_row.addWidget(self.device_combo, 1)
         self.connect_button = QPushButton("连接录像机")
         self.connect_button.clicked.connect(self._connect_device)
@@ -249,7 +250,7 @@ class WallEditor(QDialog):
             return
         device = next((device for device in self.config.devices if device.id == channel.device_id), None)
         label = channel.label or f"通道 {channel.channel_no}"
-        name = device.name if device else "已移除设备"
+        name = device.display_name if device else "已移除设备"
         if device and not device.enabled:
             name += "（已停用）"
         if device:

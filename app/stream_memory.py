@@ -12,8 +12,12 @@ from app import config
 
 class StreamMemory:
     LIMIT = 8192
-    WEEK = 7 * 86400
-    SHORT = 600
+    DAY = 86400
+    WEEK = 7 * DAY
+    MONTH = 30 * DAY
+    # Retain expired hints for the next independent trial. The original three
+    # mode names keep existing encrypted cache files readable.
+    TTL = {"trial": DAY, "main": WEEK, "confirmed": MONTH, "sub": MONTH}
 
     def __init__(self, path: Path | None = None, log=None):
         self.path = path
@@ -32,8 +36,8 @@ class StreamMemory:
                 rows = json.loads(config._dpapi(path.read_bytes(), protect=False))
                 now = time()
                 for key, mode, stamp in rows[-self.LIMIT:]:
-                    if (isinstance(key, str) and len(key) <= 90 and mode in ("sub", "trial", "main")
-                            and type(stamp) in (float, int) and now - self.WEEK < stamp <= now):
+                    if (isinstance(key, str) and len(key) <= 90 and mode in self.TTL
+                            and type(stamp) in (float, int) and now - self.MONTH < stamp <= now):
                         self.entries[key] = (mode, stamp)
             except (OSError, ValueError, TypeError, KeyError):
                 self.entries.clear()
@@ -69,7 +73,7 @@ class StreamMemory:
             return None
         mode, stamp = self.entries.get(self._key(device, channel), ("", 0))
         age = time() - stamp
-        if not 0 <= age < (self.SHORT if mode == "trial" else self.WEEK):
+        if not 0 <= age < self.TTL.get(mode, 0):
             return None
         return int(mode == "sub") if mode else None
 
@@ -79,11 +83,22 @@ class StreamMemory:
         key = self._key(device, channel)
         old, stamp = self.entries.get(key, ("", 0))
         now = time()
-        # Reopening a cached main stream must never extend a negative result.
-        mode = "sub" if sub else "main" if explicit or (
-            old in ("trial", "main") and self.SHORT <= now - stamp < self.WEEK) else "trial"
-        if old == mode and 0 <= now - stamp < (self.SHORT if mode == "trial" else 86400):
-            return
+        age = now - stamp
+        if sub:
+            if old == "sub" and 0 <= age < self.DAY:
+                return
+            mode = "sub"
+        elif explicit:
+            if old == "confirmed" and 0 <= age < self.MONTH:
+                return
+            mode = "confirmed"
+        else:
+            # Simultaneous views of one channel count as one failed attempt.
+            if old in ("trial", "main", "confirmed") and 0 <= age < self.TTL[old]:
+                return
+            if not 0 <= age < self.MONTH:
+                old = ""
+            mode = {"trial": "main", "main": "confirmed"}.get(old, "trial")
         self.entries.pop(key, None)
         self.entries[key] = (mode, now)
         if len(self.entries) > self.LIMIT:
@@ -114,7 +129,7 @@ class StreamMemory:
             self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stream-cache")
         now = time()
         self._future = self._writer.submit(self._save, [
-            (key, mode, stamp) for key, (mode, stamp) in self.entries.items() if now - stamp < self.WEEK
+            (key, mode, stamp) for key, (mode, stamp) in self.entries.items() if 0 <= now - stamp < self.MONTH
         ])
 
     def close(self):

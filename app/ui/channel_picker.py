@@ -24,7 +24,8 @@ class ChannelPicker(QDialog):
         self.device = QComboBox()
         self.device.addItem("全部录像机", "")
         for d in self.devices.values():
-            self.device.addItem(f"{d.name} · {d.host}", d.id)
+            self.device.addItem(d.display_name, d.id)
+            self.device.setItemData(self.device.count() - 1, d.host, Qt.ItemDataRole.ToolTipRole)
         row.addWidget(self.device, 1)
         connect = QPushButton("连接所选录像机")
         connect.clicked.connect(self.connect_selected)
@@ -83,7 +84,7 @@ class ChannelPicker(QDialog):
                 if self.candidates is not None and (d.id, ch.channel_no) not in self.candidates:
                     continue
                 ref = WallChannel(d.id, ch.channel_no, d.channel_label(ch))
-                text = f"{d.name} · {ref.label} · 通道 {ch.display_index}" + ("" if ch.online else " · 离线")
+                text = f"{d.display_name} · {ref.label} · 通道 {ch.display_index}" + ("" if ch.online else " · 离线")
                 item = QListWidgetItem(text, self.list)
                 item.setToolTip(f"{text} · {d.host} · {ch.name} · SDK {ch.channel_no}")
                 item.setData(Qt.ItemDataRole.UserRole, ref)

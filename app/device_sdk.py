@@ -130,7 +130,17 @@ class DeviceSDK:
                     except Exception as exc:
                         stop_error = stop_error or exc
             finally:
-                self._stop("logout", handle)
+                try:
+                    self._call("logout", handle)
+                except Exception:
+                    with self._lock:
+                        self._session_locks[handle] = locks
+                    raise
+                with self._lock:
+                    self._handles.pop(handle, None)
+                    for stream in streams:
+                        self._streams.pop(stream, None)
+                        self._handles.pop(stream, None)
             if stop_error is not None:
                 raise stop_error
 
@@ -198,6 +208,7 @@ class DeviceSDK:
         return locks[lane]
 
     def _start_stream(self, method, stop_method, handle, *args, **kwargs):
+        software_only = kwargs.pop("software_only", False)
         # Pin native operations on a channel to the same lock, including stop and capture.
         channel = args[0] if args else kwargs.get("channel", kwargs.get("channel_no"))
         lock = self._session_lock(handle, channel % self.STREAM_LANES)
@@ -208,7 +219,7 @@ class DeviceSDK:
             stream = self._start(method, handle, *args, **kwargs)
             with self._lock:
                 self._streams[stream] = (handle, stop_method, lock)
-                if (self._hardware_decode and not self._shutdown.is_set()
+                if (self._hardware_decode and not software_only and not self._shutdown.is_set()
                         and stop_method in ("stop_realplay", "stop_playback")
                         and hasattr(self._handles[stream][0], "try_hardware_decode")):
                     if not self._decoder_running:
@@ -224,16 +235,28 @@ class DeviceSDK:
 
     def _stop_stream(self, handle):
         lock = self._stream_lock(handle)
-        if lock is not None:
-            with lock:
-                self._release_stream(handle)
+        if lock is None:
+            with self._lock:
+                if handle in self._streams:
+                    raise RuntimeError("注销中，等待旧视频连接释放")
+            return
+        with lock:
+            self._release_stream(handle)
 
     def _release_stream(self, handle):
         with self._lock:
             self._decoder_tasks.pop(handle, None)
-            stream = self._streams.pop(handle, None)
+            stream = self._streams.get(handle)
         if stream is not None:
-            self._stop(stream[1], handle)
+            if stream[1] == "stop_realplay":
+                # Keep both mappings until the vendor confirms teardown.
+                self._call("stop_realplay", handle)
+                with self._lock:
+                    self._handles.pop(handle, None)
+            else:
+                self._stop(stream[1], handle)
+            with self._lock:
+                self._streams.pop(handle, None)
 
     def _call_stream(self, method, handle, *args):
         lock = self._stream_lock(handle)
@@ -247,6 +270,26 @@ class DeviceSDK:
 
     def stop_realplay(self, handle):
         self._stop_stream(handle)
+
+    def supports_preview_frames(self, handle):
+        with self._lock:
+            target = self._handles.get(handle)
+        return bool(target and callable(getattr(target[0], "preview_frames", None)))
+
+    def preview_frames(self, handle):
+        lock = self._stream_lock(handle)
+        if lock is None:
+            return None
+        with lock:
+            backend, native = self._target(handle)
+            query = getattr(backend, "preview_frames", None)
+            return query(native) if query else None
+
+    def preview_recovering(self, handle):
+        with self._lock:
+            target = self._handles.get(handle)
+        query = getattr(target[0], "preview_recovering", None) if target else None
+        return query(target[1]) if query else 0.0
 
     def preview_last_data(self, handle):
         with self._lock:

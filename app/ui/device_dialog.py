@@ -113,9 +113,14 @@ class DeviceDialog(QDialog):
         self.enabled_chk = QCheckBox("启用该设备（启动或一键连接时自动登录）")
         self.enabled_chk.setChecked(dev.enabled if dev else True)
 
-        form.addRow("设备名称*:", self.name_edit)
+        form.addRow("设备名称:", self.name_edit)
         form.addRow("所属分组:", self.group_combo)
         form.addRow("设备品牌", self.vendor_combo)
+        self.kind = QComboBox()
+        for key, text in (("auto", "自动识别"), ("camera", "单通道摄像头"), ("recorder", "录像机")):
+            self.kind.addItem(text, key)
+        self.kind.setCurrentIndex(self.kind.findData(dev.device_kind if dev else "auto"))
+        form.addRow("列表类型", self.kind)
         form.addRow("IP / 地址*:", self.host_edit)
         form.addRow("SDK 端口*:", self.port_spin)
         form.addRow("网页管理地址", self.web_url_edit)
@@ -237,15 +242,13 @@ class DeviceDialog(QDialog):
         if self.web_url_edit.text().strip() and device_management_url("", self.web_url_edit.text()).isEmpty():
             QMessageBox.warning(self, "网页管理地址无效", "请输入完整的 HTTP 或 HTTPS 地址，地址中请勿包含用户名或密码。")
             return
-        if not self.name_edit.text().strip():
-            self.name_edit.setText(self.host_edit.text().strip())
         self.accept()
 
     def build_config(self) -> DeviceConfig:
         base_id = self._editing.id if self._editing else None
         cfg = DeviceConfig(
-            vendor=self._vendor,
-            name=self.name_edit.text().strip() or self.host_edit.text().strip(),
+            vendor=self._vendor, device_kind=self.kind.currentData(),
+            name=self.name_edit.text().strip(),
             host=self.host_edit.text().strip(),
             web_url=self.web_url_edit.text().strip(),
             port=self.port_spin.value(),
@@ -259,4 +262,6 @@ class DeviceDialog(QDialog):
             cfg.id = base_id
             cfg.channel_remarks = self._editing.channel_remarks.copy()
             cfg.channel_order = self._editing.channel_order
+        if not cfg.name:
+            cfg.name = cfg.display_name
         return cfg

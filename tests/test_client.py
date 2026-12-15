@@ -1628,7 +1628,13 @@ class TestSurveillanceClient(unittest.TestCase):
                 old_handles = set(sdk.live)
                 selected = win.device_tree.topLevelItem(1).child(1)
                 win._on_tree_double_clicked(selected, 0)
-                self._wait_until(lambda: bool(sdk.live) and sdk.logins == ["first", "second"])
+                # The login worker records its call before Qt publishes channels.
+                # A retiring first-device stream can still be in sdk.live then.
+                self._wait_until(lambda: any(
+                    slot.assignment and slot.assignment.device_id == second.id
+                    and slot.assignment.real_handle in sdk.live for slot in win.video_grid.slots
+                ))
+                self.assertEqual(sdk.logins, ["first", "second"])
                 self.assertEqual(win._active_device_id, second.id)
                 self._wait_until(lambda: not (old_handles & set(sdk.live)))
                 self.assertEqual(win.video_grid.total_pages(), 5)
@@ -1779,20 +1785,136 @@ class TestSurveillanceClient(unittest.TestCase):
             memory = StreamMemory(path)
             memory.configure(cfg)
             self.assertEqual(memory.preferred(device.id, 33), 0)
-            clock.return_value += memory.SHORT + 1
+            clock.return_value += memory.DAY + 1
             self.assertIsNone(memory.preferred(device.id, 33))
             self.assertEqual(memory.preferred(device.id, 34), 0)
             memory.observe(device.id, 33, sub=False)
-            clock.return_value += memory.SHORT + 1
+            clock.return_value += memory.DAY + 1
             self.assertEqual(memory.preferred(device.id, 33), 0)
             memory.observe(device.id, 33, sub=True)
             self.assertEqual(memory.preferred(device.id, 33), 1)
             clock.return_value += memory.WEEK
+            self.assertEqual(memory.preferred(device.id, 34), 0)
+            clock.return_value += memory.MONTH
             self.assertIsNone(memory.preferred(device.id, 34))
             memory.configure(replace(cfg, devices=[replace(device, host="new.local")]), edited=True)
             self.assertFalse(memory.entries)
             memory.close()
             self.assertFalse(path.exists())
+
+    def test_stream_memory_stages_and_success_reset(self):
+        memory = StreamMemory()
+        with patch("app.stream_memory.time", return_value=100.0) as clock:
+            for duration in (86400, 7 * 86400, 30 * 86400):
+                memory.observe("A", 1, sub=False)
+                clock.return_value += duration - 1
+                self.assertEqual(memory.preferred("A", 1), 0)
+                memory.observe("A", 1, sub=False)  # Concurrent fallback cannot extend expiry.
+                clock.return_value += 1
+                self.assertIsNone(memory.preferred("A", 1))
+            memory.observe("A", 1, sub=True)
+            clock.return_value += 29 * 86400
+            self.assertEqual(memory.preferred("A", 1), 1)
+            memory.observe("A", 1, sub=False)
+            clock.return_value += 86400
+            self.assertIsNone(memory.preferred("A", 1))
+
+    def test_first_sub_timeout_ignores_reconnect_and_then_respects_live_grace(self):
+        sdk = SimulatedSDK()
+        activity = {}
+        sdk.preview_last_data = lambda handle: activity.get(handle, 0)
+        sdk.preview_recovering = lambda handle: 100.1 if handle == 1 else 120
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            item = ("A", "A", 1, 33, "门口")
+            grid.play_in_slot(0, *item)
+            slot = grid.slots[0]
+            self._wait_until(lambda: slot.assignment)
+            clock.return_value = 101.49
+            grid._check_previews()
+            self.assertEqual(slot.assignment.stream_type, 1)
+            clock.return_value = 101.5
+            grid._check_previews()
+            self._wait_until(lambda: slot.assignment and slot.assignment.stream_type == 0)
+            self.assertIsNone(grid.memory.preferred("A", 33))
+            activity[2] = clock.return_value = 102
+            grid._check_previews()
+            self.assertEqual(grid.memory.preferred("A", 33), 0)
+            clock.return_value = 123
+            grid._check_previews()
+            self.assertEqual(slot.assignment.real_handle, 2)
+            clock.return_value = 132
+            grid._check_previews()
+            self.assertIsNone(slot.assignment)
+            self.assertIn(0, grid._retries)
+
+    def test_sub_no_frame_software_then_main_only_after_frame(self):
+        sdk = SimulatedSDK()
+        frames = {1: 0, 2: 0, 3: 9}
+        sdk.preview_frames = lambda handle: frames[handle]
+        sdk.preview_last_data = lambda handle: clock.return_value
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        slot = grid.slots[0]
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            item = ("A", "A", 1, 33, "门口")
+            grid.play_in_slot(0, *item)
+            for handle in (1, 2, 3):
+                self._wait_until(lambda: slot.assignment and slot.assignment.real_handle == handle)
+                self.assertEqual(slot.assignment.stream_type, int(handle != 3))
+                self.assertEqual(grid._preview_requests[0].software_only, handle == 2)
+                clock.return_value += 1
+                grid._check_previews()
+                grid._preview_requests[0].frame_future.result(timeout=2)
+                self.assertIsNone(grid.memory.preferred("A", 33))
+                clock.return_value += 7
+                grid._check_previews()
+            self.assertEqual(grid.memory.preferred("A", 33), 0)
+            grid.play_in_slot(0, *item)
+            self._wait_until(lambda: slot.assignment)
+            self.assertEqual(slot.assignment.stream_type, 0)
+
+    def test_silent_main_and_sub_do_not_poison_cache(self):
+        sdk = SimulatedSDK()
+        sdk.preview_last_data = lambda handle: 0
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            grid.play_in_slot(0, "A", "A", 1, 33, "门口")
+            slot = grid.slots[0]
+            self._wait_until(lambda: slot.assignment)
+            clock.return_value += 1.5
+            grid._check_previews()
+            self._wait_until(lambda: slot.assignment and slot.assignment.stream_type == 0)
+            clock.return_value += 8
+            grid._check_previews()
+            self.assertIsNone(slot.assignment)
+            self.assertFalse(grid.memory.entries)
+
+    def test_late_disabled_probe_beats_stale_history_and_dahua_uses_data(self):
+        backend = SimulatedSDK()
+        sdk = DeviceSDK(None, backend)
+        self.addCleanup(sdk.cleanup)
+        user = sdk.login("test", 37777, "", "", vendor="dahua").user_id
+        activity = {}
+        backend.preview_last_data = lambda handle: activity.get(handle, 0)
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            grid.memory.observe("A", 33, sub=True)
+            grid.play_in_slot(0, "A", "A", user, 33, "门口")
+            slot = grid.slots[0]
+            self._wait_until(lambda: slot.assignment)
+            self.assertEqual(slot.assignment.stream_type, 1)
+            grid.accept_stream_info("A", user, {33: False})
+            self._wait_until(lambda: slot.assignment and slot.assignment.stream_type == 0)
+            self.assertFalse(grid._preview_requests[0].has_counter)
+            self.assertEqual(grid.memory.preferred("A", 33), 1)
+            activity[backend.next_handle] = clock.return_value = 100.5
+            grid._check_previews()
+            self.assertEqual(grid.memory.preferred("A", 33), 0)
+            self.assertEqual(grid.memory.entries["A:33"][0], "confirmed")
 
     def test_stream_settings_and_manual_redetect(self):
         store = Mock(spec=ConfigStore)
@@ -2478,6 +2600,187 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual((edited.id, edited.host), (existing.id, "192.0.2.10"))
         finally:
             edit.close()
+
+    def test_tree_compact_camera_and_restore_after_login(self):
+        camera = DeviceConfig(name="门口", host="192.0.2.31")
+        recorder = DeviceConfig(name="库房", host="192.0.2.32", device_kind="recorder")
+        cfg = AppConfig(devices=[camera, recorder], auto_connect_on_start=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            for launch in range(2):
+                win = MainWindow(SimulatedSDK(), store, cfg)
+                try:
+                    for dev in cfg.devices:
+                        session = win.device_manager.get_session(dev.id)
+                        session.status = "online"
+                        session.single_camera = True
+                        session.channels = [ChannelInfo(1, "通道1")]
+                    win._rebuild_device_tree()
+                    group = win.device_tree.topLevelItem(1)
+                    leaf, parent = group.child(0), group.child(1)
+                    self.assertEqual((leaf.text(0), leaf.childCount(), parent.childCount()), ("门口", 0, 1))
+                    self.assertIn(camera.host, leaf.toolTip(0))
+                    if not launch:
+                        self.assertFalse(parent.isExpanded())
+                        parent.setExpanded(True)
+                        win._select_channel_in_tree(camera.id, 1)
+                    self.assertTrue(parent.isExpanded())
+                    self.assertIs(win.device_tree.currentItem(), leaf)
+                    self.assertEqual(win._selected_device_id(), camera.id)
+                    with patch.object(win.views, "navigate") as navigate:
+                        win._on_tree_double_clicked(leaf, 0)
+                        self.assertEqual(navigate.call_args.args[0].channel_no, 1)
+                    self.assertFalse(win.sdk.live)
+                finally:
+                    win.close()
+            self.assertNotIn(camera.host, (Path(tmp) / "tree.ini").read_text(encoding="utf8"))
+
+    def test_tree_and_health_settings_roundtrip(self):
+        cfg = AppConfig(devices=[DeviceConfig(name="IPC", host="camera", device_kind="camera")],
+                        tree_mode="collapse", remember_selection=False, show_device_ip=True,
+                        expand_new_groups=False, expand_new_recorders=True,
+                        compact_cameras=False, first_frame_timeout=12, preview_stall_timeout=35)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            value = store._decode_config(store._encode_config(cfg, include_local_paths=True))
+            self.assertEqual(value.devices[0].device_kind, "camera")
+            for key in ("tree_mode", "remember_selection", "show_device_ip", "compact_cameras",
+                        "expand_new_groups", "expand_new_recorders",
+                        "first_frame_timeout", "preview_stall_timeout"):
+                self.assertEqual(getattr(value, key), getattr(cfg, key))
+            cfg.first_frame_timeout = 0
+            with self.assertRaises(ValueError):
+                store._decode_config(store._encode_config(cfg, include_local_paths=True))
+
+    def test_video_only_audio_request_keeps_picture(self):
+        sdk = SimulatedSDK()
+        sdk.preview_audio_config = Mock(return_value=(False, False))
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=1)
+        self.addCleanup(grid.shutdown)
+        errors = []
+        grid.sound_error.connect(errors.append)
+        grid.play_in_slot(0, "A", "A", 1, 33, "门口")
+        self._wait_until(lambda: grid.slots[0].assignment)
+        sdk.preview_audio_config.assert_not_called()
+        handle = grid.slots[0].assignment.real_handle
+        grid.toggle_sound(0)
+        self._wait_until(lambda: bool(errors))
+        self.assertIn("仅视频", errors[0])
+        self.assertIn(handle, sdk.live)
+        self.assertFalse(sdk.sounding)
+
+    def test_native_preview_generation_and_failed_stop(self):
+        sdk = HikSDK()
+        dll = sdk._dll = Mock()
+        dll.NET_DVR_RealPlay_V40.return_value = 9
+        dll.NET_DVR_StopRealPlay.side_effect = [False, True, True]
+        dll.NET_DVR_GetLastError.return_value = 7
+        with patch.object(sdk, "_require_dll", return_value=dll):
+            sdk.start_realplay(1, 33, 42)
+            old = dll.NET_DVR_RealPlay_V40.call_args.args[-1]
+            sdk._on_preview_data(9, 3, None, 100, old)
+            self.assertEqual(sdk.preview_last_data(9), 0)
+            sdk._on_exception(0x8005, 1, 9, None)
+            self.assertTrue(sdk.preview_recovering(9))
+            sdk._on_preview_data(9, 2, None, 100, old)
+            self.assertFalse(sdk.preview_recovering(9))
+            with self.assertRaises(HikSDKError):
+                sdk.stop_realplay(9)
+            self.assertGreater(sdk.preview_last_data(9), 0)
+            sdk.stop_realplay(9)
+            sdk.start_realplay(2, 33, 42)
+            sdk._on_preview_data(9, 2, None, 100, old)
+            self.assertEqual(sdk.preview_last_data(9), 0)
+            sdk.stop_realplay(9)
+            self.assertIsNone(sdk.preview_last_data(9))
+
+    def test_dahua_recycled_preview_and_failed_release(self):
+        sdk = DahuaSDK()
+        sdk._dll = dll = Mock()
+        dll.CLIENT_RealPlayEx.return_value = 8
+        dll.CLIENT_GetLastError.return_value = 23
+        dll.CLIENT_StopRealPlayEx.side_effect = [False, True, True]
+        sdk.start_realplay(1, 0, 12)
+        old = dll.CLIENT_SetRealDataCallBackEx2.call_args.args[2]
+        sdk._on_preview_data(8, 0, None, 5, 0, old)
+        with self.assertRaises(RuntimeError):
+            sdk.stop_realplay(8)
+        self.assertGreater(sdk.preview_last_data(8), 0)
+        sdk.stop_realplay(8)
+        sdk.start_realplay(2, 0, 12)
+        sdk._on_preview_data(8, 0, None, 5, 0, old)
+        self.assertEqual(sdk.preview_last_data(8), 0)
+        sdk.stop_realplay(8)
+        dll.CLIENT_SetRealDataCallBackEx2.return_value = 0
+        sdk.start_realplay(3, 0, 12)
+        self.assertIsNone(sdk.preview_last_data(8))
+        sdk.logout(3)
+        self.assertNotIn(8, sdk._monitor.streams)
+
+    def test_preview_frozen_frames_do_not_restart_healthy_tile(self):
+        sdk = SimulatedSDK()
+        now = [100.0]
+        sdk.preview_last_data = lambda handle: now[0]
+        sdk.preview_frames = lambda handle: 5 if handle == frozen else int(now[0])
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", side_effect=lambda: now[0]):
+            for idx in range(2):
+                grid.play_in_slot(idx, "A", "A", 1, 33 + idx, "门口", stream_type=0)
+            self._wait_until(lambda: all(s.assignment for s in grid.slots[:2]))
+            frozen, healthy = [s.assignment.real_handle for s in grid.slots[:2]]
+            for elapsed in (1, 2, 5, 10, 15, 20, 23):
+                now[0] = 100 + elapsed
+                grid._check_previews()
+                for request in grid._preview_requests.values():
+                    if request.frame_future:
+                        request.frame_future.result(timeout=2)
+            self._wait_until(lambda: grid.slots[0].assignment and sdk.next_handle == 3)
+            self.assertTrue(grid._preview_requests[0].software_only)
+            self.assertEqual(grid.slots[1].assignment.real_handle, healthy)
+
+    def test_preview_sdk_grace_and_software_retry(self):
+        sdk = SimulatedSDK()
+        sdk.preview_last_data = lambda handle: now[0]
+        sdk.preview_frames = lambda handle: 0
+        sdk.preview_recovering = lambda handle: 107
+        now = [100.0]
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=1)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", side_effect=lambda: now[0]):
+            grid.play_in_slot(0, "A", "A", 1, 33, "门口", stream_type=0)
+            self._wait_until(lambda: grid.slots[0].assignment)
+            now[0] = 101
+            grid._check_previews()
+            grid._preview_requests[0].frame_future.result(timeout=2)
+            now[0] = 109
+            grid._check_previews()
+            # No picture yet. Even an active SDK reconnect cannot delay software retry.
+            self._wait_until(lambda: grid.slots[0].assignment and sdk.next_handle == 2)
+            self.assertTrue(grid._preview_requests[0].software_only)
+            self.assertEqual(len(sdk.live), 1)
+
+    def test_failed_stop_blocks_reuse_and_keeps_router_handle(self):
+        backend = SimulatedSDK()
+        sdk = DeviceSDK(backend, None)
+        self.addCleanup(sdk.cleanup)
+        user = sdk.login("test", 8000, "", "").user_id
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=1)
+        self.addCleanup(grid.shutdown)
+        grid.play_in_slot(0, "A", "A", user, 33, "门口")
+        self._wait_until(lambda: grid.slots[0].assignment)
+        original = grid.slots[0].assignment.real_handle
+        stop = backend.stop_realplay
+        backend.stop_realplay = Mock(side_effect=RuntimeError("busy"))
+        grid.play_in_slot(0, "A", "A", user, 34, "库房")
+        self._wait_until(lambda: 0 in grid._retries)
+        self.assertEqual(backend.next_handle, 1)
+        self.assertIn(original, sdk._streams)
+        backend.stop_realplay = stop
+        grid.retry_failed_previews()
+        self._wait_until(lambda: grid.slots[0].assignment)
+        self.assertNotIn(original, sdk._streams)
+        self.assertEqual(list(backend.live.values())[0][0], 34)
 
     def test_adding_device_preserves_tree_collapse_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4087,7 +4390,11 @@ class TestSurveillanceClient(unittest.TestCase):
                 saved = store._decode_config(store._encode_config(cfg, include_local_paths=local))
                 self.assertEqual(saved.hardware_decode, local)
                 self.assertEqual(saved.preview_buffer, 6)
-            for field, value in (("substream_timeout", 0), ("substream_timeout", True),
+            self.assertEqual(saved.substream_timeout, 1.5)
+            for timeout in (1.2, 2, 10):
+                raw = store._encode_config(replace(cfg, substream_timeout=timeout), include_local_paths=True)
+                self.assertEqual(store._decode_config(raw).substream_timeout, timeout)
+            for field, value in (("substream_timeout", 1.25), ("substream_timeout", 0), ("substream_timeout", True),
                                  ("detect_streams", 1), ("remember_streams", "true"), ("low_load_preview", None)):
                 with self.assertRaises(ValueError):
                     store._decode_config(store._encode_config(replace(cfg, **{field: value}), include_local_paths=True))

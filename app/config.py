@@ -111,6 +111,7 @@ DEFAULT_AUTO_GRID = 9
 # (global starts per grid, starts per recorder)
 PREVIEW_LIMITS = {"compatible": (4, 2), "balanced": (6, 4), "fast": (8, 4)}
 DEFAULT_STREAM = 1
+DEFAULT_SUBSTREAM_TIMEOUT = 1.5
 AUTO_STREAM = 2  # UI preference only. Vendor calls always receive 0 or 1.
 DEFAULT_GROUP = "默认分组"
 STARTUP_CONNECT_MODES = ("first", "all", "none")
@@ -134,6 +135,11 @@ class DeviceConfig:
     vendor: str = "hikvision"
     web_url: str = ""
     channel_order: tuple[int, ...] = ()
+    device_kind: str = "auto"
+
+    @property
+    def display_name(self):
+        return self.name if self.name.strip() and self.name.strip() != self.host else f"设备 {self.id[:6]}"
 
     @property
     def endpoint(self) -> tuple[str, str, int]:
@@ -159,6 +165,7 @@ class DeviceConfig:
         order = raw.get("channel_order")
         return cls(
             vendor=vendor,
+            device_kind=raw.get("device_kind") if raw.get("device_kind") in ("camera", "recorder") else "auto",
             id=str(raw.get("id") or uuid.uuid4().hex[:12]),
             name=str(raw.get("name") or ""),
             host=str(raw.get("host") or ""),
@@ -333,7 +340,15 @@ class AppConfig:
     hardware_decode: bool = False
     detect_streams: bool = True
     remember_streams: bool = True
-    substream_timeout: int = 2
+    substream_timeout: float = DEFAULT_SUBSTREAM_TIMEOUT
+    first_frame_timeout: int = 8
+    preview_stall_timeout: int = 20
+    tree_mode: str = "remember"
+    compact_cameras: bool = True
+    expand_new_groups: bool = True
+    expand_new_recorders: bool = False
+    remember_selection: bool = True
+    show_device_ip: bool = False
     low_load_preview: bool = True
     aspect_mode: str = "original"
     views: list[WallLayout] = field(default_factory=list)
@@ -478,6 +493,13 @@ class ConfigStore:
             raise ValueError("自动高清设置无效")
 
         interaction = {key: raw.get(key, True) for key in ("locate_auto_page", "locate_priority", "sync_channel_tree")}
+        interaction.update({key: raw.get(key, default) for key, default in (
+            ("expand_new_groups", True), ("expand_new_recorders", False),
+            ("compact_cameras", True), ("remember_selection", True), ("show_device_ip", False)
+        )})
+        tree_mode = raw.get("tree_mode", "remember")
+        if tree_mode not in ("remember", "expand", "collapse"):
+            raise ValueError("设备列表展开方式无效")
         click = raw.get("channel_double_click", "locate")
         highlight = raw.get("highlight_seconds", 3)
         missing = raw.get("missing_channel", "empty")
@@ -589,9 +611,13 @@ class ConfigStore:
         workers = raw.get("download_workers", 2)
         buffer = raw.get("preview_buffer", 0)
         hardware = raw.get("hardware_decode", False)
-        timeout = raw.get("substream_timeout", 2)
+        timeout = raw.get("substream_timeout", DEFAULT_SUBSTREAM_TIMEOUT)
+        first = raw.get("first_frame_timeout", 8)
+        stall = raw.get("preview_stall_timeout", 20)
+        if type(first) is not int or not 3 <= first <= 30 or type(stall) is not int or not 10 <= stall <= 120:
+            raise ValueError("预览超时时间无效")
         options = {key: raw.get(key, True) for key in ("detect_streams", "remember_streams", "low_load_preview")}
-        if (type(timeout) is not int or not 1 <= timeout <= 10
+        if (type(timeout) not in (int, float) or not 1 <= timeout <= 10 or round(timeout, 1) != timeout
                 or any(type(value) is not bool for value in options.values())):
             raise ValueError("码流检测或低负载预览设置无效")
         if type(buffer) is not int or buffer not in (0, 1, 6, 15) or type(hardware) is not bool:
@@ -612,6 +638,7 @@ class ConfigStore:
         return AppConfig(
             devices=devices,
             layouts=layouts, default_layout=default_layout, auto_hd=auto_hd, hd_limit=hd_limit,
+            tree_mode=tree_mode, first_frame_timeout=first, preview_stall_timeout=stall,
             channel_double_click=click, highlight_seconds=highlight, missing_channel=missing, **interaction,
             aspect_mode=aspect, views=views, favorites=favorites,
             startup_view=startup if startup in [*targets, "last", "favorites"] else "",
@@ -653,6 +680,10 @@ class ConfigStore:
             "preview_mode": cfg.preview_mode,
             "preview_buffer": cfg.preview_buffer,
             "substream_timeout": cfg.substream_timeout,
+            "first_frame_timeout": cfg.first_frame_timeout, "preview_stall_timeout": cfg.preview_stall_timeout,
+            "expand_new_groups": cfg.expand_new_groups, "expand_new_recorders": cfg.expand_new_recorders,
+            "tree_mode": cfg.tree_mode, "compact_cameras": cfg.compact_cameras,
+            "remember_selection": cfg.remember_selection, "show_device_ip": cfg.show_device_ip,
             "detect_streams": cfg.detect_streams,
             "remember_streams": cfg.remember_streams,
             "low_load_preview": cfg.low_load_preview,
