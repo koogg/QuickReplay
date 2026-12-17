@@ -44,7 +44,7 @@ class DeviceImportDialog(QDialog):
         self.recheck.clicked.connect(self.preview)
         self.recheck.setEnabled(False)
         options.addWidget(self.recheck)
-        layout.addWidget(QLabel("表格中的密码为明文，建议在这里填写统一密码。导入只新增设备，不会覆盖记录或立即连接。"))
+        layout.addWidget(QLabel("表格中的密码和密钥为明文，请妥善保管。导入只新增设备，不会覆盖记录或立即连接。"))
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["行号", "设备名称", "品牌", "地址 / 服务端口", "分组", "校验结果"])
         self.table.verticalHeader().hide()

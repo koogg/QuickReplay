@@ -1405,6 +1405,18 @@ class VideoGridWidget(QWidget):
                             stream_fallback=request.stream_fallback, software_only=True,
                             explicit_failure=request.explicit_failure)
                         continue
+                    # A key can be accepted before any encrypted data arrives. Zero
+                    # frames alone cannot distinguish a wrong key from a bad codec.
+                    keyed = getattr(self.sdk, "uses_stream_key", None)
+                    if (no_frame and request.software_only and request.frames == 0
+                            and callable(keyed) and keyed(assignment.user_id) is True):
+                        hint = "已收流但未解码，请核对码流密钥或编码"
+                        self.slots[idx].set_idle(hint)
+                        self.slots[idx].title_label.setText(item[4])
+                        self.slots[idx].title_label.setToolTip(hint)
+                        self.log_emitted.emit("WARN", f"[{item[1]} · {item[4]}] {hint}，已暂停自动重试")
+                        self._retries[idx] = _PreviewRetry(item, assignment.stream_type, 0, float("inf"))
+                        continue
                     if (decode and request.software_only and assignment.stream_type == 0
                             and self._detect and not request.stream_fallback
                             and not self._sub_disabled(item[0], item[2], item[3])

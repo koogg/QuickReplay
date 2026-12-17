@@ -44,6 +44,7 @@ class ExportDialog(QDialog):
         self.future = None
         # Mixed batches use local row IDs; the SDK only receives the native channel.
         self.sources = dict(sources or {})
+        self._verify_channels = set()
         self._lost = {}
         self._folders = {}
         for device, _, _, name in self.sources.values():
@@ -277,6 +278,12 @@ class ExportDialog(QDialog):
         self.destination = path if self.batch else path.parent
         self._split_minutes = self.split.currentData()
         self._cancel.clear()
+        # Keep only the verification flag. A session may close before remux starts.
+        keyed = getattr(self.sdk, "uses_stream_key", None)
+        self._verify_channels = {
+            ch for ch in channels if callable(keyed)
+            and keyed(self.sources[ch][1] if self.sources else self.user_id) is True
+        }
         self._percent = dict.fromkeys(channels, 0)
         self._set_running(True)
         self.cancel_button.setText("取消")
@@ -507,7 +514,9 @@ class ExportDialog(QDialog):
             if ffmpeg:
                 self._progress.emit(channel, 92, "正在封装 MP4…")
                 mp4 = staging / "converted.mp4"
-                ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set, parts=parts)
+                options = {"verify_frame": True} if channel in self._verify_channels else {}
+                ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set,
+                                          parts=parts, **options)
                 if self._cancel.is_set():
                     return None, "已取消导出"
                 if ok:
@@ -518,14 +527,15 @@ class ExportDialog(QDialog):
             if self._cancel.is_set():
                 return None, "已取消导出"
             if result == raw:
+                hint = "请核对码流密钥、录像加密和编码格式。" if channel in self._verify_channels else ""
                 if parts:
                     cleanup = False
                     saved = self._keep_parts(staging, path)
-                    return None, f"未合并，原始录像分片已保留：{saved}"
+                    return None, f"{hint}未合并，原始录像分片已保留：{saved}"
                 # Never publish an unverified download over an existing MP4.
                 original = path.with_suffix(f".{uuid.uuid4().hex[:8]}.raw")
                 raw.rename(original)
-                return None, f"MP4 未生成，原始录像另存为 {original}"
+                return None, f"{hint}MP4 未生成，原始录像另存为 {original}"
             if overwrite:
                 before = self._overwrite_stat
                 now = path.stat()

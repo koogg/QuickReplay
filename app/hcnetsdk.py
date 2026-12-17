@@ -653,6 +653,26 @@ class StreamFlags(dict):
             self.ratios[channel, stream] = width / height
 
 
+def stream_key_bytes(value: str, vendor: str = "hikvision") -> bytes:
+    if value == "":
+        return b""
+    if vendor != "hikvision":
+        raise ValueError("仅海康设备支持码流解密密钥")
+    if isinstance(value, str) and value.isprintable() and value.strip():
+        raw = value.encode("utf-8")
+        if len(raw) == 16:
+            return raw
+        if len(value) == 6 and value.isascii() and value.isalnum():
+            # Preserve the device code verbatim as a C string. Provide all 16
+            # readable bytes even when the SDK copies the entire key field.
+            return raw.ljust(16, b"\0")
+    raise ValueError("请输入设备页面的 6 位字母或数字密钥，或 16 字节可打印文本")
+
+
+class StreamKeyError(RuntimeError):
+    retryable = False
+
+
 class HikSDKError(RuntimeError):
     def __init__(self, message: str, error_code: int = -1):
         self.error_code = error_code
@@ -890,6 +910,9 @@ class HikSDK:
 
         dll.NET_DVR_Logout.argtypes = [LONG]
         dll.NET_DVR_Logout.restype = BOOL
+        if hasattr(dll, "NET_DVR_SetSDKSecretKey"):
+            dll.NET_DVR_SetSDKSecretKey.argtypes = [LONG, ctypes.c_char_p]
+            dll.NET_DVR_SetSDKSecretKey.restype = BOOL
 
         dll.NET_DVR_RenderPrivateData.argtypes = [LONG, ctypes.c_int, BOOL]
         dll.NET_DVR_RenderPrivateData.restype = BOOL
@@ -1025,7 +1048,11 @@ class HikSDK:
         build = ver & 0xFF
         return f"V{major}.{minor}.{rev}.{build}"
 
-    def login(self, host: str, port: int, username: str, password: str) -> LoginResult:
+    def login(self, host: str, port: int, username: str, password: str, *, stream_key: str = "") -> LoginResult:
+        try:
+            key = stream_key_bytes(stream_key)
+        except ValueError as exc:
+            raise StreamKeyError(str(exc)) from exc
         dll = self._require_dll()
         login_info = NET_DVR_USER_LOGIN_INFO()
         login_info.sDeviceAddress = host.strip().encode("utf-8")[: NET_DVR_DEV_ADDRESS_MAX_LEN - 1]
@@ -1050,6 +1077,13 @@ class HikSDK:
         ip_start = int(v30.byStartDChan) or 33
 
         try:
+            if key:
+                setter = getattr(dll, "NET_DVR_SetSDKSecretKey", None)
+                if setter is None:
+                    raise StreamKeyError("当前海康 SDK 不支持设置码流密钥，请检查 SDK 版本")
+                if not setter(user_id, key):
+                    code = int(dll.NET_DVR_GetLastError())
+                    raise StreamKeyError(f"设置码流密钥失败（SDK 错误码 {code}），请核对密钥和设备支持情况")
             channels = self.enumerate_channels(user_id, analog_num, analog_start, ip_num, ip_start, retry_names=False)
         except Exception:
             self.logout(user_id)

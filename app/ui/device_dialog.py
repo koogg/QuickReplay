@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from app.config import DEFAULT_GROUP, VENDOR_PORTS, DeviceConfig
 from app.device_manager import DeviceManager
+from app.hcnetsdk import stream_key_bytes
 from app.ui.icons import app_icon, icon
 
 
@@ -63,7 +64,7 @@ class DeviceDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(12)
 
-        form = QFormLayout()
+        self.form = form = QFormLayout()
         form.setSpacing(10)
 
         self.name_edit = QLineEdit(dev.name if dev else "")
@@ -126,6 +127,11 @@ class DeviceDialog(QDialog):
         form.addRow("网页管理地址", self.web_url_edit)
         form.addRow("用户名*:", self.user_edit)
         form.addRow("密码*:", pwd_row)
+        self.key_edit = QLineEdit(dev.stream_key if dev else "")
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText("可选，6 位验证码或 16 字节密钥")
+        self.key_edit.setToolTip("填写海康「安全服务 → 加密密钥」中的原值，区分大小写。若与萤石云验证码同步，直接填 6 位，无需补零。清空后保存可移除密钥。")
+        form.addRow("码流解密密钥", self.key_edit)
         form.addRow("备注:", self.remark_edit)
         form.addRow("", self.enabled_chk)
 
@@ -160,6 +166,7 @@ class DeviceDialog(QDialog):
         self._update_vendor_hint()
 
     def _update_vendor_hint(self) -> None:
+        self.form.setRowVisible(self.key_edit, self._vendor == "hikvision")
         self.test_status_label.setText(f"{self.vendor_combo.currentText()}默认服务端口 {VENDOR_PORTS[self._vendor]}")
 
     def _on_toggle_pwd(self, checked: bool) -> None:
@@ -174,7 +181,14 @@ class DeviceDialog(QDialog):
             return False, "请填写登录用户名。"
         if not self.pwd_edit.text():
             return False, "请填写登录密码。"
+        try:
+            stream_key_bytes(self._stream_key(), self._vendor)
+        except ValueError as exc:
+            return False, str(exc)
         return True, ""
+
+    def _stream_key(self):
+        return self.key_edit.text() if self._vendor == "hikvision" else ""
 
     def _on_test_connection(self) -> None:
         ok, err = self._validate()
@@ -187,6 +201,7 @@ class DeviceDialog(QDialog):
         user = self.user_edit.text().strip()
         pwd = self.pwd_edit.text()
         vendor = self._vendor
+        key = self._stream_key()
 
         self.test_btn.setEnabled(False)
         self.test_status_label.setStyleSheet("color: #d29922;")
@@ -198,12 +213,14 @@ class DeviceDialog(QDialog):
 
         def _run() -> None:
             try:
-                res = manager.test_connection(host, port, user, pwd, vendor)
+                res = manager.test_connection(host, port, user, pwd, vendor, key)
                 online_cnt = sum(1 for c in res.channels if c.online)
                 msg = (
                     f"连接成功！序列号：{res.serial_number or '未知'}，"
                     f"共识别 {len(res.channels)} 路通道（在线 {online_cnt} 路）。"
                 )
+                if key:
+                    msg += " SDK 已接受密钥，尚未验证解密出画。"
                 worker.finished.emit(True, msg)
             except Exception as exc:
                 worker.finished.emit(False, f"连接失败：{exc}")
@@ -253,7 +270,7 @@ class DeviceDialog(QDialog):
             web_url=self.web_url_edit.text().strip(),
             port=self.port_spin.value(),
             username=self.user_edit.text().strip(),
-            password=self.pwd_edit.text(),
+            password=self.pwd_edit.text(), stream_key=self._stream_key(),
             group=self.group_combo.currentText().strip() or self.default_group,
             enabled=self.enabled_chk.isChecked(),
             remark=self.remark_edit.text().strip(),

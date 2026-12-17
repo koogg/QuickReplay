@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.hcnetsdk import ChannelInfo
+from app.hcnetsdk import ChannelInfo, stream_key_bytes
 from app.security import parse_hash
 from app.layouts import Layout, remap_positions
 
@@ -127,7 +127,7 @@ class DeviceConfig:
     host: str = ""
     port: int = 8000
     username: str = "admin"
-    password: str = ""
+    password: str = field(default="", repr=False)
     group: str = "默认分组"
     enabled: bool = True
     remark: str = ""
@@ -137,6 +137,7 @@ class DeviceConfig:
     channel_order: tuple[int, ...] = ()
     hidden_channels: tuple[int, ...] = ()
     device_kind: str = "auto"
+    stream_key: str = field(default="", repr=False)
 
     @property
     def display_name(self):
@@ -165,6 +166,8 @@ class DeviceConfig:
             vendor = "hikvision"
         order = raw.get("channel_order")
         hidden = raw.get("hidden_channels")
+        stream_key = raw.get("stream_key", "")
+        stream_key_bytes(stream_key, vendor)
         return cls(
             vendor=vendor,
             device_kind=raw.get("device_kind") if raw.get("device_kind") in ("camera", "recorder") else "auto",
@@ -174,7 +177,7 @@ class DeviceConfig:
             web_url=str(raw.get("web_url") or ""),
             port=int(raw.get("port") or VENDOR_PORTS[vendor]),
             username=str(raw.get("username") or "admin"),
-            password=str(raw.get("password") or ""),
+            password=str(raw.get("password") or ""), stream_key=stream_key,
             group=str(raw.get("group") or "默认分组"),
             enabled=bool(raw.get("enabled", True)),
             remark=str(raw.get("remark") or ""),

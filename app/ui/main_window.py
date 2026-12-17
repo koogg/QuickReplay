@@ -1116,7 +1116,7 @@ class MainWindow(QMainWindow):
             devices = [updated if item.id == dev_id else item for item in self.config.devices]
             if not self._commit_settings(devices=devices, groups=self.config.group_names()):
                 return
-            connection_fields = ("host", "port", "vendor", "username", "password", "enabled")
+            connection_fields = ("host", "port", "vendor", "username", "password", "stream_key", "enabled")
             if all(getattr(updated, field) == getattr(dev, field) for field in connection_fields):
                 self.device_manager.update_metadata(updated)
                 if updated.name != dev.name:

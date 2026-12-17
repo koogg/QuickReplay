@@ -3355,6 +3355,143 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertNotIn(original, sdk._streams)
         self.assertEqual(list(backend.live.values())[0][0], 34)
 
+    def test_stream_key_applied_before_enumeration_and_isolated(self):
+        from app.hcnetsdk import StreamKeyError
+        hik = HikSDK()
+        dll = hik._dll = Mock()
+        hik._initialized = True
+        dll.NET_DVR_Login_V40.side_effect = [11, 12, 13, 14]
+        dll.NET_DVR_GetLastError.return_value = 17
+        dll.NET_DVR_SetSDKSecretKey.side_effect = [True, True, False]
+        sdk = DeviceSDK(hik, None)
+        self.addCleanup(sdk.cleanup)
+        key = "0123456789abcdef"
+        def enumerate_after_key(user, *args, **kwargs):
+            if user != 12:
+                dll.NET_DVR_SetSDKSecretKey.assert_called_with(user, key.encode())
+            return []
+        with patch.object(hik, "enumerate_channels", side_effect=enumerate_after_key) as enum:
+            first = sdk.login("one", 8000, "user", "p", stream_key=key)
+            plain = sdk.login("two", 8000, "user", "p")
+            self.assertTrue(sdk.uses_stream_key(first.user_id))
+            self.assertFalse(sdk.uses_stream_key(plain.user_id))
+            sdk.logout(first.user_id)
+            self.assertFalse(sdk.uses_stream_key(first.user_id))
+            manager = DeviceManager(sdk)
+            self.addCleanup(manager.shutdown)
+            manager.test_connection("one", 8000, "user", "p", "hikvision", key)
+            self.assertEqual(dll.NET_DVR_SetSDKSecretKey.call_count, 2)
+            with self.assertRaises(StreamKeyError) as caught:
+                sdk.login("one", 8000, "user", "p", stream_key=key)
+            dll.NET_DVR_Logout.assert_called_with(14)
+            self.assertFalse(caught.exception.retryable)
+            self.assertNotIn(key, str(caught.exception))
+            self.assertEqual(enum.call_count, 3)
+
+    def test_stream_key_six_character_code_native_buffer(self):
+        import ctypes
+        from app.hcnetsdk import stream_key_bytes
+        self.assertEqual(stream_key_bytes(""), b"")
+        self.assertEqual(stream_key_bytes("0123456789abcdef"), b"0123456789abcdef")
+        self.assertEqual(stream_key_bytes("001234"), b"001234" + bytes(10))
+        sdk = HikSDK()
+        dll = sdk._dll = Mock()
+        sdk._initialized = True
+        dll.NET_DVR_Login_V40.return_value = 8
+        received = []
+
+        @ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p)
+        def setter(user, ptr):
+            received.append((user, ctypes.string_at(ptr), ctypes.string_at(ptr, 16)))
+            return 1
+
+        setter.argtypes = [ctypes.c_int32, ctypes.c_char_p]
+        dll.NET_DVR_SetSDKSecretKey = setter
+        with patch.object(sdk, "enumerate_channels", return_value=[]):
+            sdk.login("example.local", 8000, "user", "pass", stream_key="AbCdEf")
+        self.assertEqual(received, [(8, b"AbCdEf", b"AbCdEf" + bytes(10))])
+        sdk.logout(8)
+
+    def test_stream_key_missing_api_and_invalid_format(self):
+        from app.hcnetsdk import StreamKeyError
+        sdk = HikSDK()
+        dll = sdk._dll = Mock()
+        sdk._initialized = True
+        del dll.NET_DVR_SetSDKSecretKey
+        dll.NET_DVR_Login_V40.return_value = 3
+        for invalid in ("ABCDE", "ABCDEF1", "ABCDE ", "abc汉12", "K"*17, "K"*15 + chr(0), "汉"*16):
+            with self.assertRaises(StreamKeyError):
+                sdk.login("host", 8000, "u", "p", stream_key=invalid)
+        dll.NET_DVR_Login_V40.assert_not_called()
+        with self.assertRaisesRegex(StreamKeyError, "不支持"):
+            sdk.login("host", 8000, "u", "p", stream_key="K"*16)
+        dll.NET_DVR_Logout.assert_called_once_with(3)
+
+    def test_stream_key_mask_import_and_config(self):
+        from app.device_import import HEADERS, read_devices, template_bytes
+        from openpyxl import load_workbook
+        from PySide6.QtWidgets import QLineEdit
+        key = "AaB123"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "example.csv"
+            row = "A,海康,a.local,,,pass,,,,,"
+            path.write_text(",".join(HEADERS[:-1]) + chr(10) + row, encoding="utf8")
+            self.assertFalse(read_devices(path, (), "G")[0].device.stream_key)
+            path.write_text(",".join(HEADERS) + chr(10) + row + "," + key, encoding="utf8")
+            dev = read_devices(path, (), "G")[0].device
+            self.assertEqual(dev.stream_key, key)
+            self.assertNotIn(key, repr(dev))
+            xlsx = path.with_suffix(".xlsx")
+            xlsx.write_bytes(template_bytes())
+            book = load_workbook(xlsx)
+            sheet = book.active
+            self.assertEqual(sheet.column_dimensions["L"].number_format, "@")
+            for brand, value in (("海康", key), ("大华", key), ("海康", "ABCDE"), ("海康", 1234567890123456)):
+                sheet.append(["B", brand, "b.local", "", "", "pass", "", "", "", "", "", value])
+            book.save(xlsx)
+            book.close()
+            rows = read_devices(xlsx, (), "G")
+            self.assertEqual(rows[0].device.stream_key, key)
+            self.assertTrue(all(r.error and key not in r.error for r in rows[1:]))
+            store = ConfigStore(Path(tmp))
+            store.save(AppConfig(devices=[dev]))
+            self.assertNotIn(key.encode(), store.config_path.read_bytes())
+            self.assertEqual(store.load().devices[0].stream_key, key)
+            dlg = DeviceDialog(Mock(), dev)
+            self.addCleanup(dlg.deleteLater)
+            self.assertEqual(dlg.key_edit.echoMode(), QLineEdit.EchoMode.Password)
+            self.assertTrue(dlg._validate()[0])
+            self.assertEqual(dlg.build_config().stream_key, key)
+            dlg.key_edit.setText("abcde")
+            self.assertFalse(dlg._validate()[0])
+            dlg.vendor_combo.setCurrentIndex(dlg.vendor_combo.findData("dahua"))
+            self.assertTrue(dlg.key_edit.isHidden())
+            self.assertFalse(dlg.build_config().stream_key)
+
+    def test_stream_key_zero_frames_pauses_without_poisoning_cache(self):
+        sdk = SimulatedSDK()
+        sdk.uses_stream_key = lambda user: user == 1
+        sdk.preview_frames = lambda handle: 0
+        sdk.preview_last_data = lambda handle: clock.return_value
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()), grid_size=4)
+        self.addCleanup(grid.shutdown)
+        with patch("app.ui.video_grid.monotonic", return_value=100.0) as clock:
+            grid.play_in_slot(0, "A", "A", 1, 33, "门口")
+            for handle in (1, 2):
+                slot = grid.slots[0]
+                self._wait_until(lambda: slot.assignment and slot.assignment.real_handle == handle)
+                self.assertEqual(slot.assignment.stream_type, 1)
+                clock.return_value += 1
+                grid._check_previews()
+                grid._preview_requests[0].frame_future.result(timeout=2)
+                clock.return_value += 7
+                grid._check_previews()
+            clock.return_value += 600
+            grid._check_previews()
+            self.assertIn("密钥", slot.title_label.toolTip())
+            self.assertFalse(grid._preview_requests)
+            self.assertIsNone(grid.memory.preferred("A", 33))
+
     def test_device_import_excel_template_and_row_validation(self):
         from openpyxl import load_workbook
         from app.device_import import HEADERS, ImportFormatError, read_devices, template_bytes

@@ -10,8 +10,9 @@ import re
 from zipfile import ZipFile
 
 from app.config import DeviceConfig, VENDOR_PORTS
+from app.hcnetsdk import stream_key_bytes
 
-HEADERS = ("设备名称", "设备品牌", "IP或域名", "服务端口", "用户名", "密码", "分组", "列表类型", "启用", "网页管理地址", "备注")
+HEADERS = ("设备名称", "设备品牌", "IP或域名", "服务端口", "用户名", "密码", "分组", "列表类型", "启用", "网页管理地址", "备注", "码流解密密钥")
 SHEET = "设备清单"
 LIMIT = 1000
 MAX_BYTES = 5 * 1024 * 1024
@@ -51,7 +52,7 @@ def template_bytes() -> bytes:
         sheet.sheet_properties.pageSetUpPr.fitToPage = True
         sheet.sheet_properties.tabColor = "12675F"
         sheet.row_dimensions[1].height = 30
-        for cell, width in zip(sheet[1], (23, 16, 27, 14, 16, 20, 18, 17, 10, 36, 30)):
+        for cell, width in zip(sheet[1], (23, 16, 27, 14, 16, 20, 18, 17, 10, 36, 30, 26)):
             dim = sheet.column_dimensions[cell.column_letter]
             dim.width = width
             dim.number_format = "@"
@@ -73,9 +74,10 @@ def template_bytes() -> bytes:
         "用户名默认 admin。建议将密码列留空，在导入时统一填写。单行填写的密码优先，保留前后空格。请勿使用公式。",
         "分组留空使用导入时选中的分组，新分组自动创建。列表类型默认自动识别，启用默认是。设备名称留空时自动生成。",
         "网页管理地址可留空，或填写完整的 HTTP/HTTPS 地址，不含账号密码。同品牌、地址和服务端口的设备只保留第一条。",
-        "表格中的密码以明文保存，请妥善保管。导入只新增设备，不覆盖已有设备，不会立即批量连接。",
+        "仅海康填写码流解密密钥，可留空。支持 6 位字母或数字验证码、16 字节文本。按设备原值填写，区分大小写，无需补零。",
+        "表格中的密码和密钥以明文保存，请妥善保管。导入只新增设备，不覆盖已有设备，不会立即批量连接。",
     ), 5):
-        guide.merge_cells(start_row=i, start_column=1, end_row=i, end_column=11)
+        guide.merge_cells(start_row=i, start_column=1, end_row=i, end_column=len(HEADERS))
         cell = guide.cell(i, 1, line)
         cell.font = Font(name="微软雅黑", size=13 if i == 5 else 11, bold=i == 5, color="12675F" if i == 5 else "1B3553")
         cell.fill = PatternFill("solid", fgColor="E6F4F1" if i == 5 else "F3F6FA")
@@ -102,7 +104,9 @@ def _excel_rows(content):
         sheet = book[SHEET]
         sheet.reset_dimensions()
         for row in sheet.iter_rows():
-            if any(c.data_type in ("f", "e") for c in row):
+            if (any(c.data_type in ("f", "e") for c in row)
+                    or (len(row) >= len(HEADERS) and row[len(HEADERS)-1].value is not None
+                        and not isinstance(row[len(HEADERS)-1].value, str))):
                 yield None
             else:
                 yield [str(c.value) if c.value is not None else "" for c in row]
@@ -128,7 +132,7 @@ def _valid_host(host):
 def _device(values, group, common_password):
     from app.ui.device_dialog import device_management_url
 
-    name, brand, host, port, user, _, folder, kind, enabled, url, note = (v.strip() for v in values)
+    name, brand, host, port, user, _, folder, kind, enabled, url, note = (v.strip() for v in values[:-1])
     vendor = VENDORS.get(brand.lower())
     if not vendor:
         raise ImportFormatError("品牌请选择海康威视或大华")
@@ -137,6 +141,11 @@ def _device(values, group, common_password):
     if port and (not re.fullmatch("[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
         raise ImportFormatError("服务端口应为 1 至 65535 的整数")
     password = values[5] or common_password
+    key = values[-1]
+    try:
+        stream_key_bytes(key, vendor)
+    except ValueError as exc:
+        raise ImportFormatError(str(exc)) from exc
     if kind.lower() not in KINDS:
         raise ImportFormatError("列表类型请选择自动识别、录像机或摄像头")
     if enabled.lower() not in ENABLED:
@@ -144,7 +153,7 @@ def _device(values, group, common_password):
     if url and device_management_url("", url).isEmpty():
         raise ImportFormatError("网页管理地址应为不含账号密码的 HTTP 或 HTTPS 地址")
     device = DeviceConfig(name=name, vendor=vendor, host=host, port=int(port) if port else VENDOR_PORTS[vendor],
-                          username=user or "admin", password=password, group=folder or group,
+                          username=user or "admin", password=password, stream_key=key, group=folder or group,
                           device_kind=KINDS[kind.lower()], enabled=ENABLED[enabled.lower()], web_url=url, remark=note)
     if not name:
         device.name = device.display_name
@@ -153,7 +162,10 @@ def _device(values, group, common_password):
 
 def _validate(rows, existing, group, common_password):
     header = next(rows, None)
-    if not header or tuple(s.strip() for s in header[:len(HEADERS)]) != HEADERS or any(header[len(HEADERS):]):
+    columns = tuple(s.strip() for s in (header or []))
+    while columns and not columns[-1]:
+        columns = columns[:-1]
+    if columns not in (HEADERS, HEADERS[:-1]):
         raise ImportFormatError("表头与模板不符，请保留模板第一行及列顺序。")
     known = {d.endpoint: "已存在" for d in existing}
     results = []
@@ -161,11 +173,11 @@ def _validate(rows, existing, group, common_password):
         if number > LIMIT + 1:
             raise ImportFormatError(f"单次最多导入 {LIMIT} 行，请分批导入。")
         if row is None:
-            results.append(ImportRow(number, error="存在公式或错误值，请改为文本"))
+            results.append(ImportRow(number, error="存在公式、错误值或非文本密钥，请改为文本"))
             continue
         if not any(value.strip() for value in row):
             continue
-        if any(row[len(HEADERS):]) or any("\x00" in x or len(x) > 2048 for x in row):
+        if any(row[len(columns):]) or any("\x00" in x or len(x) > 2048 for x in row):
             results.append(ImportRow(number, error="多余列、无效字符或字段过长"))
             continue
         try:

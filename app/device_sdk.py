@@ -20,6 +20,7 @@ class DeviceSDK:
         self._backends = {"hikvision": hikvision, "dahua": dahua}
         self._handles = {}
         self._session_locks = {}
+        self._keyed_sessions = set()
         self._streams = {}
         self._log = log
         self._hardware_decode = False
@@ -136,10 +137,20 @@ class DeviceSDK:
             backend, native = item
             getattr(backend, method)(native)
 
-    def login(self, host, port, username, password, *, vendor="hikvision"):
+    def uses_stream_key(self, handle):
+        with self._lock:
+            return handle in self._keyed_sessions
+
+    def login(self, host, port, username, password, *, vendor="hikvision", stream_key=""):
         backend = self._backends[vendor]
-        result = backend.login(host, port, username, password)
+        if stream_key and vendor != "hikvision":
+            raise ValueError("仅海康设备支持码流解密密钥")
+        options = {"stream_key": stream_key} if stream_key else {}
+        result = backend.login(host, port, username, password, **options)
         handle = self._register(backend, result.user_id)
+        if stream_key:
+            with self._lock:
+                self._keyed_sessions.add(handle)
         return replace(result, user_id=handle)
 
     def logout(self, handle):
@@ -169,6 +180,7 @@ class DeviceSDK:
                     raise
                 with self._lock:
                     self._handles.pop(handle, None)
+                    self._keyed_sessions.discard(handle)
                     for stream in streams:
                         self._streams.pop(stream, None)
                         self._handles.pop(stream, None)

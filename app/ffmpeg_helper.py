@@ -47,6 +47,7 @@ def remux_to_mp4(
     *,
     cancelled: Callable[[], bool] | None = None,
     parts: tuple[Path, ...] = (),
+    verify_frame: bool = False,
 ) -> tuple[bool, str]:
     """Copy video and retain every audio track in a compatible MP4."""
     exe = ffmpeg_exe or find_ffmpeg_executable()
@@ -137,6 +138,15 @@ def remux_to_mp4(
                     return False, "合并后时长或音轨校验失败"
             if cancelled and cancelled():
                 return False, "已取消导出"
+            if verify_frame:
+                # Stream copy can succeed on encrypted payload. Decode one frame
+                # before publishing, without passing any key to the child process.
+                probe = run(["-v", "error", "-i", str(tmp_out), "-map", "0:v:0", "-frames:v", "1",
+                             "-an", "-f", "framecrc", "-"], timeout=30)
+                if probe.returncode or not re.search(r"^\s*0,", probe.stdout, re.M):
+                    return False, "无法解码导出录像首帧，请核对码流密钥及录像编码"
+                if cancelled and cancelled():
+                    return False, "已取消导出"
             tmp_out.replace(output_path)
             if copied and all(name == "aac" for name in audio):
                 return True, "已导出 MP4，直接保留 AAC 音轨"

@@ -10,7 +10,7 @@ from typing import Literal
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, Signal
 
 from app.config import DeviceConfig
-from app.hcnetsdk import ChannelInfo, HikSDK, LoginResult, is_default_channel_name, is_suspicious_channel_name
+from app.hcnetsdk import StreamKeyError, ChannelInfo, HikSDK, LoginResult, is_default_channel_name, is_suspicious_channel_name
 
 
 DeviceStatus = Literal["offline", "connecting", "online", "error"]
@@ -169,7 +169,7 @@ class DeviceManager(QObject):
             sess.error_message = ""
             self._submit_job(
                 watch, "login",
-                lambda: self._login(dev.host, dev.port, dev.username, dev.password, dev.vendor),
+                lambda: self._login(dev.host, dev.port, dev.username, dev.password, dev.vendor, dev.stream_key),
             )
             self.device_updated.emit(dev.id)
         else:
@@ -368,7 +368,9 @@ class DeviceManager(QObject):
             sess.error_message += f" · {delay} 秒后重试"
         else:
             watch.due = None
-            sess.error_message += " · 已暂停自动重试，请检查账号与权限"
+            sess.error_message += " · 已暂停自动重试"
+            if not isinstance(error, StreamKeyError):
+                sess.error_message += "，请检查账号与权限"
         self.log_emitted.emit("WARN", f"设备 [{watch.device.name}] {sess.error_message}")
         self.device_updated.emit(sess.device_id)
 
@@ -411,9 +413,11 @@ class DeviceManager(QObject):
         for dev_id in list(self.sessions.keys()):
             self.disconnect_device(dev_id)
 
-    def _login(self, host: str, port: int, username: str, password: str, vendor: str) -> LoginResult:
+    def _login(self, host: str, port: int, username: str, password: str, vendor: str, stream_key: str = "") -> LoginResult:
         if vendor == "dahua":
             return self.sdk.login(host, port, username, password, vendor=vendor)
+        if stream_key:
+            return self.sdk.login(host, port, username, password, stream_key=stream_key)
         return self.sdk.login(host, port, username, password)
 
     def submit_connection_test(self, action: Callable[[], None]) -> None:
@@ -421,9 +425,9 @@ class DeviceManager(QObject):
             self._executor.submit(action)
 
     def test_connection(
-        self, host: str, port: int, username: str, password: str, vendor: str = "hikvision",
+        self, host: str, port: int, username: str, password: str, vendor: str = "hikvision", stream_key: str = "",
     ) -> LoginResult:
-        res = self._login(host, port, username, password, vendor)
+        res = self._login(host, port, username, password, vendor, stream_key)
         self.sdk.logout(res.user_id)
         return res
 
