@@ -105,14 +105,14 @@ ASPECT_MODES = ("original", "stretch", "16:9", "4:3")
 def upgrade_grid(value):
     return 36 if type(value) is int and value == 32 else value
 
-DEFAULT_GRID_SIZE = 16
+DEFAULT_GRID_SIZE = 9
 AUTO_STREAM_GRIDS = GRID_SIZES[1:]
-DEFAULT_AUTO_GRID = 9
+DEFAULT_AUTO_GRID = 16
 # (global starts per grid, starts per recorder)
 PREVIEW_LIMITS = {"compatible": (4, 2), "balanced": (6, 4), "fast": (8, 4)}
-DEFAULT_STREAM = 1
 DEFAULT_SUBSTREAM_TIMEOUT = 1.5
 AUTO_STREAM = 2  # UI preference only. Vendor calls always receive 0 or 1.
+DEFAULT_STREAM = AUTO_STREAM
 DEFAULT_GROUP = "默认分组"
 STARTUP_CONNECT_MODES = ("first", "all", "none")
 DEFAULT_STARTUP_CONNECT_MODE = "first"
@@ -432,6 +432,7 @@ class AppConfig:
     last_view: str = ""
     layouts: list[Layout] = field(default_factory=list)
     default_layout: str = ""
+    theme: str = "dark"
     auto_hd: bool = True
     hd_limit: int = 4
     channel_double_click: str = "locate"
@@ -738,7 +739,16 @@ class ConfigStore:
         groups = []
         if isinstance(saved_groups, list):
             groups = [name.strip() for name in saved_groups if isinstance(name, str) and name.strip()]
+        theme = raw.get("theme", "dark")
+        if theme not in ("dark", "light"):
+            raise ValueError("界面主题无效")
+        # Migrate legacy factory settings once, preserving custom layouts and explicit rules.
+        if "theme" not in raw and not default_layout and (grid_size, stream_type, auto_grid) in (
+            (16, 1, 9), (9, 1, 9)
+        ):
+            grid_size, stream_type, auto_grid = DEFAULT_GRID_SIZE, DEFAULT_STREAM, DEFAULT_AUTO_GRID
         return AppConfig(
+            theme=theme,
             devices=devices,
             layouts=layouts, default_layout=default_layout, auto_hd=auto_hd, hd_limit=hd_limit,
             tree_mode=tree_mode, first_frame_timeout=first, preview_stall_timeout=stall,
@@ -771,6 +781,7 @@ class ConfigStore:
             "aspect_mode": cfg.aspect_mode,
             "layouts": [asdict(item) for item in cfg.layouts],
             "default_layout": cfg.default_layout,
+            "theme": cfg.theme,
             "auto_hd": cfg.auto_hd, "hd_limit": cfg.hd_limit,
             "channel_double_click": cfg.channel_double_click, "highlight_seconds": cfg.highlight_seconds,
             "locate_auto_page": cfg.locate_auto_page, "locate_priority": cfg.locate_priority,

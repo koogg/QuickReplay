@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QDoubleSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -337,29 +336,15 @@ class SecurityDialog(QDialog):
         detection.addWidget(self.detect_streams)
         detection.addWidget(self.remember_streams)
         form.addRow("码流识别", detection)
-        self.substream_timeout = QDoubleSpinBox()
-        self.substream_timeout.setDecimals(1)
-        self.substream_timeout.setSingleStep(0.5)
-        self.substream_timeout.setToolTip("子码流首次等待的基准值。多路同时起播缓慢时，低于 3 秒的设置可临时延长至最多 3 秒。")
-        self.substream_timeout.setRange(1, 10)
-        self.substream_timeout.setSuffix(" 秒")
-        self.substream_timeout.setValue(config.substream_timeout)
         self.redetect = QPushButton("重新检测码流能力")
         self.redetect.setCheckable(True)
         self.redetect.toggled.connect(lambda checked: self.redetect.setText(
             "保存后重新检测（点击取消）" if checked else "重新检测码流能力"))
         self.redetect.setToolTip("保存后清除本机记录，重新查询在线设备，并重试当前回退到主码流的通道。")
-        row = QHBoxLayout()
-        row.addWidget(self.substream_timeout)
-        row.addWidget(self.redetect)
-        form.addRow("子码流首次超时", row)
-        for control in (self.remember_streams, self.substream_timeout, self.redetect):
+        detection.addWidget(self.redetect)
+        for control in (self.remember_streams, self.redetect):
             control.setEnabled(config.detect_streams)
             self.detect_streams.toggled.connect(control.setEnabled)
-        self.low_load_preview = QCheckBox("多画面主码流低负载预览（支持时跳过 B 帧）")
-        self.low_load_preview.setChecked(config.low_load_preview)
-        self.low_load_preview.setToolTip("海康主码流支持时生效，单画面恢复完整解码。不改变录像或网络码率。")
-        form.addRow("主码流预览", self.low_load_preview)
         self.hide_motion_grid = QCheckBox("隐藏海康移动侦测绿色方格")
         self.hide_motion_grid.setChecked(config.hide_motion_grid)
         self.hide_motion_grid.setToolTip("仅控制本机预览叠加层，不修改设备端移动侦测或录像设置。")
@@ -372,32 +357,11 @@ class SecurityDialog(QDialog):
             self.threshold_choice.addItem(f"{size} 画面及以上使用子码流", size)
         self.threshold_choice.setCurrentIndex(self.threshold_choice.findData(config.auto_stream_grid))
         form.addRow("自动码流规则", self.threshold_choice)
-        self.auto_hd = QCheckBox("重点窗口优先，按合并面积从大到小使用主码流")
-        self.auto_hd.setChecked(config.auto_hd)
-        self.hd_limit = QSpinBox()
-        self.hd_limit.setRange(1, 64)
-        self.hd_limit.setValue(config.hd_limit)
-        self.hd_limit.setSuffix(" 路")
-        self.hd_limit.setEnabled(config.auto_hd)
-        self.auto_hd.toggled.connect(self.hd_limit.setEnabled)
-        self.hd_limit.setToolTip("只限制自动提升的窗口，不限制手动主码流、放大和无子码流的通道。")
-        form.addRow("大窗口自动高清", self.auto_hd)
-        form.addRow("自动高清上限", self.hd_limit)
 
         self.hardware_decode = QCheckBox("海康预览和回放优先尝试硬件解码")
         self.hardware_decode.setChecked(config.hardware_decode)
         self.hardware_decode.setToolTip("仅本机有效。若显卡或驱动不兼容，请关闭此项并重新打开画面。")
         form.addRow("视频解码", self.hardware_decode)
-        self.first_frame_timeout = QSpinBox()
-        self.preview_stall_timeout = QSpinBox()
-        for widget, title, low, high, value in (
-            (self.first_frame_timeout, "预览首帧等待", 3, 30, config.first_frame_timeout),
-            (self.preview_stall_timeout, "预览停滞超时", 10, 120, config.preview_stall_timeout),
-        ):
-            widget.setRange(low, high)
-            widget.setSuffix(" 秒")
-            widget.setValue(value)
-            form.addRow(title, widget)
         self.aspect_choice = QComboBox()
         for label, key in (("保持原始比例（未知时按 16:9）", "original"), ("拉伸填充", "stretch"),
                            ("固定 16:9", "16:9"), ("固定 4:3", "4:3")):
@@ -424,37 +388,14 @@ class SecurityDialog(QDialog):
         self.suspend_live = QCheckBox("回放时暂停主窗口预览，独立大屏和下载继续")
         self.suspend_live.setChecked(config.suspend_live_on_playback)
         form.addRow("节省带宽", self.suspend_live)
-        form.addRow(QLabel("画面交互"))
         self.channel_action = QComboBox()
         self.channel_action.addItem("定位并高亮", "locate")
         self.channel_action.addItem("单画面查看", "zoom")
         self.channel_action.setCurrentIndex(self.channel_action.findData(config.channel_double_click))
-        form.addRow("双击左侧通道", self.channel_action)
-        self.highlight_seconds = QSpinBox()
-        self.highlight_seconds.setRange(0, 15)
-        self.highlight_seconds.setSpecialValueText("仅显示选中边框")
-        self.highlight_seconds.setSuffix(" 秒")
-        self.highlight_seconds.setValue(config.highlight_seconds)
-        form.addRow("定位高亮时间", self.highlight_seconds)
-        self.locate_auto_page = QCheckBox("自动跳转到目标页（关闭后先询问）")
-        self.locate_priority = QCheckBox("优先启动定位通道")
-        self.sync_channel_tree = QCheckBox("点击视频时选中设备树中的对应通道")
-        for box, value in ((self.locate_auto_page, config.locate_auto_page),
-                           (self.locate_priority, config.locate_priority),
-                           (self.sync_channel_tree, config.sync_channel_tree)):
-            box.setChecked(value)
-            form.addRow("", box)
-        self.missing_channel = QComboBox()
-        self.missing_channel.addItem("优先使用空位，无空位时询问", "empty")
-        self.missing_channel.addItem("每次询问", "ask")
-        self.missing_channel.addItem("追加到新的一页", "page")
-        self.missing_channel.setCurrentIndex(self.missing_channel.findData(config.missing_channel))
-        form.addRow("方案中未找到通道", self.missing_channel)
         self.retention_spin = QSpinBox()
         self.retention_spin.setRange(*LOG_RETENTION_RANGE)
         self.retention_spin.setSuffix(" 天")
         self.retention_spin.setValue(config.log_retention_days)
-        form.addRow("日志保留", self.retention_spin)
         self.tree_panel = QWidget()
         tree_form = QFormLayout(self.tree_panel)
         self.tree_mode = QComboBox()
@@ -478,10 +419,17 @@ class SecurityDialog(QDialog):
 
         self.tree_mode.currentIndexChanged.connect(update_tree_options)
         update_tree_options()
-        startup_form.addRow("默认分屏", self.grid_choice)
+        self.theme_choice = QComboBox()
+        self.theme_choice.addItem("深色 · 藏青", "dark")
+        self.theme_choice.addItem("浅色 · 雾蓝", "light")
+        self.theme_choice.setCurrentIndex(self.theme_choice.findData(config.theme))
+        startup_form.addRow("界面主题", self.theme_choice)
+        startup_form.addRow("预览分屏", self.grid_choice)
+        self.grid_choice.setToolTip("普通预览切换分屏时自动记住，画面方案和大屏独立保存。")
         startup_form.addRow("默认码流", self.stream_choice)
         startup_form.addRow("画面显示比例", self.aspect_choice)
-        startup_form.addRow("预览叠加", self.hide_motion_grid)
+        tree_form.addRow("双击左侧通道", self.channel_action)
+        form.addRow("预览叠加", self.hide_motion_grid)
         self.presets = QComboBox()
         profiles = [("快速预览（推荐）", ("balanced", 0)), ("稳定优先", ("compatible", 15))]
         saved = config.preview_mode, config.preview_buffer
@@ -506,31 +454,21 @@ class SecurityDialog(QDialog):
         layout.addWidget(self.tree_panel)
         self.tree_panel.hide()
         self.tree_toggle.toggled.connect(self.tree_panel.setVisible)
-        self.advanced = QCheckBox("高级设置 · 取流、解码、交互与日志")
+        self.advanced = QCheckBox("高级设置 · 码流与解码")
         layout.addWidget(self.advanced)
         panel = QWidget()
         panel.setLayout(form)
         panel.hide()
         layout.addWidget(panel)
         self.advanced.toggled.connect(panel.setVisible)
+
         def update_rules():
             form.setRowVisible(self.threshold_choice, self.stream_choice.currentData() == AUTO_STREAM)
-            form.setRowVisible(self.hd_limit, self.auto_hd.isChecked())
-            for box in (self.highlight_seconds, self.locate_auto_page, self.locate_priority, self.missing_channel):
-                form.setRowVisible(box, self.channel_action.currentData() == "locate")
         self.stream_choice.currentIndexChanged.connect(update_rules)
-        self.auto_hd.toggled.connect(update_rules)
-        self.channel_action.currentIndexChanged.connect(update_rules)
         update_rules()
-        self.first_frame_timeout.valueChanged.connect(lambda v: self.substream_timeout.setMaximum(min(10, v)))
-        self.substream_timeout.setMaximum(min(10, self.first_frame_timeout.value()))
-        self._original_waits = self.first_frame_timeout.value(), self.substream_timeout.value()
-        if config.substream_timeout > config.first_frame_timeout:
-            form.addRow(QLabel(f"原子码流等待 {config.substream_timeout:g} 秒，实际按首帧时限计算。修改等待时间才会更新原值。"))
 
         hint = QLabel(
-            "分屏和码流保存后立即生效。实时预览和大屏双击放大时使用主码流，还原后按分屏设置取流。"
-            "缓冲和解码设置对新开的流生效。启动连接方式在下次登录时生效。"
+            "普通预览自动记住分屏。双击放大使用主码流，返回后恢复。解码设置在下次开流时生效。"
         )
         hint.setWordWrap(True)
         hint.setProperty("muted", True)
@@ -617,6 +555,9 @@ class SecurityDialog(QDialog):
         row.addWidget(import_button)
         row.addStretch()
         layout.addLayout(row)
+        maintenance = QFormLayout()
+        maintenance.addRow("本机日志保留", self.retention_spin)
+        layout.addLayout(maintenance)
         layout.addStretch()
         tabs.addTab(page, "配置迁移")
 
@@ -750,6 +691,14 @@ class SecurityDialog(QDialog):
         layout.addWidget(QLabel("双击编辑。可在编辑窗口拖动排序，点击下方保存后生效。"))
         box = self._lists[kind] = QListWidget()
         layout.addWidget(box)
+        if kind == "favorites":
+            order = QHBoxLayout()
+            order.addStretch()
+            for title, delta in (("上移收藏组", -1), ("下移收藏组", 1)):
+                button = QPushButton(title)
+                button.clicked.connect(lambda checked=False, step=delta: self._move_group(step))
+                order.addWidget(button)
+            layout.addLayout(order)
         row = QHBoxLayout()
         layout.addLayout(row)
         labels = [("新建", "new"), ("编辑", "edit"), ("复制", "copy"), ("删除", "delete"),
@@ -759,6 +708,15 @@ class SecurityDialog(QDialog):
             button = QPushButton(label)
             button.clicked.connect(lambda _, task=action: self._edit_collection(kind, task))
             row.addWidget(button)
+
+    def _move_group(self, delta):
+        box = self._lists["favorites"]
+        groups = self._collections["favorites"]
+        row = box.currentRow()
+        if row >= 0 and 0 <= row + delta < len(groups):
+            groups.insert(row + delta, groups.pop(row))
+            self._refresh_collections(self.startup_choice.currentData())
+            box.setCurrentRow(row + delta)
 
     def _refresh_collections(self, startup):
         while self.startup_choice.count() > 4:
@@ -1023,14 +981,8 @@ class SecurityDialog(QDialog):
         self.config.stream_type = int(self.stream_choice.currentData())
         self.config.auto_stream_grid = self.threshold_choice.currentData()
         self.config.layouts = self.layout_page.items
-        self.config.auto_hd = self.auto_hd.isChecked()
-        self.config.hd_limit = self.hd_limit.value()
+        self.config.theme = self.theme_choice.currentData()
         self.config.channel_double_click = self.channel_action.currentData()
-        self.config.highlight_seconds = self.highlight_seconds.value()
-        self.config.locate_auto_page = self.locate_auto_page.isChecked()
-        self.config.locate_priority = self.locate_priority.isChecked()
-        self.config.sync_channel_tree = self.sync_channel_tree.isChecked()
-        self.config.missing_channel = self.missing_channel.currentData()
         grid = self.grid_choice.currentData()
         self.config.default_layout = grid.id if isinstance(grid, Layout) else ""
         if isinstance(grid, int):
@@ -1040,14 +992,9 @@ class SecurityDialog(QDialog):
         self.config.tree_mode = self.tree_mode.currentData()
         for key, box in self.tree_options.items():
             setattr(self.config, key, box.isChecked())
-        self.config.first_frame_timeout = self.first_frame_timeout.value()
-        self.config.preview_stall_timeout = self.preview_stall_timeout.value()
         self.config.hardware_decode = self.hardware_decode.isChecked()
         self.config.detect_streams = self.detect_streams.isChecked()
         self.config.remember_streams = self.remember_streams.isChecked()
-        if self._original_waits != (self.first_frame_timeout.value(), self.substream_timeout.value()):
-            self.config.substream_timeout = self.substream_timeout.value()
-        self.config.low_load_preview = self.low_load_preview.isChecked()
         self.config.hide_motion_grid = self.hide_motion_grid.isChecked()
         self.config.close_action = self.close_choice.currentData()
         self.config.export_dir = self.export_path.text()

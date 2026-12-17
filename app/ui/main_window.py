@@ -48,7 +48,7 @@ from app.ui.channel_order_dialog import ChannelOrderDialog
 from app.ui.device_dialog import DeviceDialog, device_management_url
 from app.ui.device_order_dialog import DeviceOrderDialog
 from app.ui.device_time_dialog import DeviceTimeDialog
-from app.ui.motion_dialog import MotionDetectDialog
+from app.ui.theme import apply_theme, status_color
 from app.ui.playback_panel import PlaybackPanel
 from app.ui.ptz_dialog import PtzDialog
 from app.ui.video_grid import VideoGridWidget
@@ -120,7 +120,7 @@ class MainWindow(QMainWindow):
 
         dev_btn_row = QHBoxLayout()
         dev_btn_row.setSpacing(6)
-        self.add_dev_btn = QPushButton(icon("plus"), "添加设备")
+        self.add_dev_btn = QPushButton(icon("plus", accent=True), "添加设备")
         self.add_dev_btn.setProperty("accent", True)
         self.add_dev_btn.clicked.connect(self._on_add_device)
 
@@ -159,7 +159,12 @@ class MainWindow(QMainWindow):
         self.tree_search.setPlaceholderText("搜索设备、通道、编号、备注或 IP")
         self.tree_search.setClearButtonEnabled(True)
         self.tree_search.setToolTip("Ctrl+F 搜索，可输入通道编号、设备 IP 或收藏组名称")
-        side_layout.addWidget(self.tree_search)
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.tree_search, 1)
+        self.hidden_btn = QPushButton("隐藏通道")
+        self.hidden_btn.clicked.connect(self._manage_hidden_channels)
+        search_row.addWidget(self.hidden_btn)
+        side_layout.addLayout(search_row)
         self._show_hidden = set()
         self.device_tree = ChannelTree()
         self.device_tree.setHeaderLabels(["设备 / 通道", "状态"])
@@ -204,7 +209,7 @@ class MainWindow(QMainWindow):
         lt_layout.setContentsMargins(10, 6, 10, 6)
         lt_layout.setSpacing(6)
 
-        self.preview_all_btn = QPushButton(icon("video-camera"), "预览当前设备")
+        self.preview_all_btn = QPushButton(icon("video-camera", accent=True), "预览当前设备")
         self.preview_all_btn.setProperty("accent", True)
         self.preview_all_btn.clicked.connect(self._on_preview_all)
 
@@ -345,7 +350,7 @@ class MainWindow(QMainWindow):
             button.setText("取消开声")
         else:
             button.setText("关闭声音" if active else "开启声音")
-        button.setIcon(icon("sound" if active else "audio-muted"))
+        button.setIcon(icon("sound" if active else "audio-muted", accent=active))
         button.setToolTip("控制选中画面的声音，一次播放一路")
         button.setProperty("accent", active)
         button.style().unpolish(button)
@@ -576,18 +581,12 @@ class MainWindow(QMainWindow):
                 self.views.refresh_combo()
         else:
             self.video_grid.set_grid_size(size)
+            if size != self.config.default_grid:
+                changes = ({"default_layout": size.id} if isinstance(size, Layout)
+                           else {"grid_size": size, "default_layout": ""})
+                if not self._commit_settings(**changes):
+                    self.statusBar().showMessage("分屏只在本次生效，未能保存", 5000)
         self._update_grid_choice()
-
-    def _save_default_grid(self):
-        if not self._require_manage_password():
-            return
-        size = self.video_grid.grid_choice
-        if isinstance(size, Layout) and size not in self.config.layouts:
-            QMessageBox.information(self, "默认分屏", "请先将当前布局另存为自定义布局。")
-            return
-        if self._commit_settings(**({"default_layout": size.id} if isinstance(size, Layout)
-                                    else {"grid_size": size, "default_layout": ""})):
-            self._append_log("INFO", "已将当前分屏设为默认")
 
     def _on_toggle_preview_stream(self) -> None:
         self._set_stream_mode(1 if self.video_grid.default_stream == 0 else 0)
@@ -659,23 +658,44 @@ class MainWindow(QMainWindow):
         if not self._require_manage_password():
             return
         hidden = tuple(sorted(numbers))
-        old = set(dev.hidden_channels)
-        devices = [replace(d, hidden_channels=hidden) if d.id == dev.id else d for d in self.config.devices]
+        self._save_hidden({dev.id: hidden})
+
+    def _save_hidden(self, changes):
+        devices = [replace(d, hidden_channels=changes[d.id]) if d.id in changes else d
+                   for d in self.config.devices]
         if not self._commit_settings(devices=devices):
-            return
-        dev.hidden_channels = hidden
-        if not hidden or set(hidden) - old:
-            self._show_hidden.discard(dev.id)
+            return False
+        self._show_hidden.difference_update(changes)
         self._rebuild_device_tree()
-        if self._auto_preview and not self.views.current and self._active_device_id == dev.id:
+        if self._auto_preview and not self.views.current and self._active_device_id in changes:
             self._refresh_preview()
+        return True
 
     def _rebuild_device_tree(self) -> None:
         self._tree_refresh.stop()
         with QSignalBlocker(self.device_tree):
             self._populate_device_tree()
 
+    def _manage_hidden_channels(self):
+        from app.ui.hidden_channels import HiddenChannelsDialog
+        if not self._require_manage_password():
+            return
+        dialog = HiddenChannelsDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _restore_hidden(self, selected):
+        changes = {}
+        for dev in self.config.devices:
+            remaining = tuple(n for n in dev.hidden_channels if (dev.id, n) not in selected)
+            if remaining != dev.hidden_channels:
+                changes[dev.id] = remaining
+        return bool(changes) and self._save_hidden(changes)
+
     def _populate_device_tree(self):
+        count = sum(len(dev.hidden_channels) for dev in self.config.devices)
+        self.hidden_btn.setText(f"隐藏通道 ({count})")
+        self.hidden_btn.setToolTip("查看所有设备的隐藏通道，支持批量恢复")
         item = self.device_tree.currentItem()
         current = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         self._channel_items = {}
@@ -719,7 +739,7 @@ class MainWindow(QMainWindow):
             dev_item.setData(0, Qt.ItemDataRole.UserRole, ("device", dev.id))
             vendor = "大华" if dev.vendor == "dahua" else "海康"
             dev_item.setToolTip(0, f"{vendor} · {dev.host}:{dev.port}")
-            dev_item.setForeground(1, QColor(st_color))
+            dev_item.setForeground(1, QColor(status_color(st_color)))
             if sess.error_message:
                 dev_item.setToolTip(0, sess.error_message)
                 dev_item.setToolTip(1, sess.error_message)
@@ -749,13 +769,13 @@ class MainWindow(QMainWindow):
                                 f"{ch.name} {label} 通道{ch.display_index} 通道 {ch.display_index} {ch.channel_no} {ch.ip_address}")
                 ch_item.setToolTip(0, f"{vendor} · {dev.host}:{dev.port} · 通道 {ch.display_index} · {label}")
                 ch_item.setData(0, Qt.ItemDataRole.UserRole, ("channel", dev.id, ch.channel_no, label))
-                ch_item.setForeground(1, QColor("#3fb950" if channel_online else "#6e7681"))
+                ch_item.setForeground(1, QColor(status_color("#3fb950" if channel_online else "#6e7681")))
                 self._channel_items[dev.id, ch.channel_no] = ch_item
                 if current and current[:3] == ("channel", dev.id, ch.channel_no):
                     keep_selected = ch_item
 
             if dev.id == self._active_device_id:
-                dev_item.setForeground(0, QColor("#79c0ff"))
+                dev_item.setForeground(0, QColor(status_color("#79c0ff")))
 
         if self.workspace_stack.currentIndex() == 1:
             self.playback_panel.refresh_devices(self.config.devices)
@@ -846,7 +866,9 @@ class MainWindow(QMainWindow):
                 return
             if changes and not self._commit_settings(**changes):
                 return
-            if {"tree_mode", "remember_selection", "compact_cameras", "show_device_ip",
+            if "theme" in changes:
+                apply_theme(updated.theme)
+            if {"theme", "tree_mode", "remember_selection", "compact_cameras", "show_device_ip",
                 "expand_new_groups", "expand_new_recorders"} & changes.keys():
                 if "tree_mode" in changes or "remember_selection" in changes:
                     self.tree_state.reset()
@@ -1383,23 +1405,6 @@ class MainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
-    def _open_channel_motion(self, device: DeviceConfig, channel_no: int, channel_name: str) -> None:
-        if device.vendor != "hikvision":
-            QMessageBox.information(self, "移动侦测", "当前仅支持海康设备。")
-            return
-        session = self.device_manager.get_session(device.id)
-        if session.status != "online" or session.user_id < 0:
-            QMessageBox.information(self, "移动侦测", "请先连接该设备。")
-            return
-        if not self._require_manage_password():
-            return
-        dialog = MotionDetectDialog(
-            self.sdk, session.user_id, channel_no, device.name, channel_name, self,
-        )
-        if dialog.exec():
-            self._append_log("INFO", f"已更新移动侦测配置：{device.name} · {channel_name}")
-        dialog.deleteLater()
-
     def _open_device_time(self, device: DeviceConfig) -> None:
         if not self._require_manage_password():
             return
@@ -1419,6 +1424,7 @@ class MainWindow(QMainWindow):
             menu.addAction(icon("disconnect"), "断开全部设备", self._on_disconnect_all)
             menu.addSeparator()
             menu.addAction(icon("ordered-list"), "录像机排序…", self._on_order_devices)
+            menu.addAction("隐藏通道…", self._manage_hidden_channels)
             menu.addAction("启动与预览设置…", self._on_security_settings)
             menu.addAction("设备列表显示…", lambda: self._on_security_settings(section="tree"))
             menu.addAction(icon("lock"), "配置管理", self._on_security_settings)
@@ -1461,9 +1467,6 @@ class MainWindow(QMainWindow):
             act_hide = menu.addAction("恢复显示此通道" if hidden else "从本机实时列表隐藏（不改变权限）")
             act_hide.setToolTip("仅影响本机设备树和普通分页预览，收藏、方案、回放和大屏保留")
             act_remark = menu.addAction(icon("edit"), "编辑通道备注")
-            act_motion = None
-            if dev.vendor == "hikvision":
-                act_motion = menu.addAction(icon("control"), "移动侦测设置…")
             act_ptz = menu.addAction(icon("control"), "云台控制")
             act_ptz.setEnabled(any(ch.channel_no == ch_no and ch.online for ch in sess.channels))
             dispatch = None
@@ -1476,8 +1479,6 @@ class MainWindow(QMainWindow):
                 self._jump_to_playback(dev_id, ch_no)
             elif chosen == act_ptz:
                 self._open_ptz(dev_id, ch_no)
-            elif act_motion is not None and chosen == act_motion:
-                self._open_channel_motion(dev, ch_no, ch_name)
             elif chosen == act_hide:
                 self._set_hidden_channels(dev, set(dev.hidden_channels) ^ {ch_no})
             elif chosen == act_remark:

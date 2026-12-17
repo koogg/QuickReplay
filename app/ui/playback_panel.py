@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
 
+from app.ui.theme import is_light
 from PySide6.QtCore import QDate, QEvent, QPointF, QRectF, QSize, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat
 from PySide6.QtWidgets import (
@@ -88,7 +89,7 @@ class PlaybackChannelDelegate(QStyledItemDelegate):
         text_rect = row.adjusted(37, 0, -10, 0)
         text = option.fontMetrics.elidedText(index.data(), Qt.TextElideMode.ElideRight, int(text_rect.width()))
         painter.setFont(option.font)
-        painter.setPen(QColor("#f3f8ff" if checked else "#d5deea"))
+        painter.setPen(QColor("#f3f8ff" if checked else "#102a43" if is_light() and not (hovered or focused) else "#d5deea"))
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
         painter.restore()
 
@@ -331,7 +332,7 @@ class PlaybackTile(QWidget):
         layout.setSpacing(0)
         self.caption = QLabel()
         self.caption.setTextFormat(Qt.TextFormat.PlainText)
-        self.caption.setStyleSheet("background: #181e27; padding: 4px 8px;")
+        self.caption.setObjectName("PlaybackCaption")
         self.caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.caption)
         self.stage = QStackedWidget()
@@ -339,7 +340,7 @@ class PlaybackTile(QWidget):
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder.setWordWrap(True)
         self.placeholder.setTextFormat(Qt.TextFormat.PlainText)
-        self.placeholder.setStyleSheet("background-color: #0c0f14; color: #9caac0; padding: 16px;")
+        self.placeholder.setObjectName("PlaybackPlaceholder")
         self.surface = VideoSurface()
         self.surface.double_clicked.connect(self.double_clicked)
         self.stage.addWidget(self.placeholder)
@@ -596,7 +597,7 @@ class PlaybackPanel(QWidget):
         self.osd_label = QLabel("选择通道与日期后自动播放")
         self.osd_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         status_row.addWidget(self.osd_label, 1)
-        self.export_btn = QPushButton(icon("download"), "导出回放")
+        self.export_btn = QPushButton(icon("download", accent=True), "导出回放")
         self.export_btn.setProperty("accent", True)
         self.export_btn.setEnabled(False)
         self.export_btn.clicked.connect(self._on_export_clicked)

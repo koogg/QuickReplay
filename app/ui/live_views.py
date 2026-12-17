@@ -75,7 +75,6 @@ class LiveViews:
         self.menu = QMenu(more)
         self.menu.addAction("新建布局…", lambda: self.design(blank=True))
         self.menu.addAction("编辑并另存当前布局…", lambda: self.design())
-        self.menu.addAction("当前分屏设为默认", window._save_default_grid)
         self.menu.addAction("布局管理…", lambda: window._on_security_settings(section="layouts"))
         self.menu.addSeparator()
         self.menu.addAction("画面方案另存为…", lambda: self.save(copy=True))
@@ -355,6 +354,11 @@ class LiveViews:
             group = self.cfg.collection(meta[1])
             menu.addAction("打开全部通道", lambda: self.open(group))
             menu.addAction("录像回放", lambda: self.playback(group))
+            if group and group in self.cfg.favorites:
+                index = self.cfg.favorites.index(group)
+                for delta, title in ((-1, "上移收藏组"), (1, "下移收藏组")):
+                    action = menu.addAction(title, lambda checked=False, step=delta: self.move_group(group.id, step))
+                    action.setEnabled(0 <= index + delta < len(self.cfg.favorites))
         else:
             ref = WallChannel(*meta[1:4])
             self.navigation_menu(menu, ref)
@@ -502,6 +506,13 @@ class LiveViews:
                     groups[i] = replace(group, channels=(*group.channels, ref))
                     break
         self.commit_groups(groups)
+
+    def move_group(self, key, delta):
+        groups = list(self.cfg.favorites)
+        i = next((i for i, g in enumerate(groups) if g.id == key), -1)
+        if i >= 0 and 0 <= i + delta < len(groups) and self.win._require_manage_password():
+            groups.insert(i + delta, groups.pop(i))
+            self.commit_groups(groups)
 
     def reorder(self, key, source, target):
         group = self.cfg.collection(key)

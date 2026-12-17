@@ -23,7 +23,7 @@ from app.ui.main_window import MainWindow
 from app.ui.password_dialog import request_session
 from app.ui.single_instance import SingleInstance
 from app.stream_memory import StreamMemory
-from app.ui.theme import DARK_QSS
+from app.ui.theme import apply_theme
 from app.ui.wall_window import WallWindow
 
 
@@ -70,6 +70,7 @@ def load_session(store: ConfigStore) -> tuple[AppConfig | None, WallLayout | Non
     except (OSError, ValueError) as exc:
         QMessageBox.critical(None, "配置加载失败", f"无法读取配置。\n{store.data_dir}\n{exc}")
         return None, None, 1
+    apply_theme(config.theme)
     if config.account_mode:
         audit = RuntimeLogs(store.data_dir)
         authenticated, wall = request_session(None, config, audit=audit.write)
@@ -127,7 +128,7 @@ def start(data_dir: Path) -> int:
     app.setApplicationVersion(version)
     app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
-    app.setStyleSheet(DARK_QSS)
+    apply_theme("dark")
 
     self_test = "--self-test" in sys.argv[1:]
     store = ConfigStore(data_dir)

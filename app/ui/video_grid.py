@@ -137,14 +137,14 @@ class VideoSlotWidget(QFrame):
         # Compact header bar (drawn purely by Qt above the native video surface)
         self.header = QWidget()
         self.header.setFixedHeight(26)
-        self.header.setStyleSheet("background-color: #161c24; border-bottom: 1px solid #242d3a;")
+        self.header.setObjectName("VideoHeader")
         h_layout = QHBoxLayout(self.header)
         h_layout.setContentsMargins(8, 2, 4, 2)
         h_layout.setSpacing(4)
 
         self.title_label = QLabel(f"窗口 {slot_index + 1} · 空闲")
         self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.title_label.setStyleSheet("color: #8b949e; font-size: 12px;")
+        self.title_label.setObjectName("VideoTitle")
 
         self.stream_btn = QPushButton(icon("swap"), "子码流")
         self.stream_btn.setFixedHeight(20)
@@ -167,7 +167,7 @@ class VideoSlotWidget(QFrame):
         self.close_btn.clicked.connect(lambda: self.close_requested.emit(self.slot_index))
 
         self.sound_badge = QLabel("有声")
-        self.sound_badge.setStyleSheet("color: #79c0ff; font-size: 11px;")
+        self.sound_badge.setObjectName("VideoSound")
         self.sound_badge.hide()
         h_layout.addWidget(self.title_label, 1)
         h_layout.addWidget(self.sound_badge)
@@ -183,7 +183,7 @@ class VideoSlotWidget(QFrame):
 
         self.placeholder = QLabel("双击添加通道，或从左侧拖入\n双击画面放大 / 还原")
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.placeholder.setStyleSheet("background-color: #0b0e13; color: #546172; font-size: 12px;")
+        self.placeholder.setObjectName("VideoPlaceholder")
 
         self.surface = VideoSurface()
 
@@ -204,12 +204,8 @@ class VideoSlotWidget(QFrame):
             self.customContextMenuRequested.connect(self._show_context_menu)
 
     def _apply_border(self) -> None:
-        if self.located:
-            self.setStyleSheet("QFrame#VideoSlot { border: 3px solid #ffcd38; background-color: #0b0e13; }")
-        elif self._is_selected:
-            self.setStyleSheet("QFrame#VideoSlot { border: 2px solid #388bfd; background-color: #0b0e13; }")
-        else:
-            self.setStyleSheet("QFrame#VideoSlot { border: 1px solid #242d3a; background-color: #0b0e13; }")
+        border = "3px solid #ffcd38" if self.located else "2px solid #388bfd" if self._is_selected else None
+        self.setStyleSheet(f"QFrame#VideoSlot {{ border: {border}; }}" if border else "")
 
     def set_located(self, active):
         self.located = active
@@ -224,7 +220,7 @@ class VideoSlotWidget(QFrame):
         stream_text = "主码流" if assignment.stream_type == 0 else "子码流"
         self.title_label.setText(assignment.channel_name)
         self.title_label.setToolTip(f"{assignment.device_name} · {assignment.channel_name}")
-        self.title_label.setStyleSheet("color: #e6edf3; font-size: 12px; font-weight: 500;")
+        self.title_label.setStyleSheet("font-weight: 600;")
         self.stream_btn.setText(stream_text)
         self.set_compact(self._compact)
         self.stage_stack.setCurrentWidget(self.surface)
@@ -249,16 +245,16 @@ class VideoSlotWidget(QFrame):
         self.title_label.setText(f"窗口 {self.slot_index + 1} · 空闲")
         self.title_label.setToolTip(error_hint)
         self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.title_label.setStyleSheet("color: #8b949e; font-size: 12px;")
+        self.title_label.setStyleSheet("")
         self.stream_btn.setVisible(False)
         self.cap_btn.setVisible(False)
         self.close_btn.setVisible(False)
-        if error_hint:
-            self.placeholder.setText(error_hint)
-            self.placeholder.setStyleSheet("background-color: #0b0e13; color: #f85149; font-size: 12px;")
-        else:
-            self.placeholder.setText("" if self._compact or self._view_only else "双击添加通道，或从左侧拖入")
-            self.placeholder.setStyleSheet("background-color: #0b0e13; color: #546172; font-size: 12px;")
+        if bool(self.placeholder.property("error")) != bool(error_hint):
+            self.placeholder.setProperty("error", bool(error_hint))
+            self.placeholder.style().unpolish(self.placeholder)
+            self.placeholder.style().polish(self.placeholder)
+        hint = "" if self._compact or self._view_only else "双击添加通道，或从左侧拖入"
+        self.placeholder.setText(error_hint or hint)
         self.stage_stack.setCurrentWidget(self.placeholder)
 
     def dragEnterEvent(self, event):
@@ -652,7 +648,7 @@ class VideoGridWidget(QWidget):
             return 0
         target = self._default_stream
         if target == AUTO_STREAM:
-            target = int(self._grid_size > 1 and (bool(self.priority_slots) or self._grid_size >= self._auto_grid))
+            target = int(self._grid_size >= self._auto_grid)
         if target == 1 and self._detect and item:
             device, _, user, channel, _ = item
             session, enabled = self._enabled_substreams.get(device, (None, ()))

@@ -1,56 +1,133 @@
-from app.ui.icons import icon_path
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication
+
+from app.ui.icons import icon_path, refresh_icons
+
+# P-065 slate surfaces and P-061 blue actions, dark / light.
+_COLORS = {
+    "videoIdle": ("#0b0e13", "#f4f8fc"),
+    "videoHeader": ("#161c24", "#e1ebf5"),
+    "window": ("#0e1927", "#f0f4f8"),
+    "panel": ("#152639", "#ffffff"),
+    "input": ("#0f141a", "#ffffff"),
+    "alt": ("#132233", "#f4f8fc"),
+    "button": ("#20364d", "#edf3f9"),
+    "hover": ("#294661", "#d9e9f9"),
+    "line": ("#304962", "#c1cfdd"),
+    "dim": ("#181d25", "#e6edf4"),
+    "edge": ("#496582", "#9aafc3"),
+    "text": ("#eaf2fc", "#102a43"),
+    "muted": ("#aec3da", "#334e68"),
+    "inactive": ("#8594a8", "#617890"),
+    "blue": ("#1669d9", "#0056b3"),
+    "blueHover": ("#287ae3", "#064d99"),
+    "focus": ("#7cbeff", "#2673c1"),
+    "selected": ("#1f5289", "#185d9e"),
+    "tint": ("#193558", "#dcecff"),
+    "warning": ("#ffaaa6", "#ad2430"),
+    "warningFill": ("#50262b", "#ffe7e5"),
+    "warningLine": ("#ad4e56", "#dd8581"),
+}
 
 
-DARK_QSS = """
+_STYLE = """
+QToolTip {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    padding: 5px;
+}
 QMainWindow, QDialog {
-    background-color: #11151b;
-    color: #e6edf3;
+    background-color: @window@;
+    color: @text@;
     font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
     font-size: 13px;
 }
 
 QWidget {
-    color: #e6edf3;
+    color: @text@;
+    selection-color: #ffffff;
+}
+
+QFrame#VideoSlot {
+    background-color: @videoIdle@;
+    border: 1px solid @line@;
+}
+QWidget#VideoHeader, QLabel#PlaybackCaption {
+    background-color: @videoHeader@;
+    border-bottom: 1px solid @line@;
+}
+QLabel#PlaybackCaption {
+    padding: 4px 8px;
+}
+QLabel#VideoTitle {
+    color: @text@;
+    font-size: 12px;
+}
+QLabel#VideoSound {
+    color: @focus@;
+    font-size: 11px;
+}
+QWidget#VideoHeader QPushButton {
+    background-color: @panel@;
+    color: @text@;
+    border: 1px solid @edge@;
+    border-radius: 4px;
+}
+QWidget#VideoHeader QPushButton:hover, QWidget#VideoHeader QPushButton:pressed {
+    background-color: @hover@;
+    border-color: @focus@;
+}
+QLabel#VideoPlaceholder, QLabel#PlaybackPlaceholder {
+    background-color: @videoIdle@;
+    color: @muted@;
+    font-size: 12px;
+}
+QLabel#PlaybackPlaceholder {
+    padding: 16px;
+}
+QLabel#VideoPlaceholder[error="true"] {
+    color: @warning@;
 }
 
 QFrame#TopBar, QFrame#SidePanel, QFrame#ToolbarCard, QFrame#StatusPanel {
-    background-color: #181e27;
-    border: 1px solid #26303d;
+    background-color: @panel@;
+    border: 1px solid @line@;
     border-radius: 6px;
 }
 
 QPushButton {
-    background-color: #212936;
-    border: 1px solid #303b4a;
+    background-color: @button@;
+    border: 1px solid @line@;
     border-radius: 5px;
     padding: 5px 12px;
-    color: #e6edf3;
+    color: @text@;
 }
 
 QPushButton:hover {
-    background-color: #2b3647;
-    border-color: #46576d;
+    background-color: @hover@;
+    border-color: @edge@;
 }
 
 QPushButton:pressed {
-    background-color: #1c2430;
+    background-color: @hover@;
 }
 
 QPushButton:disabled {
-    color: #6b7685;
-    background-color: #181d25;
-    border-color: #232a35;
+    color: @inactive@;
+    background-color: @dim@;
+    border-color: @dim@;
 }
 
 QPushButton[accent="true"] {
-    background-color: #1f6feb;
-    border-color: #388bfd;
+    background-color: @blue@;
+    border-color: @blueHover@;
     color: #ffffff;
     font-weight: 600;
 }
 
 QPushButton[accent="true"]:hover {
-    background-color: #388bfd;
+    background-color: @blueHover@;
 }
 
 QPushButton[danger="true"] {
@@ -64,20 +141,20 @@ QPushButton[danger="true"]:hover {
 }
 
 QLineEdit, QSpinBox, QComboBox, QDateTimeEdit, QDateEdit, QTimeEdit {
-    background-color: #0f141a;
-    border: 1px solid #2c3746;
+    background-color: @input@;
+    border: 1px solid @line@;
     border-radius: 5px;
     padding: 5px 8px;
-    color: #e6edf3;
-    selection-background-color: #1f6feb;
+    color: @text@;
+    selection-background-color: @blue@;
 }
 
 QComboBox QAbstractItemView {
-    background-color: #151b24;
-    color: #e6edf3;
-    border: 1px solid #344257;
+    background-color: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
     padding: 2px;
-    selection-background-color: #1f6feb;
+    selection-background-color: @blue@;
     selection-color: #ffffff;
 }
 
@@ -87,15 +164,15 @@ QComboBox QAbstractItemView::item {
 }
 
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QDateTimeEdit:focus {
-    border-color: #388bfd;
+    border-color: @blueHover@;
 }
 
 QTreeWidget, QTableWidget, QListWidget, QTextEdit {
-    background-color: #0f141a;
-    border: 1px solid #252e3a;
+    background-color: @input@;
+    border: 1px solid @line@;
     border-radius: 5px;
-    alternate-background-color: #141a22;
-    gridline-color: #222b36;
+    alternate-background-color: @alt@;
+    gridline-color: @line@;
 }
 
 QTreeWidget::item, QTableWidget::item, QListWidget::item {
@@ -103,18 +180,18 @@ QTreeWidget::item, QTableWidget::item, QListWidget::item {
 }
 
 QTreeWidget::item:selected, QTableWidget::item:selected, QListWidget::item:selected {
-    background-color: #1f4d8c;
+    background-color: @selected@;
     color: #ffffff;
 }
 
 QScrollBar:vertical {
-    background: #111720;
+    background: @window@;
     width: 10px;
     margin: 0;
 }
 
 QScrollBar::handle:vertical {
-    background: #34465e;
+    background: @edge@;
     border-radius: 3px;
     min-height: 24px;
 }
@@ -128,38 +205,38 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 }
 
 QCalendarWidget QWidget#qt_calendar_navigationbar {
-    background-color: #181e27;
+    background-color: @panel@;
 }
 
 QCalendarWidget QToolButton {
-    background-color: #212936;
+    background-color: @button@;
     padding: 4px;
     border-radius: 4px;
 }
 
 QCalendarWidget QAbstractItemView {
-    background-color: #0f141a;
-    alternate-background-color: #181e27;
-    selection-background-color: #1f6feb;
+    background-color: @input@;
+    alternate-background-color: @panel@;
+    selection-background-color: @blue@;
     selection-color: #ffffff;
 }
 
 QHeaderView::section {
-    background-color: #181e27;
-    color: #9fb0c4;
+    background-color: @panel@;
+    color: @muted@;
     border: none;
-    border-bottom: 1px solid #2a3442;
-    border-right: 1px solid #222b36;
+    border-bottom: 1px solid @line@;
+    border-right: 1px solid @line@;
     padding: 6px 8px;
     font-weight: 600;
 }
 
 QProgressBar {
-    background-color: #0f141a;
-    border: 1px solid #2a3442;
+    background-color: @input@;
+    border: 1px solid @line@;
     border-radius: 4px;
     text-align: center;
-    color: #e6edf3;
+    color: @text@;
     height: 18px;
 }
 
@@ -169,13 +246,13 @@ QProgressBar::chunk {
 }
 
 QScrollArea#ExportChannels {
-    background-color: #0f141a;
-    border: 1px solid #2c3746;
+    background-color: @input@;
+    border: 1px solid @line@;
     border-radius: 5px;
 }
 
 QWidget#ExportChannelList {
-    background-color: #0f141a;
+    background-color: @input@;
 }
 
 QWidget#ExportChannelList QCheckBox {
@@ -186,12 +263,12 @@ QWidget#ExportChannelList QCheckBox {
 }
 
 QWidget#ExportChannelList QCheckBox:checked {
-    background-color: #193558;
-    color: #f3f8ff;
+    background-color: @tint@;
+    color: @text@;
 }
 
 QWidget#ExportChannelList QCheckBox:focus {
-    border-color: #83b7ff;
+    border-color: @focus@;
 }
 
 QCheckBox {
@@ -199,31 +276,31 @@ QCheckBox {
     padding: 2px 0;
 }
 QCheckBox:disabled {
-    color: #8594a8;
+    color: @inactive@;
 }
 QCheckBox::indicator, QAbstractItemView::indicator, QMenu::indicator {
     width: 15px;
     height: 15px;
     border: 1px solid #778da7;
     border-radius: 4px;
-    background: #101822;
+    background: @input@;
 }
 QCheckBox::indicator:hover, QAbstractItemView::indicator:hover {
-    border-color: #96c7ff;
+    border-color: @focus@;
 }
 QCheckBox::indicator:checked, QAbstractItemView::indicator:checked, QMenu::indicator:checked {
-    background: #216add;
-    border-color: #6caaff;
+    background: @blue@;
+    border-color: @focus@;
     image: url("@CHECK_ICON@");
 }
 QCheckBox::indicator:indeterminate, QAbstractItemView::indicator:indeterminate {
     background: #285895;
-    border-color: #6caaff;
+    border-color: @focus@;
     image: url("@PARTIAL_ICON@");
 }
 QCheckBox::indicator:disabled, QAbstractItemView::indicator:disabled, QMenu::indicator:disabled {
-    background: #222e3d;
-    border-color: #48576b;
+    background: @dim@;
+    border-color: @edge@;
 }
 QCheckBox::indicator:checked:disabled, QAbstractItemView::indicator:checked:disabled,
 QMenu::indicator:checked:disabled {
@@ -231,7 +308,7 @@ QMenu::indicator:checked:disabled {
     image: url("@CHECK_ICON@");
 }
 QCheckBox::indicator:focus {
-    border-color: #b2d8ff;
+    border-color: @focus@;
 }
 QMessageBox#ClosePrompt QLabel#qt_msgbox_label {
     font-size: 15px;
@@ -239,37 +316,37 @@ QMessageBox#ClosePrompt QLabel#qt_msgbox_label {
     padding: 6px 0;
 }
 QMessageBox#ClosePrompt QCheckBox {
-    color: #b5c5d9;
+    color: @muted@;
     padding: 6px 0 12px;
 }
 QMessageBox#ClosePrompt QPushButton {
     padding: 7px 14px;
 }
 QMessageBox#ClosePrompt QPushButton#ExitProgram {
-    color: #ffaaa6;
+    color: @warning@;
 }
 QMessageBox#ClosePrompt QPushButton#ExitProgram:hover {
-    background: #50262b;
-    border-color: #ad4e56;
+    background: @warningFill@;
+    border-color: @warningLine@;
 }
 QWidget#ExportChannelList QCheckBox:disabled {
-    color: #9fb0c4;
+    color: @muted@;
 }
 
 QDialog#RecordingExport QPushButton[accent="true"]:disabled {
-    color: #8492a4;
-    background-color: #181d25;
-    border-color: #303b4a;
+    color: @inactive@;
+    background-color: @dim@;
+    border-color: @line@;
 }
 
 QSplitter::handle {
-    background-color: #1e2530;
+    background-color: @line@;
     width: 4px;
 }
 
 QMenu {
-    background-color: #1b222c;
-    border: 1px solid #323e4f;
+    background-color: @panel@;
+    border: 1px solid @line@;
     padding: 4px;
 }
 
@@ -279,27 +356,28 @@ QMenu::item {
 }
 
 QMenu::item:selected {
-    background-color: #1f6feb;
+    color: #ffffff;
+    background-color: @blue@;
 }
 
 QLabel[muted="true"] {
-    color: #8b949e;
+    color: @muted@;
 }
 
 QDialog#SecuritySettings QTabWidget::pane {
-    background-color: #151b24;
-    border: 1px solid #303b4a;
+    background-color: @panel@;
+    border: 1px solid @line@;
     border-radius: 6px;
 }
 
 QWidget#AdminSecurityPage, QWidget#WallSecurityPage, QWidget#MigrationSecurityPage, QWidget#StartupSecurityPage {
-    background-color: #151b24;
+    background-color: @panel@;
 }
 
 QDialog#SecuritySettings QTabBar::tab {
-    background-color: #1b222e;
-    color: #adbbcc;
-    border: 1px solid #303b4a;
+    background-color: @button@;
+    color: @muted@;
+    border: 1px solid @line@;
     border-top-left-radius: 5px;
     border-top-right-radius: 5px;
     padding: 8px 9px;
@@ -307,19 +385,19 @@ QDialog#SecuritySettings QTabBar::tab {
 }
 
 QDialog#SecuritySettings QTabBar::tab:selected {
-    background-color: #25344b;
-    color: #ffffff;
+    background-color: @hover@;
+    color: @text@;
     border-bottom: 2px solid #58a6ff;
 }
 
 QDialog#SecuritySettings QTabBar::tab:!selected:hover {
-    background-color: #252e3c;
-    color: #e6edf3;
+    background-color: @hover@;
+    color: @text@;
 }
 
 QDialog#SecuritySettings QGroupBox {
-    background-color: #1a222d;
-    border: 1px solid #303b4a;
+    background-color: @panel@;
+    border: 1px solid @line@;
     border-radius: 6px;
     margin-top: 10px;
     padding-top: 8px;
@@ -330,28 +408,28 @@ QDialog#SecuritySettings QGroupBox::title {
     subcontrol-position: top left;
     left: 10px;
     padding: 0 6px;
-    background-color: #151b24;
-    color: #e6edf3;
+    background-color: @panel@;
+    color: @text@;
     font-weight: 600;
 }
 
 QDialog#SecuritySettings QLabel[muted="true"] {
-    color: #aebed1;
+    color: @muted@;
 }
 
 QDialog#SecuritySettings QLineEdit:disabled {
-    background-color: #151b24;
-    color: #8593a5;
+    background-color: @panel@;
+    color: @inactive@;
 }
 
 QDialog#SecuritySettings QPushButton#RemoveManagePassword {
-    color: #ffaba8;
-    border-color: #57353a;
+    color: @warning@;
+    border-color: @warningLine@;
 }
 
 QDialog#SecuritySettings QPushButton#RemoveManagePassword:hover {
-    background-color: #38252c;
-    border-color: #a85f64;
+    background-color: @warningFill@;
+    border-color: @warningLine@;
 }
 
 QFrame#FilterPane {
@@ -360,9 +438,9 @@ QFrame#FilterPane {
 }
 
 QStatusBar {
-    background-color: #181e27;
-    border-top: 1px solid #26303d;
-    color: #9fb0c4;
+    background-color: @panel@;
+    border-top: 1px solid @line@;
+    color: @muted@;
 }
 
 QStatusBar::item {
@@ -370,7 +448,46 @@ QStatusBar::item {
 }
 
 QStatusBar QLabel {
-    color: #9fb0c4;
+    color: @muted@;
     padding: 2px 8px;
 }
 """.replace("@CHECK_ICON@", icon_path("checked").as_posix()).replace("@PARTIAL_ICON@", icon_path("partial").as_posix())
+
+def _stylesheet(index):
+    sheet = _STYLE
+    for token, pair in _COLORS.items():
+        sheet = sheet.replace(f"@{token}@", pair[index])
+    return sheet
+
+
+DARK_QSS = _stylesheet(0)
+LIGHT_QSS = _stylesheet(1)
+
+
+def is_light():
+    app = QApplication.instance()
+    return app is not None and app.property("theme") == "light"
+
+
+def status_color(color):
+    if not is_light():
+        return color
+    return {"#3fb950": "#147444", "#8b949e": "#526a80", "#6e7681": "#62798d",
+            "#d29922": "#945600", "#f85149": "#b42330", "#79c0ff": "#0056b3"}.get(color, color)
+
+
+def apply_theme(name):
+    app = QApplication.instance()
+    if app is None or app.property("theme") == name:
+        return
+    app.setProperty("theme", name)
+    light = name == "light"
+    palette = QPalette()
+    for role, token in (("Window", "window"), ("Base", "input"), ("AlternateBase", "alt"),
+                        ("Text", "text"), ("WindowText", "text"), ("Button", "button"),
+                        ("ButtonText", "text"), ("PlaceholderText", "inactive"), ("Highlight", "blue")):
+        palette.setColor(getattr(QPalette.ColorRole, role), QColor(_COLORS[token][light]))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    app.setPalette(palette)
+    refresh_icons(app)
+    app.setStyleSheet(LIGHT_QSS if light else DARK_QSS)
