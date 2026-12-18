@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app import autostart
 from app.app_info import load_app_info
 from app.layouts import Layout
 from app.ui.layout_editor import grid_choices
@@ -88,6 +89,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._tree_refresh = QTimer(self, singleShot=True, interval=120)
         self._tree_refresh.timeout.connect(self._rebuild_device_tree)
+        self.video_grid.reception_changed.connect(self._schedule_tree_refresh)
         self._wheel_delta = 0
         self._fullscreen_toolbar_timer = QTimer(self)
         self._fullscreen_toolbar_timer.setInterval(100)
@@ -713,6 +715,7 @@ class MainWindow(QMainWindow):
             if current == ("group", group_name):
                 keep_selected = group_item
 
+        receiving = self.video_grid.receiving_channels()
         for dev in self.config.devices:
             group_item = groups[dev.group.strip() or self.config.default_group]
 
@@ -733,8 +736,8 @@ class MainWindow(QMainWindow):
                 online_devices += 1
 
             suffix = f" ({dev.host})" if self.config.show_device_ip else ""
-            compact = (self.config.compact_cameras and sess.status == "online" and len(sess.channels) == 1 and
-                       (dev.device_kind == "camera" or (dev.device_kind == "auto" and sess.single_camera)))
+            camera = sess.is_camera(dev)
+            compact = self.config.compact_cameras and sess.status == "online" and camera
             dev_item = QTreeWidgetItem([dev.display_name + suffix, st_text])
             dev_item.setData(0, Qt.ItemDataRole.UserRole, ("device", dev.id))
             vendor = "大华" if dev.vendor == "dahua" else "海康"
@@ -752,7 +755,9 @@ class MainWindow(QMainWindow):
                 if hidden and dev.id not in self._show_hidden:
                     continue
                 channel_online = sess.status == "online" and ch.online
-                ch_status = "状态未知" if channel_online and not ch.status_known else ("在线" if channel_online else "离线")
+                streaming = (dev.id, sess.user_id, ch.channel_no) in receiving
+                confirmed = ch.status_known or camera or streaming
+                ch_status = ("在线" if confirmed else "状态未知") if channel_online else "离线"
                 label = dev.channel_label(ch)
                 if compact:
                     ch_item = dev_item
@@ -769,7 +774,10 @@ class MainWindow(QMainWindow):
                                 f"{ch.name} {label} 通道{ch.display_index} 通道 {ch.display_index} {ch.channel_no} {ch.ip_address}")
                 ch_item.setToolTip(0, f"{vendor} · {dev.host}:{dev.port} · 通道 {ch.display_index} · {label}")
                 ch_item.setData(0, Qt.ItemDataRole.UserRole, ("channel", dev.id, ch.channel_no, label))
-                ch_item.setForeground(1, QColor(status_color("#3fb950" if channel_online else "#6e7681")))
+                if channel_online and not ch.status_known and not hidden:
+                    hint = "已收到预览数据" if streaming else ("摄像头已登录" if camera else "录像机未返回通道状态")
+                    ch_item.setToolTip(1, hint)
+                ch_item.setForeground(1, QColor(status_color("#3fb950" if channel_online and confirmed else "#6e7681")))
                 self._channel_items[dev.id, ch.channel_no] = ch_item
                 if current and current[:3] == ("channel", dev.id, ch.channel_no):
                     keep_selected = ch_item
@@ -791,12 +799,15 @@ class MainWindow(QMainWindow):
         )
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
 
+    def _schedule_tree_refresh(self):
+        if not self._closing and not self._tree_refresh.isActive():
+            self._tree_refresh.start()
+
     def _on_device_updated(self, device_id: str) -> None:
         if self._closing:
             return
         # Coalesce login bursts without delaying stream teardown or preview changes.
-        if not self._tree_refresh.isActive():
-            self._tree_refresh.start()
+        self._schedule_tree_refresh()
         if self.device_manager.get_session(device_id).status != "online":
             self.video_grid.stop_device_streams(device_id)
         if self._auto_preview and (device_id == self._active_device_id or
@@ -862,9 +873,17 @@ class MainWindow(QMainWindow):
             changes = {field.name: getattr(updated, field.name) for field in fields(updated)
                        if getattr(updated, field.name) != getattr(self.config, field.name)}
             reset = updated.detect_streams and dialog.redetect.isChecked()
-            if not changes and not reset:
-                return
             if changes and not self._commit_settings(**changes):
+                return
+            enabled = dialog.autostart_box.isChecked()
+            if enabled != dialog.autostart_initial:
+                try:
+                    autostart.set_enabled(enabled)
+                except OSError as exc:
+                    QMessageBox.warning(self, "开机启动设置失败", str(exc))
+                else:
+                    self._append_log("INFO", "已启用开机启动" if enabled else "已关闭开机启动")
+            if not changes and not reset:
                 return
             if "theme" in changes:
                 apply_theme(updated.theme)

@@ -643,14 +643,27 @@ class StreamFlags(dict):
     def __init__(self):
         super().__init__()
         self.ratios = {}
+        self.details = {}
 
-    def dimensions(self, channel, stream, width, height):
+    def dimensions(self, channel, stream, width, height, codec=None, fps=None, *, fps_scale=1):
+        parts = []
         try:
             width, height = int(width), int(height)
         except (ValueError, TypeError, OverflowError):
-            return
+            width = height = 0
         if 0 < width <= 32768 and 0 < height <= 32768 and 0.1 <= width / height <= 10:
             self.ratios[channel, stream] = width / height
+            parts.append(f"{width}×{height}")
+        if isinstance(codec, str) and codec.strip() and codec.isprintable():
+            parts.append(codec.strip()[:32])
+        try:
+            rate = float(fps) / fps_scale
+        except (ValueError, TypeError, OverflowError):
+            rate = 0
+        if 0 < rate <= 1000:
+            parts.append(f"{rate:g} fps")
+        if parts:
+            self.details[channel, stream] = " · ".join(parts)
 
 
 def stream_key_bytes(value: str, vendor: str = "hikvision") -> bytes:
@@ -1172,7 +1185,9 @@ class HikSDK:
             if index not in mapping or stream not in (1, 2):
                 continue
             result.dimensions(mapping[index], stream - 1, node.findtext("{*}Video/{*}videoResolutionWidth"),
-                              node.findtext("{*}Video/{*}videoResolutionHeight"))
+                              node.findtext("{*}Video/{*}videoResolutionHeight"),
+                              node.findtext("{*}Video/{*}videoCodecType"),
+                              node.findtext("{*}Video/{*}maxFrameRate"), fps_scale=100)
             if stream != 2:
                 continue
             flag = node.findtext("{*}Video/{*}enabled", node.findtext("{*}enabled", "")).strip().lower()

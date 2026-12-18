@@ -75,7 +75,9 @@ class WallWindow(QMainWindow):
         root.addWidget(self.grid, 1)
         if callable(getattr(sdk, "log_preview", None)):
             self.grid.log_emitted.connect(sdk.log_preview)
+            self.device_manager.log_emitted.connect(sdk.log_preview)
         self.grid.configure_streams(config, self.device_manager)
+        self.grid.reception_changed.connect(self._update_online_count)
         self.device_manager.stream_info.connect(self.grid.accept_stream_info)
         if self._borrowed:
             for key in self._borrowed:
@@ -181,15 +183,20 @@ class WallWindow(QMainWindow):
                     label = device.channel_label(channel)
                     if session.status == "online" and channel.online:
                         user = session.user_id
-                        if not channel.status_known:
+                        if not channel.status_known and not session.is_camera(device):
                             self._unknown.add(index)
                 self._items[index] = (key, name, user, ref.channel_no, label)
-        unknown = len(self._unknown)
+        self._update_online_count()
+        self.grid.set_playlist_and_play(self._items, reset_page=False)
+
+    def _update_online_count(self):
+        receiving = self.grid.receiving_channels()
+        unknown = sum((self._items[i][0], self._items[i][2], self._items[i][3]) not in receiving
+                      for i in self._unknown)
         online = sum(item[2] >= 0 for item in self._items) - unknown
         suffix = f" · 未知 {unknown}" if unknown else ""
         self.online_label.setText(f"通道在线 {online}/{len(self._wall.channels)}{suffix}")
-        self.online_label.setToolTip("按录像机报告的通道状态统计，状态未知时尝试取流。")
-        self.grid.set_playlist_and_play(self._items, reset_page=False)
+        self.online_label.setToolTip("优先使用通道状态，未知时依据独立摄像头登录或当前预览收流情况判断。")
 
     def _page_changed(self, label: str) -> None:
         self.page_label.setText(label)

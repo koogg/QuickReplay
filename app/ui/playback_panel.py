@@ -578,8 +578,10 @@ class PlaybackPanel(QWidget):
             c_layout.addWidget(btn)
 
         self.speed_buttons = {}
-        for speed in (1, 2, 4, 8):
+        for speed in (1, 2, 4, 8, 16, 32):
             button = QPushButton(f"{speed}×")
+            if speed >= 16:
+                button.setToolTip("最高可用倍速取决于录像机和 SDK 支持情况")
             button.setStyleSheet("padding-left: 7px; padding-right: 7px;")
             button.clicked.connect(lambda _=False, value=speed: self._set_speed(value))
             self.speed_buttons[speed] = button

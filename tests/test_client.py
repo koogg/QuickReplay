@@ -428,7 +428,7 @@ class TestSurveillanceClient(unittest.TestCase):
     def test_startup_mode_log_retention_and_stream_preferences_roundtrip(self) -> None:
         cfg = AppConfig()
         self.assertEqual(cfg.startup_connect_mode(), "first")
-        self.assertEqual(cfg.log_retention_days, 30)
+        self.assertEqual(cfg.log_retention_days, 7)
         cfg.set_startup_connect_mode("none")
         self.assertFalse(cfg.auto_connect_on_start)
         self.assertFalse(cfg.connect_all_on_start)
@@ -570,6 +570,61 @@ class TestSurveillanceClient(unittest.TestCase):
         self._wait_until(lambda: modes() == [1, 0])
         grid.set_grid_size(9)
         self._wait_until(lambda: modes() == [1, 1])
+
+    def test_autostart_current_user_quoted_command_and_removal(self):
+        from app import autostart
+        with (patch.object(autostart, "winreg") as registry,
+              patch.object(sys, "frozen", True, create=True),
+              patch.object(sys, "executable", r"C:\Video Client\QuickReplay.exe")):
+            expected = r'"C:\Video Client\QuickReplay.exe"'
+            registry.QueryValueEx.side_effect = FileNotFoundError
+            self.assertEqual(autostart.registered_command(), "")
+            autostart.set_enabled(True)
+            registry.CreateKeyEx.assert_called_once_with(registry.HKEY_CURRENT_USER, autostart.RUN_KEY,
+                                                       0, registry.KEY_SET_VALUE)
+            registry.SetValueEx.assert_called_once_with(registry.CreateKeyEx.return_value.__enter__.return_value,
+                                                       "QuickReplay", 0, registry.REG_SZ, expected)
+            registry.QueryValueEx.side_effect = None
+            registry.QueryValueEx.return_value = ("other", registry.REG_SZ)
+            autostart.set_enabled(False)
+            registry.DeleteValue.assert_not_called()
+            registry.QueryValueEx.return_value = (expected, registry.REG_SZ)
+            autostart.set_enabled(False)
+            registry.DeleteValue.assert_called_once()
+        self.assertIn("main.py", autostart.command())
+
+    def test_autostart_applies_only_after_accept_and_successful_save(self):
+        from app import autostart
+        store = Mock(spec=ConfigStore)
+        win = MainWindow(SimulatedSDK(), store, AppConfig(auto_connect_on_start=False))
+        self.addCleanup(win.close)
+
+        def edit(dialog):
+            dialog.autostart_box.setChecked(True)
+            if change_config:
+                dialog.retention_spin.setValue(13)
+            if accept:
+                dialog._save()
+            return dialog.result()
+
+        with (patch.object(autostart, "registered_command", return_value=""),
+              patch.object(autostart, "set_enabled") as apply,
+              patch.object(SecurityDialog, "exec", edit), patch.object(QMessageBox, "warning") as warning):
+            change_config, accept = False, False
+            win._on_security_settings()
+            apply.assert_not_called()
+            change_config, accept = True, True
+            store.save.side_effect = OSError("save failed")
+            win._on_security_settings()
+            apply.assert_not_called()
+            store.save.side_effect = None
+            change_config = False
+            win._on_security_settings()
+            apply.assert_called_once_with(True)
+            warning.reset_mock()
+            apply.side_effect = PermissionError("denied")
+            win._on_security_settings()
+            warning.assert_called_once()
 
     def test_security_settings_apply_startup_stream_and_log_options(self) -> None:
         config = AppConfig(auto_connect_on_start=False, log_retention_days=30, stream_type=0)
@@ -926,7 +981,8 @@ class TestSurveillanceClient(unittest.TestCase):
 
     def test_log_retention_days_can_be_configured(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            logs = RuntimeLogs(Path(tmp), retention_days=7)
+            logs = RuntimeLogs(Path(tmp))
+            self.assertEqual(logs.retention_days, 7)
             now = datetime.now()
             logs.app_dir.mkdir(parents=True, exist_ok=True)
             recent = logs.app_dir / "client-recent.log"
@@ -1179,8 +1235,9 @@ class TestSurveillanceClient(unittest.TestCase):
                 initial = panel._play_handle
                 _, start, end = sdk.playback_starts[-1]
                 resume_at = start + timedelta(seconds=37)
-                panel._set_speed(2)
-                self._wait_until(lambda: panel._speed == 2)
+                for speed in (2, 16, 32):
+                    panel.speed_buttons[speed].click()
+                    self._wait_until(lambda: panel._speed == speed)
                 osd_times[initial] = resume_at
                 panel._poll_osd_time()
                 self._wait_until(lambda: panel._current_time == resume_at)
@@ -1192,7 +1249,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 self._wait_until(lambda: panel._play_handle >= 0)
                 self.assertNotEqual(panel._play_handle, initial)
                 self.assertEqual(sdk.playback_starts[-1], (35, resume_at, end))
-                self.assertEqual(panel._speed, 2)
+                self.assertEqual(panel._speed, 32)
                 progress[panel._play_handle] = 100
                 panel._poll_osd_time()
                 self._wait_until(lambda: panel.osd_label.text() == "回放已结束")
@@ -2660,6 +2717,66 @@ class TestSurveillanceClient(unittest.TestCase):
         dahua._dll.CLIENT_GetNewDevConfig.side_effect = read
         self.assertEqual(dahua.query_substreams(2, [ChannelInfo(0, "a"), ChannelInfo(1, "b")]), {1: False})
 
+    def test_stream_details_keep_original_ratio_and_decode_vendor_rates(self):
+        self.assertEqual(AppConfig().aspect_mode, "original")
+        dahua = DahuaSDK()
+        dahua._dll = Mock()
+
+        def read(handle, key, channel, output, *args):
+            output.value = b'''{"table":[{"MainFormat":[{"Video":{"Width":1920,"Height":1080,
+                "Compression":"H.265","FPS":25}}],"ExtraFormat":[{"Video":{"Width":"352",
+                "Height":"288","Compression":"H.264","FPS":12.5}}]}]}'''
+            return True
+
+        dahua._dll.CLIENT_GetNewDevConfig.side_effect = read
+        flags = dahua.query_substreams(3, [ChannelInfo(0, "IPC")])
+        self.assertEqual(flags.ratios, {(0, 0): 16/9, (0, 1): 352/288})
+        self.assertEqual(flags.details[0, 1], "352×288 · H.264 · 12.5 fps")
+        hik = HikSDK()
+        xml = ET.fromstring("""<R><StreamingChannel><id>101</id><Video>
+            <videoResolutionWidth>1920</videoResolutionWidth><videoResolutionHeight>1080</videoResolutionHeight>
+            <videoCodecType>H.265</videoCodecType><maxFrameRate>2500</maxFrameRate>
+            </Video></StreamingChannel></R>""")
+        with patch.object(hik, "_get_isapi_xml", return_value=xml):
+            self.assertEqual(hik.query_substreams(1, [ChannelInfo(33, "a")]).details[33, 0],
+                             flags.details[0, 0])
+
+    def test_stream_details_logged_for_both_vendors_without_auto_switching(self):
+        from app.hcnetsdk import StreamFlags
+        for vendor in ("dahua", "hikvision"):
+            sdk = SimulatedSDK()
+            flags = StreamFlags()
+            flags.dimensions(33, 0, 1920, 1080, "H.265", 25)
+            flags.dimensions(33, 1, 352, 288, "H.264", 15)
+            sdk.query_substreams = Mock(return_value=flags)
+            router = DeviceSDK(sdk, None) if vendor == "hikvision" else DeviceSDK(None, sdk)
+            self.addCleanup(router.cleanup)
+            manager = DeviceManager(router)
+            self.addCleanup(manager.shutdown)
+            grid = VideoGridWidget(router, Path("."))
+            self.addCleanup(grid.shutdown)
+            grid.configure_streams(AppConfig(aspect_mode="stretch", detect_streams=False), manager)
+            messages = []
+            manager.log_emitted.connect(lambda level, text: messages.append(text))
+            manager.connect_device(DeviceConfig(name="NVR", vendor=vendor, host="test"))
+            self._wait_until(lambda: any("码流信息" in msg for msg in messages))
+            line = next(msg for msg in messages if "码流信息" in msg)
+            self.assertIn("[NVR]", line)
+            self.assertIn("通道1 主码流 1920×1080 · H.265 · 25 fps", line)
+            self.assertIn("子码流 352×288 · H.264 · 15 fps", line)
+            sdk.query_substreams.assert_called_once()
+
+    def test_dahua_state_failure_logs_once_per_error(self):
+        sdk = DahuaSDK()
+        sdk._dll = Mock()
+        sdk.video_log = Mock()
+        sdk._dll.CLIENT_QueryDevInfo.return_value = False
+        sdk._dll.CLIENT_GetLastError.side_effect = [23, 23, 25]
+        for _ in range(3):
+            self.assertEqual(sdk._channel_states(11, 2), {})
+        self.assertEqual(sdk.video_log.call_count, 2)
+        self.assertIn("25", sdk.video_log.call_args.args[1])
+
     def test_stream_probe_is_async_and_retired_session_is_ignored(self):
         backend = SimulatedSDK()
         started, release = threading.Event(), threading.Event()
@@ -2674,7 +2791,7 @@ class TestSurveillanceClient(unittest.TestCase):
         self.addCleanup(sdk.cleanup)
         self.addCleanup(manager.shutdown)
         self.addCleanup(release.set)
-        manager.detect_streams = True
+        manager.read_stream_info = True
         results = []
         manager.stream_info.connect(lambda *args: results.append(args))
         device = DeviceConfig(host="test")
@@ -3329,6 +3446,43 @@ class TestSurveillanceClient(unittest.TestCase):
                 finally:
                     win.close()
             self.assertNotIn(camera.host, (Path(tmp) / "tree.ini").read_text(encoding="utf8"))
+
+    def test_unknown_camera_login_and_recorder_reception(self):
+        from app.ui.video_grid import _PreviewStart
+        device = DeviceConfig(name="IPC", host="192.0.2.31", vendor="dahua")
+        cfg = AppConfig(devices=[device], auto_connect_on_start=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            win = MainWindow(SimulatedSDK(), ConfigStore(Path(tmp)), cfg)
+            try:
+                session = win.device_manager.get_session(device.id)
+                session.status, session.user_id, session.single_camera = "online", 7, True
+                channel = ChannelInfo(0, "IPC", status_known=False)
+                session.channels = [channel]
+
+                def status():
+                    win._rebuild_device_tree()
+                    return win._channel_items[device.id, 0].text(1)
+
+                self.assertEqual(status(), "在线")
+                device.device_kind = "recorder"
+                self.assertEqual(status(), "状态未知")
+                grid = win.video_grid
+                req = _PreviewStart((device.id, "NVR", 7, 0, "IPC"), 1, 0, 0, observed=True)
+                grid._preview_requests[0] = req
+                grid._detect = False
+                grid._confirm_stream(req, SlotAssignment(device.id, "NVR", 7, 0, "IPC"))
+                self.assertTrue(win._tree_refresh.isActive())
+                self.assertEqual(status(), "在线")
+                session.user_id = 8
+                self.assertEqual(status(), "状态未知")
+                session.user_id = 7
+                channel.status_known, channel.online = True, False
+                self.assertEqual(status(), "离线")
+                grid.stop_slot(0)
+                channel.status_known, channel.online = False, True
+                self.assertEqual(status(), "状态未知")
+            finally:
+                win.close()
 
     def test_tree_and_health_settings_roundtrip(self):
         cfg = AppConfig(devices=[DeviceConfig(name="IPC", host="camera", device_kind="camera")],
@@ -5947,8 +6101,15 @@ class TestSurveillanceClient(unittest.TestCase):
         sdk.playback_seek_time.assert_called_once_with(secondary, reference)
         panel._on_pause_clicked()
         self._wait_until(lambda: panel._is_paused)
-        panel._set_speed(2)
-        self._wait_until(lambda: panel._speed == 2)
+        from app.hcnetsdk import NET_DVR_PLAYFAST, NET_DVR_PLAYNORMAL
+        sdk.playback_control = Mock()
+        for speed in (16, 32, 2):
+            sdk.playback_control.reset_mock()
+            panel._set_speed(speed)
+            self._wait_until(lambda: panel._speed == speed)
+            for handle in (primary, secondary):
+                commands = [call.args[1] for call in sdk.playback_control.call_args_list if call.args[0] == handle]
+                self.assertEqual(commands, [NET_DVR_PLAYNORMAL] + [NET_DVR_PLAYFAST] * (speed.bit_length() - 1))
 
     def test_upgrade_cross_recorder_download(self):
         sdk = Mock()

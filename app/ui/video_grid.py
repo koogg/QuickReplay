@@ -348,6 +348,7 @@ class VideoGridWidget(QWidget):
     channel_clicked = Signal(str, int)
     view_action = Signal(int, str, object)
     favorite_menu = Signal(object, object)
+    reception_changed = Signal()
     page_state_changed = Signal(str)
     sound_state_changed = Signal()
     sound_error = Signal(str)
@@ -530,10 +531,10 @@ class VideoGridWidget(QWidget):
         self._aspect = config.aspect_mode
         self._highlight_seconds = config.highlight_seconds
         self._locate_priority = config.locate_priority
-        manager.read_aspect = self._aspect == "original"
+        manager.read_stream_info = True
         for slot in self.slots:
             self._fit_slot(slot)
-        self._detect = manager.detect_streams = config.detect_streams
+        self._detect = config.detect_streams
         self._sub_timeout = min(config.substream_timeout, config.first_frame_timeout)
         self._first_timeout = config.first_frame_timeout
         self._stall_timeout = config.preview_stall_timeout
@@ -551,6 +552,10 @@ class VideoGridWidget(QWidget):
             self._sync_streams(range(self._grid_size))
         for idx in self._preview_requests:
             self._update_load(idx)
+
+    def receiving_channels(self):
+        return {(r.item[0], r.item[2], r.item[3]) for r in self._preview_requests.values()
+                if r.ready and not r.cancelled.is_set()}
 
     def _fit_slot(self, slot):
         a = slot.assignment
@@ -1288,6 +1293,7 @@ class VideoGridWidget(QWidget):
         if not (request.frame_at or (request.observed and not request.has_counter)):
             return
         request.ready = True
+        self.reception_changed.emit()
         if not self._detect:
             return
         device, channel = assignment.device_id, assignment.channel_no
@@ -1340,7 +1346,9 @@ class VideoGridWidget(QWidget):
                     elapsed = now - request.pull_started
                     if request.stream_type == 1 and elapsed >= self._sub_timeout:
                         self._budget.slow[assignment.device_id] = now + 90
-                    self.log_emitted.emit("INFO", f"[{assignment.device_name} · {assignment.channel_name}] 预览收到数据 {elapsed*1000:.0f} ms")
+                    stream = "子码流" if assignment.stream_type else "主码流"
+                    self.log_emitted.emit("INFO", f"[{assignment.device_name} · {assignment.channel_name}] "
+                                                  f"{stream}预览收到数据 {elapsed*1000:.0f} ms")
                 self._confirm_stream(request, assignment)
                 try_main = self._detect and assignment.stream_type == 1 and not request.stream_fallback
                 waiting = try_main and not request.observed
@@ -1518,6 +1526,8 @@ class VideoGridWidget(QWidget):
             self._clear_sound_slot()
         request = self._preview_requests.pop(slot_idx, None)
         if request is not None:
+            if request.ready and not self._closing:
+                self.reception_changed.emit()
             self._budget.release(request)
             request.stop_reason = "退出" if self._closing else reason
             request.cancelled.set()

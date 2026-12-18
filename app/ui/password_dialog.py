@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from app.layouts import Layout
 from app.ui.layout_editor import LayoutPage, grid_choices
+from app import autostart
 from app.config import (
     AUTO_STREAM, AUTO_STREAM_GRIDS, PREVIEW_LIMITS,
     LOG_RETENTION_RANGE,
@@ -378,6 +379,20 @@ class SecurityDialog(QDialog):
         self.startup_choice.setCurrentIndex(
             max(0, self.startup_choice.findData(config.startup_connect_mode()))
         )
+        self.autostart_box = QCheckBox("登录 Windows 后自动启动 QuickReplay")
+        self.autostart_initial = False
+        try:
+            registered = autostart.registered_command()
+            self.autostart_initial = registered == autostart.command()
+            self.autostart_box.setChecked(self.autostart_initial)
+            if registered and not self.autostart_initial:
+                self.autostart_box.setText("开机启动当前版本（替换其他路径的 QuickReplay 启动项）")
+            self.autostart_box.setToolTip("仅对当前 Windows 用户生效，启动后仍按原有设置验证密码。")
+        except OSError as exc:
+            self.autostart_box.setEnabled(False)
+            self.autostart_box.setText("无法读取开机启动项")
+            self.autostart_box.setToolTip(str(exc))
+        startup_form.addRow("开机启动", self.autostart_box)
         startup_form.addRow("启动时", self.startup_choice)
         self.close_choice = QComboBox()
         for label, action in (("每次询问", "ask"), ("最小化到托盘", "tray"), ("退出程序", "exit")):

@@ -112,6 +112,7 @@ class DahuaSDK:
         self._dll = None
         self.preview_buffer = 0
         self.video_log = None
+        self._state_errors = {}
         self._directory_handle = None
         self._init_lock = Lock()
         self._callbacks = {}
@@ -191,6 +192,7 @@ class DahuaSDK:
                 self._dll = None
                 self._callbacks.clear()
                 self._states.clear()
+                self._state_errors.clear()
                 self._monitor.streams.clear()
                 self._directory_handle.close()
                 self._directory_handle = None
@@ -242,8 +244,15 @@ class DahuaSDK:
         if not self._dll.CLIENT_GetNewDevConfig(
             handle, b"Encode", -1, output, len(output), c.byref(status), 2000,
         ):
+            if self.video_log:
+                self.video_log("WARN", f"大华读取编码配置失败，SDK 错误 {self._dll.CLIENT_GetLastError()}，配置错误 {status.value}")
             return {}
-        data = json.loads(_decode_device_text(output.value))
+        try:
+            data = json.loads(_decode_device_text(output.value))
+        except ValueError:
+            if self.video_log:
+                self.video_log("WARN", "大华编码配置无法解析")
+            return {}
         if isinstance(data, dict):
             data = data.get("params", data)
         table = data.get("table") if isinstance(data, dict) else data
@@ -259,7 +268,8 @@ class DahuaSDK:
                 if isinstance(formats, list) and formats and isinstance(formats[0], dict):
                     video = formats[0].get("Video")
                     if isinstance(video, dict):
-                        result.dimensions(index, stream, video.get("Width"), video.get("Height"))
+                        result.dimensions(index, stream, video.get("Width"), video.get("Height"),
+                                          video.get("Compression"), video.get("FPS"))
             extra = table[index].get("ExtraFormat")
             if isinstance(extra, list) and extra and isinstance(extra[0], dict):
                 flag = extra[0].get("VideoEnable")
@@ -295,7 +305,17 @@ class DahuaSDK:
         query = _CameraStateIn(c.sizeof(_CameraStateIn), 1, 0)
         result = _CameraStateOut(c.sizeof(_CameraStateOut), 0, count, items)
         if self._dll.CLIENT_QueryDevInfo(handle, 0x0E, c.byref(query), c.byref(result), None, 2000):
-            return {item.channel: item.state for item in items[:max(0, min(count, result.count))]}
+            states = {item.channel: item.state for item in items[:max(0, min(count, result.count))]
+                      if 0 <= item.channel < count}
+            if states:
+                self._state_errors.pop(handle, None)
+                return states
+            reason = "未返回有效通道"
+        else:
+            reason = f"SDK 错误 {self._dll.CLIENT_GetLastError()}"
+        if self.video_log and self._state_errors.get(handle) != reason:
+            self._state_errors[handle] = reason
+            self.video_log("WARN", f"大华会话 {handle} 查询通道状态失败，{reason}")
         return {}
 
     def logout(self, handle: int) -> None:
@@ -303,6 +323,7 @@ class DahuaSDK:
             owned = self._monitor.owned(handle)
             if not self._dll.CLIENT_Logout(handle):
                 raise self._error("注销大华设备失败")
+            self._state_errors.pop(handle, None)
             for stream, state in owned:
                 self._monitor.release(stream, state)
 

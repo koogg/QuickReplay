@@ -28,6 +28,10 @@ class DeviceSession:
     suspicious_names: tuple[int, ...] = field(default=(), repr=False)
     _named_channels: dict[int, ChannelInfo] = field(default_factory=dict, repr=False)
 
+    def is_camera(self, device):
+        return len(self.channels) == 1 and (device.device_kind == "camera" or
+                                            (device.device_kind == "auto" and self.single_camera))
+
     def display_channels(self, channels: list[ChannelInfo]) -> list[ChannelInfo]:
         resolved = []
         for channel in channels:
@@ -101,8 +105,7 @@ class DeviceManager(QObject):
         self._job_finished.connect(self._on_job_finished)
         self._probe_finished.connect(self._accept_stream_info)
         self._stream_generation = 0
-        self.detect_streams = False
-        self.read_aspect = False
+        self.read_stream_info = False
         self.ratios = {}
         self._stream_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stream-info")
         self._stream_probes = {}
@@ -281,7 +284,7 @@ class DeviceManager(QObject):
         memory = getattr(self.sdk, "stream_memory", None)
         if memory is not None:
             memory.bind(sess.device_id, sess.serial_number)
-        online = sum(channel.online for channel in result.channels)
+        online = sum(channel.online and channel.status_known for channel in result.channels)
         watch.status_fallback = self._assume_channels_online(result.channels)
         if watch.status_fallback:
             self.log_emitted.emit(
@@ -290,18 +293,23 @@ class DeviceManager(QObject):
         self._report_suspicious_names(watch, sess, result.channels)
         sess.channels = sess.display_channels(result.channels)
         sess.error_message = ""
-        self.log_emitted.emit("INFO", f"设备 [{watch.device.name}] 已连接，共 {len(result.channels)} 路通道（在线 {online} 路）")
+        unknown = sum(not ch.status_known for ch in result.channels)
+        summary = f"已确认在线 {online} 路，未知 {unknown} 路" if unknown else f"在线 {online} 路"
+        self.log_emitted.emit("INFO", f"设备 [{watch.device.name}] 已连接，共 {len(result.channels)} 路通道（{summary}）")
         self.device_updated.emit(sess.device_id)
         self._probe_streams(sess)
 
     def detect_again(self):
         self._stream_generation += 1
+        for probe in self._stream_probes.values():
+            probe.cancel()
+        self._stream_probes.clear()
         for session in self.sessions.values():
             self._probe_streams(session)
 
     def _probe_streams(self, session):
         probe = getattr(self.sdk, "query_substreams", None)
-        if not (self.detect_streams or self.read_aspect) or not callable(probe) or session.status != "online" or self._closing:
+        if not self.read_stream_info or not callable(probe) or session.status != "online" or self._closing:
             return
         device, user = session.device_id, session.user_id
         generation = self._stream_generation
@@ -326,6 +334,20 @@ class DeviceManager(QObject):
                 and session and session.user_id == user and session.status == "online"):
             self._stream_probes.pop(device, None)
             self.ratios[device] = (user, getattr(flags, "ratios", {}))
+            details = getattr(flags, "details", {})
+            watch = self._watches.get(device)
+            if watch:
+                vendor = "大华" if watch.device.vendor == "dahua" else "海康"
+                prefix = f"{vendor} [{watch.device.name}] 码流信息（设备编码配置）"
+                if not details:
+                    self.log_emitted.emit("INFO", f"{prefix} 未获取")
+                else:
+                    rows = []
+                    for ch in session.channels:
+                        main, sub = (details.get((ch.channel_no, i), "未获取") for i in (0, 1))
+                        rows.append(f"通道{ch.display_index} 主码流 {main} / 子码流 {sub}")
+                    for start in range(0, len(rows), 8):
+                        self.log_emitted.emit("INFO", prefix + " " + "；".join(rows[start:start+8]))
             if isinstance(flags, dict):
                 self.stream_info.emit(device, user, flags)
 
