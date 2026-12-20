@@ -1,6 +1,7 @@
 """Keep SDK callback state separate from recycled native handles."""
 from dataclasses import dataclass, field
 from itertools import count
+from typing import Callable
 from threading import Lock
 from time import monotonic
 
@@ -18,6 +19,7 @@ class PreviewActivity:
     started: float = 0.0
     sub: bool = False
     failure: int = 0
+    notify: Callable[[], None] | None = None
 
 
 class PreviewMonitor:
@@ -29,11 +31,33 @@ class PreviewMonitor:
         with self._lock:
             self.streams[handle] = state
 
+    def on_first_data(self, handle, notify):
+        # A packet can arrive before start_realplay returns its native handle.
+        with self._lock:
+            state = self.streams.get(handle)
+            if state is None or state.last is None:
+                return
+            if not state.last:
+                state.notify = notify
+                return
+        notify()
+
     def data(self, handle, token):
         state = self.streams.get(handle)
-        if state and state.token == token:
+        if not state or state.token != token:
+            return
+        notify = None
+        if state.last == 0:
+            with self._lock:
+                if self.streams.get(handle) is not state:
+                    return
+                state.last = monotonic()
+                notify, state.notify = state.notify, None
+        else:
             state.last = monotonic()
-            state.recovering = 0.0
+        state.recovering = 0.0
+        if notify:
+            notify()
 
     def release(self, handle, state):
         with self._lock:

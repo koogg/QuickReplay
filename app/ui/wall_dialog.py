@@ -7,7 +7,7 @@ from uuid import uuid4
 from PySide6.QtCore import QIODevice, QSaveFile, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QVBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from app.config import AUTO_STREAM, GRID_SIZES, AppConfig, ConfigStore, WallChannel, WallLayout
@@ -42,6 +42,13 @@ class WallEditor(QDialog):
             layout.addWidget(QLabel("仅按本机已启用设备的 ID 匹配，未匹配的位置保留为空位。请核对通道并设置新密码。"))
         elif template:
             self.name.setText(f"{template.name} 副本")
+        self.source_view = QComboBox()
+        self.source_view.addItem("独立配置", "")
+        if kind == "wall":
+            for view in config.views:
+                self.source_view.addItem(f"引用方案 · {view.name}", view.id)
+            form.addRow("画面来源", self.source_view)
+            self.source_view.setToolTip("关联时同步通道和布局，重新打开大屏生效。选择独立配置可解除关联并保留当前画面。")
         self.grid_size = QComboBox()
         choice = (source_wall.layout or source_wall.grid_size) if source_wall else 0
         grid_choices(self.grid_size, config.layouts, choice, automatic=True)
@@ -93,7 +100,7 @@ class WallEditor(QDialog):
         else:
             self.password.hide()
             self.confirm.hide()
-            form.addRow(QLabel("查看密码可在“配置管理 → 大屏管理”中重设。"))
+            form.addRow(QLabel("查看密码可在“大屏管理”中重设。"))
         layout.addLayout(form)
 
         columns = QHBoxLayout()
@@ -150,7 +157,9 @@ class WallEditor(QDialog):
         tools.addWidget(remove_button)
         target.addLayout(tools)
         columns.addLayout(target, 1)
-        layout.addLayout(columns, 1)
+        self.channel_area = QWidget()
+        self.channel_area.setLayout(columns)
+        layout.addWidget(self.channel_area, 1)
         self.selected.itemSelectionChanged.connect(self._update_actions)
         self.available.itemSelectionChanged.connect(self._update_actions)
         self.grid_size.currentIndexChanged.connect(self._update_actions)
@@ -167,9 +176,29 @@ class WallEditor(QDialog):
         self.device_combo.currentIndexChanged.connect(self._show_channels)
         self.manager.device_updated.connect(self._on_device_updated)
         self._show_channels()
+        if kind == "wall":
+            self.source_view.currentIndexChanged.connect(self._source_changed)
+            if template and template in config.views:
+                self.stream.setCurrentIndex(0)
+                self.source_view.setCurrentIndex(self.source_view.findData(template.id))
+            elif source_wall and source_wall.source_view:
+                self.source_view.setCurrentIndex(self.source_view.findData(source_wall.source_view))
         self._update_actions()
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
+
+    def _source_changed(self):
+        key = self.source_view.currentData()
+        self.channel_area.setEnabled(not key)
+        self.grid_size.setEnabled(not key)
+        self.stream.setItemText(0, "跟随方案码流" if key else "跟随全局码流")
+        if key:
+            view = self.config.collection(key)
+            self.selected.clear()
+            self.grid_size.setCurrentIndex(self.grid_size.findData(view.layout or view.grid_size))
+            for ref in view.positions:
+                self._append_channel(ref)
+        self._update_actions()
 
     def _update_actions(self, *_args) -> None:
         count = self.selected.count()
@@ -311,6 +340,7 @@ class WallEditor(QDialog):
                 channels, 0 if layout else choice, self.stream.currentData(),
                 self.interval.value() if self.rotate.isChecked() else 0,
                 tuple(i for i, ref in enumerate(self._positions()) if ref is None), self.fullscreen.isChecked(), layout,
+                source_view=self.source_view.currentData(),
             )
             self.accept()
             return
@@ -327,7 +357,7 @@ class WallManagerDialog(QDialog):
         self.resize(660, 400)
         layout = QVBoxLayout(self)
         if store is None:
-            layout.addWidget(QLabel("当前正在编辑草稿，关闭后请在配置管理中保存。"))
+            layout.addWidget(QLabel("当前正在编辑草稿，关闭后请在大屏管理中保存。"))
         self.status = QLabel()
         layout.addWidget(self.status)
         self.list = QListWidget()
@@ -369,12 +399,17 @@ class WallManagerDialog(QDialog):
         if self.config.account_mode:
             login = "独立账号登录 · 请在大屏管理中分配通道"
         elif self.config.wall_access_enabled and not self.config.wall_layouts:
-            login = "仅管理员可登录，可在配置管理中恢复普通登录"
+            login = "仅管理员可登录，可在软件设置中恢复普通登录"
         self.status.setText(f"{len(self.config.wall_layouts)} 个大屏 · {login}")
         enabled = {dev.id for dev in self.config.devices if dev.enabled}
         for wall in self.config.wall_layouts:
             stream = {-1: "跟随全局", 0: "主码流", 1: "子码流", AUTO_STREAM: "自动码流"}[wall.stream_type]
             text = f"{wall.name} · {len(wall.channels)} 路 · {wall.page_size} 画面 · {wall.page_count} 页 · {stream}"
+            if wall.source_view:
+                source = self.config.collection(wall.source_view)
+                text += f" · 引用「{source.name}」" if source else " · 方案不可用"
+                if wall.stream_type == -1:
+                    text = text.replace("· 跟随全局", "· 跟随方案")
             if wall.empty_slots:
                 text += f" · {len(wall.empty_slots)} 空位"
             if wall.start_fullscreen:
@@ -469,7 +504,7 @@ class WallManagerDialog(QDialog):
             return
         message = f"确定删除“{wall.name}”及其查看权限？"
         if len(self.config.wall_layouts) == 1 and self.config.wall_access_enabled and not self.config.account_mode:
-            message += "\n删除后仍需使用管理密码登录。可在配置管理中关闭大屏密码登录。"
+            message += "\n删除后仍需使用管理密码登录。可在软件设置中关闭大屏密码登录。"
         if QMessageBox.question(self, "删除大屏", message, defaultButton=QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
             self._commit([item for item in self.config.wall_layouts if item.id != wall.id])
 

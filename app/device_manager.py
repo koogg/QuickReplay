@@ -28,6 +28,16 @@ class DeviceSession:
     suspicious_names: tuple[int, ...] = field(default=(), repr=False)
     _named_channels: dict[int, ChannelInfo] = field(default_factory=dict, repr=False)
 
+    _indexed: list | None = field(default=None, init=False, repr=False, compare=False)
+    _by_number: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def channel(self, number):
+        # Login, refresh and disconnect publish a new list for every change.
+        if self._indexed is not self.channels or len(self._by_number) != len(self.channels):
+            self._indexed = self.channels
+            self._by_number = {ch.channel_no: ch for ch in self.channels}
+        return self._by_number.get(number)
+
     def is_camera(self, device):
         return len(self.channels) == 1 and (device.device_kind == "camera" or
                                             (device.device_kind == "auto" and self.single_camera))
@@ -80,6 +90,8 @@ class _DeviceWatch:
     retry_count: int = 0
     missed_checks: int = 0
     status_fallback: bool = False
+    clock_waiting: bool = False
+    probing: bool = False
 
 
 class DeviceManager(QObject):
@@ -109,6 +121,7 @@ class DeviceManager(QObject):
         self.ratios = {}
         self._stream_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stream-info")
         self._stream_probes = {}
+        self._probe_slot = 0
         self._timer = QTimer(self, interval=1000)
         self._timer.timeout.connect(self._check_devices)
 
@@ -128,7 +141,8 @@ class DeviceManager(QObject):
         self._watches[dev.id] = _DeviceWatch(dev, monotonic())
         if not self._timer.isActive():
             self._timer.start()
-        self._check_devices()
+        if dev.id not in self._jobs:
+            self._start_job(self._watches[dev.id])
 
     def update_metadata(self, device: DeviceConfig) -> None:
         watch = self._watches.get(device.id)
@@ -176,6 +190,7 @@ class DeviceManager(QObject):
             )
             self.device_updated.emit(dev.id)
         else:
+            watch.probing = True
             self._submit_job(watch, "probe", lambda: refresh(login.user_id, login))
 
     def request_device_clock(self, device_id: str, *, synchronize: bool = False) -> None:
@@ -183,6 +198,9 @@ class DeviceManager(QObject):
         if self._closing or watch is None or watch.login is None:
             raise RuntimeError("请先连接该设备。")
         if device_id in self._jobs:
+            if watch.probing and not synchronize:
+                watch.clock_waiting = True
+                return
             raise RuntimeError("设备正在处理其他请求，请稍后重试。")
         user_id = watch.login.user_id
 
@@ -224,11 +242,12 @@ class DeviceManager(QObject):
     def _on_job_finished(self, device_id: str, watch: _DeviceWatch, kind: str, result, error) -> None:
         self._jobs.discard(device_id)
         clock_job = kind in ("clock-read", "clock-sync")
+        watch.probing = False
         if self._closing or self._watches.get(device_id) is not watch:
             retired = result if kind == "login" else watch.login
             if retired is not None:
                 self._retire_login(retired.user_id)
-            if clock_job and not self._closing:
+            if (clock_job or watch.clock_waiting) and not self._closing:
                 self.clock_finished.emit(device_id, kind == "clock-sync", None, "设备连接已变更，无法确认操作结果。")
             return
         if clock_job:
@@ -242,12 +261,18 @@ class DeviceManager(QObject):
                     self.log_emitted.emit(level, f"设备 [{watch.device.name}] 校时回读，本机与设备时差 {result.offset_seconds:+d} 秒")
             self.clock_finished.emit(device_id, synchronize, result, message)
             return
+        if watch.clock_waiting:
+            watch.clock_waiting = False
+            if error is None:
+                self.request_device_clock(device_id)
+            else:
+                self.clock_finished.emit(device_id, False, None, str(error))
         sess = self.get_session(device_id)
         if kind == "login":
             self._finish_login(watch, sess, result, error)
         elif error is None:
             watch.missed_checks = 0
-            watch.due = monotonic() + self.CHECK_INTERVAL
+            watch.due = monotonic() + (0.5 if watch.login.name_backlog else self.CHECK_INTERVAL)
             watch.login.channels = result
             watch.status_fallback = self._assume_channels_online(result)
             self._report_suspicious_names(watch, sess, result)
@@ -297,7 +322,14 @@ class DeviceManager(QObject):
         summary = f"已确认在线 {online} 路，未知 {unknown} 路" if unknown else f"在线 {online} 路"
         self.log_emitted.emit("INFO", f"设备 [{watch.device.name}] 已连接，共 {len(result.channels)} 路通道（{summary}）")
         self.device_updated.emit(sess.device_id)
-        self._probe_streams(sess)
+        # Let the GUI submit its visible streams before low-priority metadata.
+        self._probe_slot = (self._probe_slot + 1) % 8
+        generation = self._stream_generation
+        def probe_after_login():
+            if (not self._closing and self._watches.get(sess.device_id) is watch
+                    and watch.login is result and generation == self._stream_generation):
+                self._probe_streams(sess)
+        QTimer.singleShot(40 + 35 * self._probe_slot, self, probe_after_login)
 
     def detect_again(self):
         self._stream_generation += 1

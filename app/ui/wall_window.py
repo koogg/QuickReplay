@@ -21,6 +21,9 @@ class WallWindow(QMainWindow):
         if session_current:
             self._watch.timeout.connect(self._check_session)
             self._watch.start()
+        self._login_timer = QTimer(self, singleShot=True, interval=350)
+        self._login_timer.timeout.connect(self._connect_more)
+        self._deferred = []
         self._wall = wall
         self._positions = wall.positions
         self._indices = {}
@@ -85,7 +88,10 @@ class WallWindow(QMainWindow):
                     self.device_manager.ratios[key] = self._admin.ratios[key]
             self._admin.stream_info.connect(self._borrowed_stream_info)
         self.grid.set_preview_mode(config.preview_mode)
-        stream = config.stream_type if wall.stream_type == -1 else wall.stream_type
+        source = config.collection(wall.source_view) if wall.source_view else None
+        stream = source.stream_type if source and wall.stream_type == -1 else wall.stream_type
+        if stream == -1:
+            stream = config.stream_type
         self.grid.set_default_stream(stream, config.auto_stream_grid)
         self.grid.page_state_changed.connect(self._page_changed)
         self.prev_page.clicked.connect(lambda: self._turn_page(False))
@@ -154,10 +160,30 @@ class WallWindow(QMainWindow):
         )
 
     def _connect(self) -> None:
-        if not self._closing and (not self._session_current or self._session_current()):
-            # Layout order puts the first page ahead of later recorders.
-            self.device_manager.connect_all([self._devices[key] for key in self._indices
-                                             if key in self._devices and key not in self._borrowed])
+        if self._closing or (self._session_current and not self._session_current()):
+            return
+        self._deferred = [key for key in self._indices if key in self._devices and key not in self._borrowed]
+        self._connect_visible()
+
+    def _connect_visible(self):
+        if self._closing or not self._deferred or (self._session_current and not self._session_current()):
+            return
+        size = self.grid.grid_size
+        start = self.grid.current_page * size
+        visible = {ref.device_id for ref in self._positions[start:start+size] if ref}
+        targets = [self._devices[k] for k in self._deferred if k in visible]
+        self._deferred = [k for k in self._deferred if k not in visible]
+        self.device_manager.connect_all(targets)
+        if self._deferred and not self._login_timer.isActive():
+            self._login_timer.start()
+
+    def _connect_more(self):
+        if self._closing or (self._session_current and not self._session_current()):
+            return
+        batch, self._deferred = self._deferred[:4], self._deferred[4:]
+        self.device_manager.connect_all([self._devices[key] for key in batch])
+        if self._deferred:
+            self._login_timer.start()
 
     def _reconnect(self) -> None:
         self.device_manager.refresh_connections()
@@ -200,6 +226,8 @@ class WallWindow(QMainWindow):
 
     def _page_changed(self, label: str) -> None:
         self.page_label.setText(label)
+        if self._deferred:
+            self._connect_visible()
         paged = self.grid.total_pages() > 1
         self.prev_page.setEnabled(paged)
         self.next_page.setEnabled(paged)
@@ -240,6 +268,7 @@ class WallWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._watch.stop()
+        self._login_timer.stop()
         self._closing = True
         self.rotation.stop()
         self._toolbar_timer.stop()

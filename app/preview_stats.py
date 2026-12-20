@@ -40,7 +40,7 @@ class PageStats:
         self.active = True
         self.snapshot = False
         self.started = now
-        self.first = None
+        self.first = self.ninety = None
         self.click = None
         if self.activation and any(t[0] == self.activation[0] and t[1] >= 0 for t in targets.values()):
             self.click = self.activation[1]
@@ -65,6 +65,8 @@ class PageStats:
                     self.data_only.add(i)
                 if self.first is None:
                     self.first = now
+        if self.ninety is None and len(self.ready) * 10 >= len(self.key[1]) * 9:
+            self.ninety = now
         if len(self.ready) == len(self.key[1]):
             self.report("全部就绪", now)
             self.active = False
@@ -79,6 +81,8 @@ class PageStats:
         first = "未就绪" if self.first is None else f"{(self.first-self.started)*1000:.0f} ms"
         parts = [self.title, status, f"就绪 {count}/{total} ({count/total:.0%})", f"首路 {first}",
                  f"页面耗时 {(now-self.started)*1000:.0f} ms"]
+        if self.ninety is not None:
+            parts.append(f"90%就绪 {(self.ninety-self.started)*1000:.0f} ms")
         if self.click is not None:
             parts.append(f"含登录等待 {(now-self.click)*1000:.0f} ms")
         if self.data_only:

@@ -6,7 +6,7 @@ import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
     QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from app.ffmpeg_helper import find_ffmpeg_executable, remux_to_mp4
+from app.ffmpeg_helper import find_ffmpeg_executable, remux_to_mp4, probe_segment
+from app.export_checkpoint import ExportCheckpoint
+from app.export_queue import ExportQueue
 from app.hcnetsdk import HikSDK
 from app.ui.icons import icon
 
@@ -71,6 +73,8 @@ class ExportDialog(QDialog):
         self._running = False
         self._split_minutes = 0
         self._part_progress = {}
+        self._probes = {}
+        self._checkpoints = {}
         self._custom_path = False
         self.output_path: Path | None = None
 
@@ -130,7 +134,7 @@ class ExportDialog(QDialog):
         self.split.addItem("按原时段下载", 0)
         self.split.addItem("每 30 分钟分段", 30)
         self.split.addItem("每 1 小时分段", 60)
-        self.split.setToolTip("分段下载后尝试合并为 MP4。无法确认格式或时长时保留原始分片。")
+        self.split.setToolTip("分段下载后合并为 MP4。失败或取消时保留已完成分段，再次导出到相同位置时校验并复用。")
         time_row.addWidget(self.split)
         root.addLayout(time_row)
 
@@ -176,6 +180,26 @@ class ExportDialog(QDialog):
         root.addLayout(actions)
         self._progress.connect(self._show_progress)
         self._finished.connect(self._on_finished)
+        summary = QHBoxLayout()
+        self.selection_info = QLabel()
+        summary.addWidget(self.selection_info)
+        summary.addStretch()
+        self.selection_buttons = []
+        if self.batch:
+            for title, selected in (("全选", True), ("取消全选", False)):
+                button = QPushButton(title)
+                button.clicked.connect(lambda checked=False, value=selected: self._select_all(value))
+                self.selection_buttons.append(button)
+                summary.addWidget(button)
+        root.insertLayout(1, summary)
+        self.start_edit.dateTimeChanged.connect(self._update_export_button)
+        self.end_edit.dateTimeChanged.connect(self._update_export_button)
+        self._update_export_button()
+
+    def _select_all(self, selected):
+        for check in self.channel_checks.values():
+            if check.isEnabled():
+                check.setChecked(selected)
 
     @staticmethod
     def _date_time_edit(value: datetime) -> QDateTimeEdit:
@@ -301,9 +325,13 @@ class ExportDialog(QDialog):
             ).start()
 
     def _update_export_button(self) -> None:
-        self.export_button.setEnabled(not self._running and (not self.batch or any(
-            check.isChecked() for check in self.channel_checks.values()
-        )))
+        count = sum(c.isChecked() for c in self.channel_checks.values()) if self.batch else 1
+        seconds = self.start_edit.dateTime().secsTo(self.end_edit.dateTime())
+        duration = str(timedelta(seconds=seconds)) if seconds > 0 else "结束时间须晚于开始时间"
+        self.selection_info.setText(f"已选择 {count} 路 · {duration}")
+        self.export_button.setEnabled(not self._running and count > 0 and seconds > 0)
+        for button in self.selection_buttons:
+            button.setEnabled(not self._running and not self.export_button.isHidden())
 
     def _set_running(self, running: bool) -> None:
         self._running = running
@@ -342,6 +370,7 @@ class ExportDialog(QDialog):
             else:
                 level = "INFO" if message == "已取消导出" else "ERROR"
                 self.log_emitted.emit(level, f"{self.channels[channel]} · {message}")
+        self.completed_ok = bool(results) and succeeded == len(results) and not self._cancel.is_set()
         self._set_running(False)
 
         if self.batch:
@@ -359,6 +388,8 @@ class ExportDialog(QDialog):
             for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, *self.channel_checks.values()):
                 widget.setEnabled(False)
             self.export_button.hide()
+            for button in self.selection_buttons:
+                button.hide()
             self.cancel_button.setText("完成")
             self.cancel_button.setIcon(icon("check"))
         elif self._cancel.is_set() and not self.batch:
@@ -386,44 +417,11 @@ class ExportDialog(QDialog):
             super().reject()
 
     def _run(self, start: datetime, end: datetime, jobs: dict[int, Path], overwrite: bool) -> None:
-        if len(jobs) == 1:
-            channel, path = next(iter(jobs.items()))
-            try:
-                path, message = self._export_one(channel, start, end, path, overwrite)
-            except Exception as exc:
-                path, message = None, f"导出失败：{exc}"
-            if self.batch:
-                self._progress.emit(channel, 100, f"{message} · {path.name}" if path else message)
-            self._finished.emit([(channel, path, message)])
-            return
-        results = []
-        queue = iter(jobs.items())
-        pending = {}
-        with (ThreadPoolExecutor(max_workers=self.download_workers, thread_name_prefix="recording-download") as downloads,
-              ThreadPoolExecutor(max_workers=1, thread_name_prefix="recording-remux") as remux):
-            while True:
-                # Bound temporary disk usage even when the recorder outruns FFmpeg.
-                while len(pending) < 4 and (job := next(queue, None)) is not None:
-                    channel, path = job
-                    pending[downloads.submit(self._stage_download, channel, start, end, path)] = (channel, True)
-                if not pending:
-                    break
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    channel, downloading = pending.pop(future)
-                    try:
-                        result = future.result()
-                        if downloading and result is not None:
-                            task = remux.submit(self._publish, channel, result, jobs[channel], overwrite)
-                            pending[task] = (channel, False)
-                            continue
-                        path, message = result or (None, "已取消导出")
-                    except Exception as exc:
-                        path, message = None, f"导出失败：{exc}"
-                    results.append((channel, path, message))
-                    if self.batch:
-                        self._progress.emit(channel, 100, f"{message} · {path.name}" if path else message)
-        self._finished.emit(results)
+        queue = ExportQueue()
+        try:
+            queue.submit(self, start, end, jobs, overwrite).result()
+        finally:
+            queue.shutdown()
 
     def _export_one(
         self, channel: int, start: datetime, end: datetime, path: Path, overwrite: bool,
@@ -443,29 +441,66 @@ class ExportDialog(QDialog):
         step = timedelta(minutes=self._split_minutes) if self._split_minutes else end - start
         cursor = start
         completed = 0
+        probes = {}
+        inspector = None
+        checkpoint = None
+        device, _, number = self.sources[channel][:3] if self.sources else (self.device_id, self.user_id, channel)
         began = time.perf_counter()
+        def retain():
+            return self._keep_parts(staging, path, checkpoint)
+
         try:
+            if device and self._split_minutes and start + step < end:
+                checkpoint = ExportCheckpoint(path, device, number, start, end, self._split_minutes)
             while cursor < end and not self._cancel.is_set():
                 until = min(cursor + step, end)
                 target = raw if not completed else staging / f"part-{completed:05}" / raw.name
                 target.parent.mkdir(exist_ok=True)
                 self._part_progress[channel] = ((cursor - start) / (end - start), (until - cursor) / (end - start))
-                self._download(channel, cursor, until, target)
+                restored = checkpoint and checkpoint.restore(completed, target, self._cancel.is_set)
+                if restored:
+                    self.log_emitted.emit("INFO", f"{self.channels[channel]} 已校验并复用第 {completed + 1} 段")
+                elif not self._cancel.is_set():
+                    self._download(channel, cursor, until, target)
                 if self._cancel.is_set():
                     break
                 if not target.is_file() or not target.stat().st_size:
                     raise RuntimeError(f"{cursor:%m-%d %H:%M} 起没有可导出的录像数据")
+                if checkpoint and not restored:
+                    try:
+                        checkpoint.remember(completed, target)
+                    except OSError as exc:
+                        self.log_emitted.emit("WARN", f"无法记录分段：{exc}")
+                if until < end:
+                    if inspector is None:
+                        exe = find_ffmpeg_executable()
+                        inspector = ThreadPoolExecutor(1, thread_name_prefix="segment-probe")
+                    if exe:
+                        probes[target] = inspector.submit(probe_segment, target, exe, self._cancel.is_set)
                 completed += 1
                 cursor = until
+            if inspector:
+                inspector.shutdown(wait=True, cancel_futures=self._cancel.is_set())
             if self._cancel.is_set():
-                shutil.rmtree(staging, ignore_errors=True)
+                if checkpoint and checkpoint.available:
+                    self.log_emitted.emit("INFO", f"已保留可续传分段：{retain()}")
+                else:
+                    shutil.rmtree(staging, ignore_errors=True)
                 return None
-            self.log_emitted.emit("INFO", f"{self.channels[channel]} 下载完成，耗时 {time.perf_counter()-began:.1f} 秒")
+            if checkpoint:
+                self._checkpoints[channel] = checkpoint
+            if probes:
+                self._probes[channel] = {p: f.result() for p, f in probes.items() if not f.exception()}
+            elapsed = time.perf_counter() - began
+            self.log_emitted.emit("INFO", f"{self.channels[channel]} 下载完成，耗时 {elapsed:.1f} 秒，{completed} 段")
             self._progress.emit(channel, 89, "等待封装 MP4…")
             return raw
         except Exception as exc:
-            if not self._cancel.is_set() and (completed or any(staging.rglob("recording_*.mp4"))):
-                saved = self._keep_parts(staging, path)
+            if inspector:
+                inspector.shutdown(wait=True, cancel_futures=True)
+            if ((checkpoint and checkpoint.available) or
+                    (not self._cancel.is_set() and (completed or any(staging.rglob("recording_*.mp4"))))):
+                saved = retain()
                 raise RuntimeError(f"{exc}，已完成 {completed} 段，保留数据（末段可能不完整）：{saved}，"
                                    f"可从 {cursor:%Y-%m-%d %H:%M:%S} 重试") from exc
             shutil.rmtree(staging, ignore_errors=True)
@@ -473,13 +508,20 @@ class ExportDialog(QDialog):
         finally:
             self._part_progress.pop(channel, None)
 
-    @staticmethod
-    def _keep_parts(staging: Path, path: Path) -> Path:
+    def _keep_parts(self, staging, path, checkpoint=None):
         saved = path.with_suffix(f".{uuid.uuid4().hex[:8]}.parts")
         try:
-            return staging.rename(saved)
+            staging.rename(saved)
         except OSError:
-            return staging
+            saved = staging
+        if checkpoint and checkpoint.available:
+            try:
+                checkpoint.save(saved)
+                if not checkpoint.records or saved == staging:
+                    self.log_emitted.emit("WARN", f"分片仅供手工恢复：{saved}")
+            except OSError as exc:
+                self.log_emitted.emit("WARN", f"无法记录续传进度：{exc}")
+        return saved
 
     @staticmethod
     def _extra_parts(staging: Path) -> tuple[Path, ...]:
@@ -502,6 +544,8 @@ class ExportDialog(QDialog):
 
     def _publish(self, channel: int, raw: Path, path: Path, overwrite: bool) -> tuple[Path | None, str]:
         staging = raw.parent
+        probes = self._probes.pop(channel, None)
+        checkpoint = self._checkpoints.pop(channel, None)
         began = time.perf_counter()
         cleanup = True
         try:
@@ -515,6 +559,8 @@ class ExportDialog(QDialog):
                 self._progress.emit(channel, 92, "正在封装 MP4…")
                 mp4 = staging / "converted.mp4"
                 options = {"verify_frame": True} if channel in self._verify_channels else {}
+                if probes:
+                    options["probes"] = probes
                 ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set,
                                           parts=parts, **options)
                 if self._cancel.is_set():
@@ -530,7 +576,7 @@ class ExportDialog(QDialog):
                 hint = "请核对码流密钥、录像加密和编码格式。" if channel in self._verify_channels else ""
                 if parts:
                     cleanup = False
-                    saved = self._keep_parts(staging, path)
+                    saved = self._keep_parts(staging, path, checkpoint)
                     return None, f"{hint}未合并，原始录像分片已保留：{saved}"
                 # Never publish an unverified download over an existing MP4.
                 original = path.with_suffix(f".{uuid.uuid4().hex[:8]}.raw")
@@ -557,14 +603,20 @@ class ExportDialog(QDialog):
                     return None, "已取消导出"
             else:
                 result.rename(path)
+            if checkpoint:
+                checkpoint.published()
+                checkpoint = None
             self.log_emitted.emit("INFO", f"{self.channels[channel]} 封装完成，耗时 {time.perf_counter()-began:.1f} 秒")
             return path, message
         except Exception as exc:
             cleanup = False
-            saved = self._keep_parts(staging, path)
+            saved = self._keep_parts(staging, path, checkpoint)
             return None, f"导出失败：{exc}，已保留录像：{saved}"
         finally:
-            if cleanup:
+            if cleanup and checkpoint and self._cancel.is_set():
+                saved = self._keep_parts(staging, path, checkpoint)
+                self.log_emitted.emit("INFO", f"已保留可续传分段：{saved}")
+            elif cleanup:
                 shutil.rmtree(staging, ignore_errors=True)
 
     def _download(self, channel: int, start: datetime, end: datetime, raw: Path) -> None:
@@ -577,6 +629,7 @@ class ExportDialog(QDialog):
             offset, fraction = self._part_progress.get(channel, (0, 1))
             last_position = -1
             last_size = 0
+            next_scan = 0.0
             began = reported = last_progress = time.monotonic()
             while not self._cancel.is_set():
                 if lost and lost.is_set():
@@ -586,11 +639,14 @@ class ExportDialog(QDialog):
                     raise RuntimeError("录像机返回下载错误或所选时段没有录像")
                 if percent == 100:
                     return
-                try:
-                    size = raw.stat().st_size + sum(p.stat().st_size for p in raw.parent.glob("recording_*.mp4"))
-                except OSError:
-                    size = last_size  # Some SDKs lock the file while writing.
                 now = time.monotonic()
+                size = last_size
+                if now >= next_scan:
+                    next_scan = now + 1.0
+                    try:
+                        size = raw.stat().st_size + sum(p.stat().st_size for p in raw.parent.glob("recording_*.mp4"))
+                    except OSError:
+                        pass  # Some SDKs lock the file while writing.
                 if size > last_size:
                     last_size = size
                     last_progress = now
@@ -613,6 +669,6 @@ class ExportDialog(QDialog):
                         remaining = int(elapsed * (1 - progress) / (fraction * percent / 100))
                         text += f" · 预计剩余 {remaining//60} 分 {remaining%60} 秒"
                     self._progress.emit(channel, int(progress * 88), text)
-                self._cancel.wait(0.35)
+                self._cancel.wait(0.12 if percent >= 95 else 0.35)
         finally:
             self.sdk.stop_download(handle)

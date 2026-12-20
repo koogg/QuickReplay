@@ -245,7 +245,7 @@ class LayoutPage(QWidget):
         self.status.setMaximumHeight(60)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         root.addWidget(self.status)
-        root.addWidget(QLabel("布局不含设备与通道。修改后请点击配置管理下方的“保存”。"))
+        root.addWidget(QLabel("布局不含设备与通道。修改后请点击画面管理下方的“保存”。"))
         self.refresh()
 
     def current(self):
@@ -321,9 +321,33 @@ class LayoutPage(QWidget):
             if op == "edit":
                 refs = self.references(item)
                 if refs and updated != item:
-                    msg = ("将更新以下引用。合并时保留左上角通道，其他通道移至后续页。更换底图按原顺序分页。"
-                           "如需独立布局，请取消后使用“复制”。\n" + "\n".join(refs))
-                    if QMessageBox.question(self, "更新共享布局", msg) != QMessageBox.StandardButton.Yes:
+                    impact = [f"格位数 {len(item.cells)} → {len(updated.cells)}"]
+                    if default == item:
+                        impact.append("普通预览默认分屏")
+                    for label, rows in (("方案", d._collections["views"]), ("大屏", d._wall_layouts)):
+                        for row in rows:
+                            if row.layout == item:
+                                changed = row.with_layout(updated)
+                                line = f"{label}「{row.name}」 {row.page_count} 页 → {changed.page_count} 页"
+                                if label == "大屏" and changed.page_count > 1 and not row.rotation_seconds:
+                                    line += "（未开启轮巡，后续页需手动切换）"
+                                impact.append(line)
+                    buttons = QMessageBox.StandardButton
+                    answer = QMessageBox.question(self, "更新共享布局", "\n".join(impact) +
+                        "\n合并时保留左上角通道，其余通道移至后续页。\n是：更新全部引用　否：另存为新模板",
+                        buttons.Yes | buttons.No | buttons.Cancel, buttons.Cancel)
+                    if answer == buttons.No:
+                        names = {spec.name.casefold() for spec in self.items}
+                        name = updated.name
+                        suffix = 1
+                        while name.casefold() in names:
+                            name = f"{updated.name[:24]} 副本{suffix}"
+                            suffix += 1
+                        self.items.append(replace(updated, id=uuid4().hex, name=name))
+                        grid_choices(d.grid_choice, self.items, default)
+                        self.refresh(len(self.items) - 1)
+                        return
+                    if answer != buttons.Yes:
                         return
                 self.items[index] = updated
                 if default == item:

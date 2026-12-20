@@ -1,0 +1,226 @@
+"""Core performance regression tests using only simulated recorders and temporary files."""
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from PySide6.QtWidgets import QApplication
+from app.dahua_sdk import DahuaSDK, DahuaSDKError
+from app.device_sdk import DeviceSDK
+from app.export_queue import ExportQueue
+from app.hcnetsdk import ChannelInfo, HikSDK, LoginResult
+from app.runtime_logs import RuntimeLogs
+from app.stream_memory import StreamMemory
+from app.ui.export_dialog import ExportDialog
+from test_client import SimulatedSDK, simulate_remux
+
+START = datetime(2026, 1, 3, 10)
+END = START + timedelta(hours=1)
+
+
+class PerformanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def router(self):
+        backend = SimulatedSDK()
+        sdk = DeviceSDK(backend, None)
+        self.addCleanup(sdk.cleanup)
+        user = sdk.login("test", 8000, "", "").user_id
+        return sdk, backend, user
+
+    def test_hik_pair_and_reject_fallback(self):
+        sdk, backend, user = self.router()
+        backend.parallel_day_search = True
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def find(handle, channel, start, end):
+            calls.append(channel)
+            if channel == 33:
+                entered.set()
+                release.wait(3)
+            elif channel == 34 and calls.count(34) == 1:
+                release.set()
+                raise IOError("busy")
+            return [channel]
+
+        backend.find_recordings = find
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(sdk.find_recordings, user, 33, START, END)
+            self.assertTrue(entered.wait(1))
+            second = pool.submit(sdk.find_recordings, user, 34, START, END)
+            self.assertEqual(second.result(2), [34])
+            self.assertEqual(first.result(1), [33])
+        self.assertEqual(calls, [33, 34, 34])
+        self.assertEqual(sdk.day_capacity(user), 1)
+
+    def test_channel_37_never_blocks_33_and_busy_poll_skips(self):
+        sdk, backend, user = self.router()
+        handle = sdk.start_playback_by_time(user, 33, START, END, 1)
+        entered, release = threading.Event(), threading.Event()
+        def block(*args):
+            entered.set()
+            release.wait(3)
+            return 101
+        backend.start_playback_by_time = block
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                pool.submit(sdk.start_playback_by_time, user, 37, START, END, 2)
+                self.assertTrue(entered.wait(1))
+                pool.submit(sdk.playback_seek_time, handle, START).result(1)
+                self.assertEqual(backend.seeks, [START])
+                with sdk._stream_lock(handle):
+                    self.assertIsNone(pool.submit(sdk.try_playback_status, handle, True, True).result(1))
+            finally:
+                release.set()
+
+    def test_dahua_offset_is_relative_to_original_start(self):
+        sdk = DahuaSDK()
+        lib = sdk._dll = Mock()
+        lib.CLIENT_PlayBackByTimeEx.return_value = 2**35
+        lib.CLIENT_SeekPlayBack.return_value = True
+        h = sdk.start_playback_by_time(1, 5, START, END, 12)
+        for seconds in (600, 10):
+            sdk.playback_seek_time(h, START + timedelta(seconds=seconds))
+            lib.CLIENT_SeekPlayBack.assert_called_with(h, seconds, 0xffffffff)
+        lib.CLIENT_SeekPlayBack.return_value = False
+        lib.CLIENT_GetLastError.return_value = 23
+        with self.assertRaises(DahuaSDKError):
+            sdk.playback_seek_time(h, START)
+        with self.assertRaises(NotImplementedError):
+            sdk.playback_seek_time(h, END)
+        sdk.stop_playback(h)
+        self.assertNotIn(h, sdk._play_ranges)
+
+    def test_device_index_sub_overrides_four_missing_and_expires(self):
+        memory = StreamMemory()
+        with patch("app.stream_memory.time", return_value=1) as clock:
+            for n in range(4):
+                memory.observe("a", n, sub=False, missing=True)
+            memory.observe("b", 4, sub=True)
+            self.assertTrue(memory.main_preferred("a", 5))
+            memory.observe("a", 4, sub=True)
+            self.assertFalse(memory.main_preferred("a", 5))
+            memory.forget_device("a")
+            self.assertNotIn("a", memory._hints)
+            for n in range(4):
+                memory.observe("a", n, sub=False, missing=True)
+            clock.return_value += memory.DAY
+            self.assertFalse(memory.main_preferred("a", 5))
+            memory.clear()
+            self.assertFalse(memory._hints)
+
+    def test_backlog_only_reads_eight_picture_names(self):
+        channels = [ChannelInfo(n, f"通道{n}", display_index=n) for n in range(1, 23)]
+        login = LoginResult(1,"serial",22,1,0,33,channels,names_pending=True)
+        sdk = HikSDK()
+        with patch.object(sdk, "_require_dll", return_value=Mock()), patch.object(
+                sdk, "enumerate_channels", return_value=channels) as enum, patch.object(
+                sdk, "_get_piccfg_channel_name", return_value="Camera A") as get:
+            sdk.refresh_channels(1,login)
+            self.assertEqual(len(enum.call_args.kwargs["retry_picture_names"]), 8)
+            self.assertEqual(len(login.name_backlog), 14)
+            login.channels = sdk.refresh_channels(1,login)
+            self.assertEqual(get.call_count, 8)
+            sdk.refresh_channels(1,login)
+            self.assertEqual(get.call_count, 14)
+            self.assertEqual(enum.call_count, 1)
+
+    def test_success_skips_hash_failure_preserves_verified_slices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)/"video.mp4"
+            job = ExportDialog(SimulatedSDK(),1,33,"NVR",START,END,target.parent)
+            job._split_minutes = 30
+            job.device_id = "a"
+            job._download = lambda ch, a, b, dest: dest.write_bytes(b"video")
+            with patch("app.ui.export_dialog.find_ffmpeg_executable",return_value="fake"), patch(
+                    "app.ui.export_dialog.probe_segment",return_value=None), patch(
+                    "app.ui.export_dialog.remux_to_mp4",side_effect=simulate_remux), patch(
+                    "app.export_checkpoint._digest", side_effect=AssertionError("extra read")):
+                self.assertEqual(job._export_one(33,START,END,target,False)[0],target)
+            with patch("app.ui.export_dialog.find_ffmpeg_executable", return_value=None):
+                self.assertIsNone(job._export_one(33,START,END,target,False)[0])
+            saved = next(target.parent.glob("*.parts"))
+            self.assertTrue((saved/"resume.json").is_file())
+            job._download = Mock(side_effect=AssertionError("unexpected download"))
+            with patch("app.ui.export_dialog.find_ffmpeg_executable", return_value=None):
+                self.assertTrue(job._stage_download(33,START,END,target).is_file())
+
+    def test_scheduler_rotates_batches_and_recorders(self):
+        queue = ExportQueue()
+        release, entered = threading.Event(), threading.Event()
+        order = []
+        def job(sources):
+            d = Mock(download_workers=1, device_id="a", sources=sources, batch=True)
+            d.channels = dict.fromkeys(sources, "camera")
+            def stage(ch, *args):
+                order.append(ch)
+                if ch == 1:
+                    entered.set()
+                    release.wait(4)
+                return None
+            d._stage_download.side_effect = stage
+            return queue.submit(d, START, END, dict.fromkeys(sources, Path("test.mp4")), False)
+        try:
+            a = job({1:("a",),2:("a",),3:("c",)})
+            self.assertTrue(entered.wait(2))
+            b = job({4:("b",)})
+            release.set()
+            a.result(3)
+            b.result(3)
+            self.assertEqual(order, [1,4,3,2])
+        finally:
+            release.set()
+            queue.shutdown()
+
+    def test_log_shutdown_flushes_burst(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = RuntimeLogs(Path(tmp))
+            logs.start(Mock(log_dir=None))
+            for index in range(250):
+                logs.write("INFO", f"item-{index}")
+            logs.close()
+            lines = [line for p in logs.app_dir.glob("client-*") for line in p.read_text("utf8").splitlines()]
+            self.assertEqual(len(lines), 250)
+            self.assertTrue(any(line.endswith("item-249") for line in lines))
+
+    def test_queries_prioritize_other_devices_and_do_not_starve_slow_recorders(self):
+        from app.ui.playback_panel import PlaybackPanel
+        from types import SimpleNamespace
+        submitted = []
+        panel = SimpleNamespace(
+            _running_days={}, _search_jobs={},
+            _queued_searches={str(i): (u, i) for i, u in enumerate((1, 1, 1, 2, 2, 3))},
+            sdk=SimpleNamespace(day_capacity=lambda h: 1 if h == 2 else 2),
+            _search_pool=SimpleNamespace(submit=submitted.append),
+        )
+        PlaybackPanel._dispatch_days(panel)
+        self.assertEqual(submitted, [0, 3, 5, 1])
+        del panel._running_days["3"]
+        PlaybackPanel._dispatch_days(panel)
+        self.assertEqual(submitted[-1], 4)
+
+    def test_clock_read_waits_for_metadata_but_sync_is_not_implicitly_queued(self):
+        from app.device_manager import DeviceManager, _DeviceWatch
+        from app.config import DeviceConfig
+        sdk = SimulatedSDK()
+        manager = DeviceManager(sdk)
+        self.addCleanup(manager.shutdown)
+        device = DeviceConfig(name="test")
+        login = sdk.login("test")
+        watch = _DeviceWatch(device, None, login, probing=True)
+        manager._watches[device.id] = watch
+        manager._jobs.add(device.id)
+        manager.request_device_clock(device.id)
+        self.assertTrue(watch.clock_waiting)
+        with self.assertRaises(RuntimeError):
+            manager.request_device_clock(device.id, synchronize=True)
+        with patch.object(manager, "_submit_job") as submit:
+            manager._on_job_finished(device.id, watch, "probe", login.channels, None)
+            self.assertEqual(submit.call_args.args[1], "clock-read")
+            self.assertFalse(watch.clock_waiting)

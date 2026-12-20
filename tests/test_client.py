@@ -456,13 +456,21 @@ class TestSurveillanceClient(unittest.TestCase):
             dialog = SecurityDialog(cfg, store=store)
             self.addCleanup(dialog.deleteLater)
             self.assertEqual([dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
-                             ["启动与预览", "下载与抓图", "登录与管理", "大屏管理", "配置迁移"])
+                             ["基本设置", "预览与回放", "设备列表", "性能与解码", "下载与抓图", "账号与安全", "系统维护"])
             self.assertEqual(dialog.tabs.currentIndex(), 0)
             self.assertEqual(dialog.stream_choice.currentData(), AUTO_STREAM)
+            dialog.remember_grid.setChecked(False)
+            dialog.auto_hd.setChecked(False)
+            dialog.hd_limit.setValue(2)
+            dialog.default_split.setCurrentIndex(dialog.default_split.findData(30))
+            dialog.timeouts["substream_timeout"].setValue(2.5)
             dialog.close_choice.setCurrentIndex(dialog.close_choice.findData("exit"))
             dialog._save()
             saved = store._decode_config(store._encode_config(cfg, include_local_paths=True))
             self.assertEqual(saved.close_action, "exit")
+            self.assertFalse(saved.remember_grid)
+            self.assertFalse(saved.auto_hd)
+            self.assertEqual((saved.hd_limit, saved.split_minutes, saved.substream_timeout), (2, 30, 2.5))
             win = MainWindow(SimulatedSDK(), store, cfg)
             self.addCleanup(win.close)
             wall = WallLayout("id", "screen", hash_password("viewer"), (WallChannel("cam", 33, "A"),))
@@ -478,6 +486,34 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertEqual(cfg.wall_layouts, [])
                 draft.reject()
                 save.assert_not_called()
+
+    def test_session_guards_and_download_exit(self):
+        win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), AppConfig(auto_connect_on_start=False,
+                         close_action="exit", remember_grid=False))
+        self.addCleanup(win.close)
+        win._on_grid_changed(4)
+        self.assertEqual(win.config.grid_size, 9)
+        center = win.playback_panel.exports
+        with patch.object(center, "has_active_tasks", return_value=True):
+            with patch.object(win, "_ask_close_action", return_value="cancel"):
+                self.assertFalse(win.close())
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                win._switch_login()
+                self.assertFalse(win.switch_login)
+            center.request_exit()
+            self.assertFalse(center.cancel_exit.isHidden())
+            center.cancel_exit.click()
+            self.assertTrue(center.cancel_exit.isHidden())
+            center.request_exit()
+        with patch.object(win, "_exit_from_tray") as leave:
+            center._completed(Mock(output_path=None, completed_ok=False))
+            self.assertTrue(center.cancel_exit.isHidden())
+            self.assertTrue(center.isVisible())
+            leave.assert_not_called()
+            with patch.object(center, "has_active_tasks", return_value=True):
+                center.request_exit()
+            center._completed(Mock(output_path=None, completed_ok=True))
+            self._wait_until(lambda: leave.called)
 
     def test_close_warning_only_during_download(self):
         win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), AppConfig(auto_connect_on_start=False))
@@ -832,6 +868,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertEqual(set(stream for _, stream in sdk.live.values()), {1})
                 self.assertEqual(win.video_grid.slots[1].title_label.text(), "入口")
                 win._on_grid_changed(36)
+                self._wait_until(lambda: not win._preference_timer.isActive())
                 self.assertEqual(store.load().grid_size, 36)
                 self._wait_until(lambda: len(sdk.live) == 36)
                 self.assertEqual(win.video_grid.total_pages(), 2)
@@ -936,6 +973,8 @@ class TestSurveillanceClient(unittest.TestCase):
                 panel._skip_seconds(30)
                 self._wait_until(lambda: bool(sdk.seeks))
                 self.assertEqual(sdk.seeks[0].time(), dt_time(9, 0, 30))
+                panel.speed_buttons[0.5].click()
+                self._wait_until(lambda: panel._speed == 0.5)
                 panel.speed_buttons[4].click()
                 self._wait_until(lambda: panel._speed == 4)
                 self.assertEqual([channel for channel, *_ in sdk.playback_starts], [35])
@@ -1181,9 +1220,19 @@ class TestSurveillanceClient(unittest.TestCase):
                 self._assert_video_bounds(self._video_bounds(win, panel.video_surface, hwnd))
                 QTest.mouseDClick(panel.video_surface, Qt.MouseButton.LeftButton)
                 self.assertTrue(panel._single_view)
-                self.assertTrue(all(tile.handle < 0 for tile in panel._secondary_tiles))
+                self.assertTrue(all(tile.isHidden() for tile in panel._secondary_tiles))
+                retained = [t.handle for t in panel._secondary_tiles]
+                checked = []
+                with patch.object(ExportDialog, "exec", lambda d: checked.extend(
+                        k for k, c in d.channel_checks.items() if c.isChecked())):
+                    panel.export_btn.click()
+                self.assertEqual(checked, [panel._selected_channel])
                 win._on_escape()
                 self.assertFalse(panel._single_view)
+                self.assertEqual([t.handle for t in panel._secondary_tiles], retained)
+                panel._focus_tile(panel._secondary_tiles[0])
+                self.assertTrue(panel._single_view)
+                self.assertTrue(panel.exit_zoom())
                 self.assertEqual(panel._play_handle, primary)
 
                 first_recording = sdk.playback_starts[1][1]
@@ -1194,11 +1243,10 @@ class TestSurveillanceClient(unittest.TestCase):
                 sdk.playback_starts.clear()
                 panel._on_timeline_seek(target)
                 panel._poll_osd_time()
-                self._wait_until(lambda: len(sdk.playback_starts) == 8)
-                self.assertEqual(sdk.seeks, [target])
+                self._wait_until(lambda: panel._seek_pending is None)
+                self.assertEqual(sdk.seeks, [target] * 9)
                 self.assertEqual(panel._play_handle, primary)
-                self.assertCountEqual([(channel, start) for channel, start, _ in sdk.playback_starts],
-                                      [(channel, target) for channel in chosen if channel != panel._selected_channel])
+                self.assertEqual(sdk.playback_starts, [])
             finally:
                 sdk.release_search.set()
                 win.close()
@@ -1313,6 +1361,10 @@ class TestSurveillanceClient(unittest.TestCase):
                 self._wait_until(lambda: tile.handle >= 0)
                 self.assertNotEqual(tile.handle, interrupted)
                 self.assertEqual(unaffected.handle, steady)
+                panel.edit_group((dev.id, 42), remove=True)
+                self.assertEqual(unaffected.handle, steady)
+                panel.edit_group((dev.id, 42))
+                self.assertEqual(unaffected.handle, steady)
                 self.assertEqual(panel._play_handle, primary)
                 progress[primary] = 100
                 panel._poll_osd_time()
@@ -1423,8 +1475,9 @@ class TestSurveillanceClient(unittest.TestCase):
                             self.assertEqual(panel._play_handle, -1)
                         finally:
                             release_start.set()
-                        self._wait_until(lambda: any(handle == late_handles[0] for handle, _ in retired))
-                    self.assertEqual(len(late_handles), 1)
+                        self._wait_until(lambda: set(late_handles) <= {handle for handle, _ in retired})
+                    self.assertTrue(1 <= len(late_handles) <= 3)
+                    self.assertTrue(all(sum(h == handle for h, _ in retired) == 1 for handle in late_handles))
                     self.assertEqual(panel.osd_label.text(), "回放已停止")
             finally:
                 release_stop.set()
@@ -1896,6 +1949,22 @@ class TestSurveillanceClient(unittest.TestCase):
                 reader.poll(directory, {1: state})
                 self.assertEqual(state.failure, expected)
 
+    def test_first_payload_notifies_once_even_when_registration_is_late(self):
+        from app.preview_activity import PreviewMonitor, PreviewActivity
+        monitor = PreviewMonitor()
+        calls = []
+        for late in (True, False):
+            state = PreviewActivity(1)
+            monitor.register(2, state)
+            if late:
+                monitor.data(2, state.token)
+            monitor.on_first_data(2, lambda: calls.append(late))
+            monitor.data(2, state.token - 1)
+            monitor.data(2, state.token)
+            monitor.data(2, state.token)
+            monitor.release(2, state)
+        self.assertEqual(calls, [True, False])
+
     def test_preview_admission_shared_until_payload_and_slow_group_grace(self):
         from app.preview_budget import PreviewBudget
         sdk = SimulatedSDK()
@@ -2291,10 +2360,12 @@ class TestSurveillanceClient(unittest.TestCase):
             for size in (6, 8, 9, 16, 25):
                 win._on_grid_changed(size)
                 self.assertEqual(win.video_grid._stream_for(size - 1), int(size >= 16))
-                self.assertEqual(store.load().default_grid, size)
+                self.assertEqual(cfg.default_grid, size)
+                self.assertTrue(win._preference_timer.isActive())
             win._on_grid_changed(cfg.layouts[0])
-            self.assertEqual(store.load().default_grid, cfg.layouts[0])
+            self.assertEqual(cfg.default_grid, cfg.layouts[0])
             win._on_grid_changed(16)
+            self._wait_until(lambda: not win._preference_timer.isActive())
             restored = store.load()
             self.assertEqual((restored.theme, restored.default_grid), ("light", 16))
             self.assertFalse(restored.default_layout)
@@ -2492,7 +2563,7 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual(dialog.presets.currentData(), ("balanced", 0))
         dialog.presets.setCurrentIndex(1)
         self.assertEqual(dialog.presets.currentData(), ("compatible", 15))
-        self.assertFalse(hasattr(dialog, "first_frame_timeout"))
+        self.assertEqual(dialog.timeouts["first_frame_timeout"].value(), 8)
         self.assertEqual(dialog.picture_tabs.count(), 3)
         draft = WallManagerDialog(cfg, None, Mock())
         draft._commit([self._account_fixture().wall_layouts[0]])
@@ -3013,6 +3084,24 @@ class TestSurveillanceClient(unittest.TestCase):
             sdk.cleanup()
         self.assertFalse(backend.live)
 
+    def test_partial_refresh_preserves_other_recorder_nodes(self):
+        devices = [DeviceConfig(name=host, host=host) for host in ("a", "b")]
+        win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), AppConfig(devices=devices, auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        for dev in devices:
+            session = win.device_manager.get_session(dev.id)
+            session.channels = [ChannelInfo(33, "Door")]
+            session.status = "online"
+        win._rebuild_device_tree()
+        first, other = (win._channel_items[d.id, 33] for d in devices)
+        win.device_tree.setCurrentItem(other)
+        win.device_manager.get_session(devices[0].id).channels = [ChannelInfo(33, "Warehouse")]
+        win._on_device_updated(devices[0].id)
+        self._wait_until(lambda: not win._tree_refresh.isActive())
+        self.assertIs(win._channel_items[devices[0].id, 33], first)
+        self.assertIn("Warehouse", first.text(0))
+        self.assertIs(win.device_tree.currentItem(), other)
+
     def test_device_updates_share_one_tree_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             devices = [DeviceConfig(name=str(i)) for i in range(8)]
@@ -3124,7 +3213,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 menu = Mock(wraps=qt_menu)
 
                 def check_startup_option(_pos) -> None:
-                    option = next(action for action in qt_menu.actions() if action.text() == "启动与预览设置…")
+                    option = next(action for action in qt_menu.actions() if action.text() == "预览与回放设置…")
                     self.assertFalse(option.isCheckable())
                     def change(dialog):
                         dialog.startup_choice.setCurrentIndex(dialog.startup_choice.findData("all"))
@@ -4273,6 +4362,26 @@ class TestSurveillanceClient(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "重复"):
                 replace(cfg, wall_layouts=[wall, replace(wall, id="new")]).validate_migration()
 
+    def test_wall_prioritizes_visible_recorders_and_checks_session_on_page_change(self):
+        devices = [DeviceConfig(name=str(i), host=str(i)) for i in range(6)]
+        wall = WallLayout.from_dict({
+            "id": "wall", "name": "wall", "password_hash": "unused", "grid_size": 4,
+            "channels": [{"device_id": d.id, "channel_no": 33} for d in devices],
+        })
+        current = Mock(return_value=True)
+        window = WallWindow(SimulatedSDK(), AppConfig(devices=devices), wall, session_current=current)
+        self.addCleanup(window.close)
+        with patch.object(window.device_manager, "connect_all") as connect:
+            window._connect()
+            connect.assert_called_once_with(devices[:4])
+            current.return_value = False
+            window.grid.next_page()
+            connect.assert_called_once()
+            current.return_value = True
+            window._connect_visible()
+            connect.assert_called_with(devices[4:])
+            self.assertFalse(window._deferred)
+
     def test_wall_only_connects_and_plays_authorized_channels(self) -> None:
         hik, dahua = SimulatedSDK(), SimulatedSDK()
         sdk = DeviceSDK(hik, dahua)
@@ -4398,6 +4507,9 @@ class TestSurveillanceClient(unittest.TestCase):
                 window.device_manager._check_devices()
                 self._wait_until(lambda: slots[2].assignment is not None)
                 self.assertEqual(slots[2].assignment.channel_no, 200)
+                # The two recorders finish independently. Advance the simulated
+                # retry clock only after the failed check has been processed.
+                self._wait_until(lambda: recorder.id not in window.device_manager._jobs)
                 self.assertIsNotNone(slots[0].assignment)
 
                 now[0] += DeviceManager.RETRY_DELAYS[0]
@@ -4597,7 +4709,7 @@ class TestSurveillanceClient(unittest.TestCase):
                     self._wait_until(lambda: win.device_tree.topLevelItem(1).child(1).childCount() >= 3)
                     self.assertTrue(panel.choose_channels_btn.isEnabled())
                     self.assertFalse(sdk.playback_starts)
-                    win.device_tree.setCurrentItem(win.device_tree.topLevelItem(1).child(1).child(2))
+                    win._on_tree_double_clicked(win.device_tree.topLevelItem(1).child(1).child(2), 0)
                     self._wait_until(lambda: bool(sdk.playback_starts))
                 self._assert_video_bounds(first_frame[0])
                 self.assertEqual(sdk.logins, ["second"])
@@ -4627,12 +4739,22 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertTrue(panel.back_live_btn.isVisible())
 
                 channel_item = win.device_tree.topLevelItem(1).child(0).child(2)
+                before = panel._playback_channels
                 win.device_tree.setCurrentItem(channel_item)
+                self.assertEqual(panel._playback_channels, before)
+                win._on_tree_double_clicked(channel_item, 0)
                 self._wait_until(lambda: any(channel == 35 for channel, *_ in sdk.playback_starts))
                 selection = panel._selected_device_channel()
                 self.assertIsNotNone(selection)
                 self.assertEqual(selection[1], 35)
                 self.assertIn("通道3", panel.camera_title.text())
+                primary = panel._play_handle
+                panel.edit_group((dev.id, 34))
+                self.assertEqual(panel._playback_channels, ((dev.id, 35), (dev.id, 34)))
+                panel.edit_group((dev.id, 33), (dev.id, 34))
+                self.assertEqual(panel._playback_channels[-1], (dev.id, 33))
+                panel.edit_group((dev.id, 33), remove=True)
+                self.assertEqual(panel._play_handle, primary)
 
                 def choose_two() -> None:
                     dialog = QApplication.activeModalWidget()
@@ -4646,7 +4768,8 @@ class TestSurveillanceClient(unittest.TestCase):
                 QTimer.singleShot(0, choose_two)
                 panel.choose_channels_btn.click()
                 self._wait_until(lambda: len(sdk.playback_starts) == 2)
-                self.assertEqual([channel for channel, *_ in sdk.playback_starts], [33, 42])
+                self.assertCountEqual([channel for channel, *_ in sdk.playback_starts], [33, 42])
+                self.assertEqual(panel._primary_tile.channel, (dev.id, 33))
 
                 sdk.playback_starts.clear()
                 find_recordings = sdk.find_recordings
@@ -4655,6 +4778,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 )
                 panel.select_channels(dev.id, (33, 42))
                 self._wait_until(lambda: panel._secondary_tiles[0].placeholder.text() == "所选时段没有录像")
+                self._wait_until(lambda: panel._play_handle >= 0)
                 self.assertEqual([channel for channel, *_ in sdk.playback_starts], [42])
 
                 panel.back_live_btn.click()
@@ -4796,7 +4920,7 @@ class TestSurveillanceClient(unittest.TestCase):
             try:
                 with patch.object(_PasswordPrompt, "exec", enter_password), patch.object(SecurityDialog, "exec", open_settings):
                     window.security_btn.click()
-                self.assertEqual(trace, ["验证密码", "配置管理"])
+                self.assertEqual(trace, ["验证密码", "软件设置"])
             finally:
                 window.close()
 
@@ -4913,8 +5037,14 @@ class TestSurveillanceClient(unittest.TestCase):
               patch.object(QMessageBox, "warning") as warning,
               patch.object(win.device_manager, "disconnect_device") as disconnect):
             win._on_delete_selected_device()
+            win._on_grid_changed(4)
             win._on_grid_changed(9)
-            self.assertEqual(warning.call_count, 2)
+            self.assertTrue(win._preference_timer.isActive())
+            self.assertEqual(store.save.call_count, 1)
+            win._flush_preferences()
+            self.assertEqual(store.save.call_count, 2)
+            self.assertEqual(warning.call_count, 1)
+            self.assertIn("只在本次生效", win.statusBar().currentMessage())
             disconnect.assert_not_called()
         store.save.side_effect = None
         store.save.reset_mock()
@@ -5103,6 +5233,10 @@ class TestSurveillanceClient(unittest.TestCase):
         panel._day_cache[key] = (0, panel._day_cache[key][1])
         panel.search_btn.click()
         self._wait_until(lambda: panel._play_handle >= 0)
+        narrower = (*key[:3], key[3] + timedelta(hours=2), key[4] - timedelta(hours=1))
+        self.assertIs(panel._cached_range(narrower), panel._day_cache[key][1])
+        self.assertIsNone(panel._cached_range((*key[:3], key[3] - timedelta(seconds=1), key[4])))
+        self.assertIsNone(panel._cached_range((key[0], key[1]+1, *key[2:])))
         stamp = panel._day_cache[key][0]
         self.assertGreater(stamp, 0)
         panel.select_camera(dev.id, 34)
@@ -5375,6 +5509,35 @@ class TestSurveillanceClient(unittest.TestCase):
             times = [start + timedelta(minutes=n) for n in (0, 30, 60, 65)]
             self.assertEqual(windows, list(zip(times, times[1:])))
 
+    def test_shared_queue_refills_during_publication(self):
+        from app.export_queue import ExportQueue
+        queue = ExportQueue()
+        publishing, downloading, release = threading.Event(), threading.Event(), threading.Event()
+        one, two = Mock(download_workers=1), Mock(download_workers=1)
+        one.channels = two.channels = {33: "camera"}
+        one.batch = two.batch = False
+        one._stage_download.return_value = Path("raw")
+        def publish(*args):
+            publishing.set()
+            release.wait(3)
+            return Path("first.mp4"), "ok"
+        one._publish.side_effect = publish
+        def download(*args):
+            downloading.set()
+            return None
+        two._stage_download.side_effect = download
+        try:
+            a = queue.submit(one, None, None, {33: Path("first.mp4")}, False)
+            self.assertTrue(publishing.wait(2))
+            b = queue.submit(two, None, None, {33: Path("second.mp4")}, False)
+            self.assertTrue(downloading.wait(2))
+            b.result(timeout=2)
+            self.assertFalse(a.done())
+        finally:
+            release.set()
+            queue.shutdown()
+        self.assertTrue(a.done())
+
     def test_background_queue_cancels_waiting_job(self):
         from app.ui.export_center import ExportCenter
         sdk = SimulatedSDK()
@@ -5397,6 +5560,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 jobs = [ExportDialog(sdk, 1, ch, str(ch), start, start+timedelta(minutes=2), Path(tmp))
                         for ch in (33, 34)]
                 for job in jobs:
+                    job.download_workers = 1
                     job.center, job.device_id = center, "device"
                     job._download = Mock(side_effect=download)
                     QTimer.singleShot(0, job.export_button.click)
@@ -5838,6 +6002,45 @@ class TestSurveillanceClient(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store._decode_config(json.dumps(raw).encode())
 
+    def test_linked_wall_tracks_view_without_adding_grants(self):
+        from app.config import Viewer, prune_grants, resolve_walls
+        from app.ui.wall_dialog import WallEditor
+        dev = DeviceConfig(name="NVR")
+        refs = tuple(WallChannel(dev.id, i, str(i)) for i in range(1, 4))
+        view = WallLayout("view", "车间", "", refs, 4, 1)
+        wall = WallLayout("wall", "保安室", "", refs[:1], 1, source_view=view.id)
+        user = Viewer("u", "viewer", hash_password("testpass"), True, ((wall.id, dev.id, 1),))
+        cfg = AppConfig(devices=[dev], views=[view], wall_layouts=[wall], account_mode=True,
+                        wall_access_enabled=True, manage_password=hash_password("manager"), viewers=(user,))
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            loaded = store._decode_config(store._encode_config(cfg, include_local_paths=True))
+        self.assertEqual(loaded.wall_layouts[0].channels, refs)
+        self.assertEqual(loaded.wall_layouts[0].grid_size, 4)
+        self.assertEqual(loaded.viewers[0].grants, user.grants)
+        changed = resolve_walls([wall], [replace(view, channels=refs[1:])])
+        self.assertFalse(prune_grants((user,), changed, [dev])[0].grants)
+        with self.assertRaises(ValueError):
+            resolve_walls([wall], [])
+        window = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), loaded)
+        self.addCleanup(window.close)
+        settings = SecurityDialog(replace(loaded), window)
+        self.addCleanup(settings.close)
+        settings.show_wall_settings()
+        self.assertIs(settings.tabs.currentWidget(), settings.wall_page)
+        with patch.object(QMessageBox, "warning") as warning:
+            settings._edit_collection("views", "delete")
+            warning.assert_called_once()
+        self.assertEqual(settings._collections["views"], [view])
+        editor = WallEditor(loaded, window.device_manager, loaded.wall_layouts[0])
+        self.addCleanup(editor.close)
+        self.assertFalse(editor.grid_size.isEnabled())
+        editor.source_view.setCurrentIndex(0)
+        self.assertTrue(editor.grid_size.isEnabled())
+        editor._save()
+        self.assertEqual(editor.result_layout.source_view, "")
+        self.assertEqual(editor.result_layout.channels, refs)
+
     def test_layout_page_updates_shared_references(self):
         from app.layouts import Layout
         from app.ui.layout_editor import LayoutEditor
@@ -5878,7 +6081,7 @@ class TestSurveillanceClient(unittest.TestCase):
         spec = Layout.standard(16).change((0, 0, 2, 2), "merge").change((0, 2, 2, 2), "merge")
         spec = replace(spec, name="双重点", id="layout", focus=(1,))
         sdk = SimulatedSDK()
-        cfg = AppConfig(stream_type=1, layouts=[spec], default_layout=spec.id, hd_limit=1, auto_connect_on_start=False)
+        cfg = AppConfig(stream_type=AUTO_STREAM, auto_stream_grid=9, layouts=[spec], default_layout=spec.id, hd_limit=1, auto_connect_on_start=False)
         win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
         self.addCleanup(win.close)
         win.show()
@@ -5889,6 +6092,8 @@ class TestSurveillanceClient(unittest.TestCase):
         grid.set_playlist_and_play([("a", "a", 1, i, str(i)) for i in range(11)])
         self._wait_until(lambda: len(sdk.live) == 10 and all(s.assignment for s in grid.slots))
         self.assertEqual([s.assignment.stream_type for s in grid.slots], [1, 0] + [1]*8)
+        grid.set_default_stream(1)
+        self.assertEqual(grid._stream_for(1), 1)
         grid.toggle_zoom(3)
         self.assertEqual(grid._stream_for(3), 0)
         grid.exit_zoom()

@@ -355,6 +355,7 @@ class VideoGridWidget(QWidget):
     _audio_finished = Signal(object, object, object)
     _sound_config_checked = Signal(int, int, object)
     _preview_finished = Signal(int, object, object)
+    _payload = Signal(int, object)
     playback_jump_requested = Signal(str, int)  # device_id, channel_no
     ptz_requested = Signal(str, int)
     zoom3d_requested = Signal(str, int, int, int, int, int, int)  # device_id, user_id, channel, x1,y1,x2,y2
@@ -430,6 +431,7 @@ class VideoGridWidget(QWidget):
             for i in range(max(limit for limit, _ in PREVIEW_LIMITS.values()))
         ]
         self._preview_requests: dict[int, _PreviewStart] = {}
+        self._payload.connect(self._first_payload, Qt.ConnectionType.QueuedConnection)
         self._preview_finished.connect(self._on_preview_finished, Qt.ConnectionType.QueuedConnection)
         self._preview_timer = QTimer(self)
         self._preview_timer.setInterval(1)
@@ -463,10 +465,10 @@ class VideoGridWidget(QWidget):
             slot.playback_requested.connect(self._on_playback_requested)
             slot.ptz_requested.connect(self._on_ptz_requested)
             slot.surface.zoom3d_selected.connect(
-                lambda x1, y1, x2, y2, index=idx: self._on_zoom3d_selected(index, x1, y1, x2, y2)
+                lambda x1, y1, x2, y2, widget=slot: self._on_zoom3d_selected(widget.slot_index, x1, y1, x2, y2)
             )
             slot.surface.zoom3d_cancelled.connect(
-                lambda index=idx: self._on_zoom3d_cancelled(index)
+                lambda widget=slot: self._on_zoom3d_cancelled(widget.slot_index)
             )
             self.slots.append(slot)
 
@@ -581,6 +583,11 @@ class VideoGridWidget(QWidget):
         self._enabled_substreams[device] = (user, {ch for ch, enabled in flags.items() if enabled})
         self._disabled_substreams[device] = (user, disabled, monotonic() + StreamMemory.MONTH)
         if disabled and self._preview_active:
+            for retry in self._retries.values():
+                if (retry.item[0] == device and retry.item[2] == user and retry.item[3] in disabled
+                        and retry.stream_type == 1 and not retry.stream_fallback):
+                    retry.stream_type = 0
+                    retry.explicit_failure = True
             self._check_previews()
 
     def _sub_disabled(self, device, user, channel):
@@ -649,7 +656,7 @@ class VideoGridWidget(QWidget):
         request.load_future = self._submit_slot(idx, apply)
 
     def _stream_for(self, idx: int, item=None, *, trace=False) -> int:
-        if idx == self._zoomed_slot or idx in self.priority_slots:
+        if idx == self._zoomed_slot or (self._default_stream == AUTO_STREAM and idx in self.priority_slots):
             return 0
         target = self._default_stream
         if target == AUTO_STREAM:
@@ -1023,6 +1030,7 @@ class VideoGridWidget(QWidget):
 
     def set_preview_mode(self, mode: str) -> None:
         self._start_limit, self._device_limit = PREVIEW_LIMITS[mode]
+        self._device_ceiling = self._device_limit if mode == "compatible" else self._start_limit
 
     def _submit_slot(self, idx: int, action, *args) -> Future:
         # Called only by the GUI thread. A busy lane may also contain an earlier
@@ -1044,7 +1052,7 @@ class VideoGridWidget(QWidget):
         return self._start_limit - sum(id(r) in self._budget.opening for r in self._preview_requests.values())
 
     def _limit(self, device):
-        return self._budget.limit(device, self._device_limit)
+        return self._budget.limit(device, self._device_limit, self._device_ceiling)
 
     def _bandwidth_failure(self, idx, request):
         item = request.item
@@ -1142,6 +1150,27 @@ class VideoGridWidget(QWidget):
         if not request.cancelled.is_set():
             self._preview_finished.emit(slot_idx, request, error)
 
+    def _first_payload(self, idx, request):
+        if (self._closing or not self._preview_active or self._preview_requests.get(idx) is not request
+                or request.observed or request.cancelled.is_set()):
+            return
+        stamp = self.sdk.preview_last_data(request.handle)
+        if not stamp or stamp <= request.pull_started:
+            return
+        self._budget.release(request)
+        request.observed = True
+        device, name, _, _, label = request.item
+        elapsed = stamp - request.pull_started
+        if request.stream_type == 1 and elapsed >= self._sub_timeout:
+            self._budget.slow[device] = monotonic() + 90
+        self.log_emitted.emit("INFO", f"[{name} · {label}] 首次收包确认 {elapsed*1000:.0f} ms")
+        if request.has_counter:
+            self._probe_frames(idx, request, monotonic())
+        self._confirm_stream(request, self.slots[idx].assignment)
+        self._update_stats()
+        if self._pending:
+            self._preview_timer.start(1)
+
     def _on_preview_finished(self, slot_idx: int, request: _PreviewStart, error: Exception | None) -> None:
         if self._closing or self._preview_requests.get(slot_idx) is not request:
             return
@@ -1151,6 +1180,7 @@ class VideoGridWidget(QWidget):
             return
         slot = self.slots[slot_idx]
         if error is not None:
+            self._budget.quick.pop(device_id, None)
             self.stats.issue(slot_idx, "启动失败")
             self._preview_requests.pop(slot_idx)
             self._budget.release(request)
@@ -1218,7 +1248,7 @@ class VideoGridWidget(QWidget):
             reason = "起播异常自动回退"
         elif slot_idx == self._zoomed_slot:
             reason = "单画面放大"
-        elif slot_idx in self.priority_slots:
+        elif self._default_stream == AUTO_STREAM and slot_idx in self.priority_slots:
             reason = "重点窗口自动高清"
         elif request.stream_type != self._stream_for(slot_idx):
             reason = "设备能力或通道记忆"
@@ -1226,13 +1256,23 @@ class VideoGridWidget(QWidget):
             reason = "按分屏自动选择"
         else:
             reason = "当前预览设置"
-        slot.title_label.setToolTip(f"{device_name} · {channel_name}\n{actual} · {reason}")
+        policy = ("主码流", "子码流", "自动码流")[self._default_stream]
+        slot.title_label.setToolTip(f"{device_name} · {channel_name}\n策略 {policy} · 实际 {actual} · {reason}")
         if slot_idx == self._selected_slot:
             self.sound_state_changed.emit()
         self._fit_slot(slot)
         self._update_load(slot_idx)
         if not callable(getattr(self.sdk, "preview_last_data", None)):
             self._budget.release(request)
+        register = getattr(self.sdk, "on_first_data", None)
+        if callable(register) and callable(getattr(self.sdk, "preview_last_data", None)):
+            def notify():
+                if not request.cancelled.is_set():
+                    try:
+                        self._payload.emit(slot_idx, request)
+                    except RuntimeError:
+                        pass  # The Qt widget was destroyed during callback delivery.
+            register(request.handle, notify)
         if self._health_timer.interval() != 250:
             self._health_timer.setInterval(250)
         self._update_health_timer()
@@ -1284,7 +1324,7 @@ class VideoGridWidget(QWidget):
                 request.frame_at = now
             request.frames = frames
         if now >= request.next_probe:
-            request.next_probe = now + (2 if request.frame_at else 0.5)
+            request.next_probe = now + (2 if request.frame_at else 0.25)
             request.frame_future = self._submit_slot(idx, probe, request.handle)
 
     def _confirm_stream(self, request, assignment):
@@ -1293,6 +1333,8 @@ class VideoGridWidget(QWidget):
         if not (request.frame_at or (request.observed and not request.has_counter)):
             return
         request.ready = True
+        now = monotonic()
+        self._budget.observe(assignment.device_id, now - request.pull_started, now)
         self.reception_changed.emit()
         if not self._detect:
             return
@@ -1338,8 +1380,15 @@ class VideoGridWidget(QWidget):
                 if activity is None:
                     self.stats.issue(idx, "无收包统计")
                     self._budget.release(request)
-                    continue  # This SDK could not register a data callback.
-                self._probe_frames(idx, request, now)
+                    if not request.has_counter:
+                        continue
+                    self._probe_frames(idx, request, now)
+                    if not request.frame_at and request.frames is None:
+                        starting = True
+                        continue
+                    activity = request.frame_at
+                else:
+                    self._probe_frames(idx, request, now)
                 if not request.observed and (activity > request.pull_started or request.frame_at):
                     request.observed = True
                     self._budget.release(request)
@@ -1398,6 +1447,7 @@ class VideoGridWidget(QWidget):
                         "数据中断" if request.observed else "起播无数据")
                     if failure == LINK_FAILED:
                         reason = "SDK 取流连接失败"
+                    self._budget.quick.pop(assignment.device_id, None)
                     self.stats.issue(idx, reason)
                     self.stop_slot(idx, reason)
                     item = (assignment.device_id, assignment.device_name, assignment.user_id,
@@ -1682,12 +1732,62 @@ class VideoGridWidget(QWidget):
         if not self.stats.active or self.stats.snapshot:
             self._stats_timer.stop()
 
+    def _reuse_visible_slots(self, items):
+        # Move complete widgets. Never rebind a live decoder to another HWND.
+        if self.is_zoomed or self._sound_request or self._sound_slot is not None or not self._preview_active:
+            return
+        def identity(item):
+            return item[0], item[2], item[3]
+
+        eligible = {}
+        for i, item in enumerate(items):
+            req = self._preview_requests.get(i)
+            if (not req or not req.ready or not self.slots[i].assignment or i in self._retries
+                    or self.slots[i].located or i in self._pending_release
+                    or (item[0], item[3]) in self._manual_stops or item[2] < 0 or item[3] < 0
+                    or identity(req.item) == identity(item)):
+                continue
+            if self._authorize_preview and not self._authorize_preview(item[0], item[2], item[3]):
+                continue
+            eligible[i] = req
+        if len(eligible) < 2:
+            return
+        # Match once, then fill unmatched positions with the displaced widgets.
+        sources = set(eligible)
+        moves = {}
+        for dst in eligible:
+            item = items[dst]
+            src = next((i for i in sources if identity(eligible[i].item) == identity(item)
+                        and eligible[i].stream_type == self._stream_for(dst, item)), None)
+            if src is not None:
+                moves[dst] = src
+                sources.remove(src)
+        if not moves:
+            return
+        moves.update(zip(sorted(set(eligible) - moves.keys()), sorted(sources)))
+        widgets = {i: self.slots[i] for i in eligible}
+        lanes = {i: self._slot_lanes.get(i) for i in eligible}
+        for dst, src in moves.items():
+            slot = self.slots[dst] = widgets[src]
+            slot.slot_index = dst
+            slot.set_selected(dst == self._selected_slot)
+            self._preview_requests[dst] = eligible[src]
+            if lanes[src] is not None:
+                self._slot_lanes[dst] = lanes[src]
+            else:
+                self._slot_lanes.pop(dst, None)
+        self._relayout()
+        for dst in moves:
+            self._fit_slot(self.slots[dst])
+            self._update_load(dst)
+
     def apply_current_page(self) -> None:
         self.cancel_3d_zoom()
         self._preview_timer.stop()
         self._pending.clear()
         start = self._current_page * self._grid_size
         page_items = self._playlist[start : start + self._grid_size]
+        self._reuse_visible_slots(page_items)
         if self._preview_active:
             self.stats.begin(self._current_page, page_items, self._manual_stops, monotonic())
             if self.stats.active and not self.stats.snapshot:
@@ -1732,7 +1832,7 @@ class VideoGridWidget(QWidget):
                 if item[2] >= 0:
                     self._pending.append((idx, item))
         if self._preview_active and self._pending:
-            self._preview_timer.start()
+            self._preview_timer.start(1)
         self._update_health_timer()
         self._emit_page_status()
         self._update_stats()
@@ -1745,7 +1845,14 @@ class VideoGridWidget(QWidget):
         priority = self._zoomed_slot if self.is_zoomed else self._selected_slot
         if not self._locate_priority and self._authorize_preview is None and not self.is_zoomed:
             priority = None
-        candidates = sorted(self._pending, key=lambda entry: entry[0] != priority)
+        def order(entry):
+            idx = entry[0]
+            lane = self._slot_lanes.get(idx)
+            busy = lane is not None and not self._lane_tails[lane].done()
+            return idx != priority, busy
+
+        # Avoid reserving start capacity behind old stops when another HWND is free.
+        candidates = sorted(self._pending, key=order)
         self._pending.clear()
         submitted = 0
         for idx, item in candidates:

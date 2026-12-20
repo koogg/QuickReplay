@@ -116,6 +116,7 @@ class DahuaSDK:
         self._directory_handle = None
         self._init_lock = Lock()
         self._callbacks = {}
+        self._play_ranges = {}
         self._states: dict[tuple[str, int], list[int]] = {}
         self._monitor = PreviewMonitor()
         self._preview_callback = _RealDataCallback(self._on_preview_data)
@@ -166,6 +167,8 @@ class DahuaSDK:
             ),
             "StopDownload": (Int, Handle), "DHPTZControlEx2": (Int, Handle, Int, Dword, Int, Int, Int, Int, Ptr),
         }
+        if hasattr(dll, "CLIENT_SeekPlayBack"):
+            forms["SeekPlayBack"] = (Int, Handle, Dword, Dword)
         if hasattr(dll, "CLIENT_SetPlayerBufNumber"):
             forms["SetPlayerBufNumber"] = (Int, Handle, Dword)
         for name, (result, *args) in forms.items():
@@ -192,6 +195,7 @@ class DahuaSDK:
                 self._dll = None
                 self._callbacks.clear()
                 self._states.clear()
+                self._play_ranges.clear()
                 self._state_errors.clear()
                 self._monitor.streams.clear()
                 self._directory_handle.close()
@@ -375,6 +379,9 @@ class DahuaSDK:
         if data_type == 0 and size:
             self._monitor.data(handle, _user)
 
+    def on_first_data(self, handle, notify):
+        self._monitor.on_first_data(handle, notify)
+
     def preview_last_data(self, handle: int) -> float | None:
         return self._monitor.last_data(handle)
 
@@ -492,6 +499,7 @@ class DahuaSDK:
             raise self._error("启动大华回放失败")
         self._callbacks["play", play] = progress
         self._states["play", play] = state
+        self._play_ranges[play] = (start.replace(microsecond=0), end.replace(microsecond=0))
         return play
 
     def playback_control(self, handle: int, cmd: int) -> None:
@@ -508,8 +516,15 @@ class DahuaSDK:
             raise self._error("大华回放控制失败")
 
     def playback_seek_time(self, handle: int, target: datetime) -> None:
-        # The panel restarts a time-based session for exact clock seeking.
-        raise NotImplementedError
+        # NetSDK Programming Guide §6.24: relative to the original start.
+        seek = getattr(self._dll, "CLIENT_SeekPlayBack", None)
+        interval = self._play_ranges.get(handle)
+        if not seek or not interval or not interval[0] <= target < interval[1]:
+            raise NotImplementedError
+        seconds = int((target - interval[0]).total_seconds())
+        if seconds >= 0xffffffff or not seek(handle, seconds, 0xffffffff):
+            raise self._error("大华回放定位失败")
+        self._states["play", handle][0] = 0
 
     def playback_osd_time(self, handle: int) -> datetime | None:
         current, begin, end = _Time(), _Time(), _Time()
@@ -524,7 +539,12 @@ class DahuaSDK:
         return self._states.get(("play", handle), [0])[0]
 
     def stop_playback(self, handle: int) -> None:
-        self._stop_with_callback("play", handle, self._dll.CLIENT_StopPlayBack)
+        interval = self._play_ranges.pop(handle, None)
+        try:
+            self._stop_with_callback("play", handle, self._dll.CLIENT_StopPlayBack)
+        finally:
+            if interval and ("play", handle) in self._callbacks:
+                self._play_ranges.setdefault(handle, interval)
 
     def _stop_with_callback(self, kind, handle, stop):
         # Keep the ctypes callback alive during stop, without deleting a reused handle.

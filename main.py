@@ -6,6 +6,7 @@ import traceback
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Callable
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt, QLibraryInfo, QTranslator
@@ -181,6 +182,7 @@ def run_client(
             logs.write("INFO", "运行环境自检通过：海康、大华、图标和 FFmpeg")
             return 0
         while config is not None:
+            window_started = perf_counter()
             logs.set_retention(config.log_retention_days)
             devices.configure_video(config.preview_buffer, config.hardware_decode)
             if wall is not None:
@@ -193,6 +195,7 @@ def run_client(
             if instance is not None:
                 instance.window = win
             win.show()
+            logs.write('INFO', f'{type(win).__name__} 窗口初始化至显示请求 {(perf_counter() - window_started) * 1000:.0f} ms')
             devices.warm_preview(config.devices)
             exit_code = app.exec()
             switch_login = win.switch_login
@@ -209,7 +212,10 @@ def run_client(
         try:
             devices.stream_memory.close()
         finally:
-            devices.cleanup()
+            try:
+                devices.cleanup()
+            finally:
+                logs.close()
 
 
 if __name__ == "__main__":

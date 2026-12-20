@@ -73,14 +73,14 @@ class LiveViews:
         toolbar.addWidget(self.save_button)
         more = QPushButton("画面管理")
         self.menu = QMenu(more)
-        self.menu.addAction("新建布局…", lambda: self.design(blank=True))
-        self.menu.addAction("编辑并另存当前布局…", lambda: self.design())
-        self.menu.addAction("布局管理…", lambda: window._on_security_settings(section="layouts"))
+        self.menu.addAction("新建分屏模板…", lambda: self.design(blank=True))
+        self.menu.addAction("另存当前分屏模板…", lambda: self.design())
+        self.menu.addAction("分屏模板管理…", lambda: window._on_security_settings(section="layouts"))
         self.menu.addSeparator()
         self.menu.addAction("画面方案另存为…", lambda: self.save(copy=True))
         self.menu.addAction("当前方案录像回放", lambda: self.playback(self.snapshot()))
-        self.menu.addAction("管理画面方案…", lambda: window._on_security_settings(section="views"))
-        self.menu.addAction("管理收藏组…", lambda: window._on_security_settings(section="favorites"))
+        self.menu.addAction("画面方案管理…", lambda: window._on_security_settings(section="views"))
+        self.menu.addAction("收藏组管理…", lambda: window._on_security_settings(section="favorites"))
         more.setMenu(self.menu)
         toolbar.addWidget(more)
         self.refresh_combo()
@@ -103,7 +103,7 @@ class LiveViews:
         self.combo.setCurrentIndex(max(index, 0))
         self.save_button.setText("保存方案 *" if self.dirty else "保存方案")
 
-    def can_leave(self):
+    def can_leave(self, *, defer_discard=False):
         if not self.dirty:
             return True
         options = QMessageBox.StandardButton
@@ -118,7 +118,8 @@ class LiveViews:
         if choice == options.Save:
             return self.save()
         if choice == options.Discard:
-            self.dirty = False
+            if not defer_discard:
+                self.dirty = False
             return True
         self.refresh_combo()
         return False
@@ -159,7 +160,7 @@ class LiveViews:
         self.current = item
         self.dirty = False
         win._switch_tab(0)
-        self.grid.stop_all()
+        self.grid.mute_preview()
         self.grid.set_grid_size(item.layout or (item.page_size if item in self.cfg.views else item.grid_size or self.cfg.default_grid))
         win._update_grid_choice()
         win._restore_stream_mode()
@@ -168,7 +169,7 @@ class LiveViews:
         win._refresh_preview(reset_page=True)
         win._rebuild_device_tree()
         if remember and item in self.cfg.views and self.cfg.last_view != item.id:
-            win._commit_settings(last_view=item.id)
+            win._remember_preference(last_view=item.id)
 
     def connect(self, item):
         for key in dict.fromkeys(c.device_id for c in item.channels):
@@ -181,7 +182,7 @@ class LiveViews:
             return ("", "", -1, -1, "")
         dev = self.win._find_device(ref.device_id)
         sess = self.win.device_manager.get_session(ref.device_id)
-        ch = next((ch for ch in sess.channels if ch.channel_no == ref.channel_no), None)
+        ch = sess.channel(ref.channel_no)
         label = dev.channel_label(ch) if dev and ch else ref.label
         if dev:
             label = dev.channel_remarks.get(str(ref.channel_no), "").strip() or label
@@ -322,6 +323,7 @@ class LiveViews:
             win.playback_panel.select_cameras(refs)
 
     def build_tree(self, tree, expanded, current):
+        self.favorite_nodes = {}
         root = QTreeWidgetItem(tree, ["★ 全部收藏", str(len(self.cfg.collection("favorites").channels))])
         root.setData(0, ROLE, ("favorite", "favorites"))
         root.setExpanded(expanded.get(root.text(0), True))
@@ -335,11 +337,21 @@ class LiveViews:
             for i, ref in enumerate(group.channels):
                 dev, name, user, number, label = self.resolve(ref)
                 child = QTreeWidgetItem(node, [label, "在线" if user >= 0 else "离线"])
+                self.favorite_nodes.setdefault(dev, []).append((ref, child))
                 child.setToolTip(0, f"{name} · {label}")
                 child.setData(0, ROLE, ("saved", dev, number, label, group.id, i))
                 if current and current[0] == "saved" and current[1:3] == (dev, number) and current[4] == group.id:
                     selected = child
         return selected
+
+    def refresh_favorites(self, device_id):
+        for ref, child in self.favorite_nodes.get(device_id, ()):
+            dev, name, user, number, label = self.resolve(ref)
+            child.setText(0, label)
+            child.setText(1, "在线" if user >= 0 else "离线")
+            child.setToolTip(0, f"{name} · {label}")
+            meta = child.data(0, ROLE)
+            child.setData(0, ROLE, ("saved", dev, number, label, *meta[4:]))
 
     def favorite_menu(self, menu, ref):
         sub = menu.addMenu("添加到收藏组")

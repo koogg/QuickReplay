@@ -213,6 +213,7 @@ class WallLayout:
     empty_slots: tuple[int, ...] = ()
     start_fullscreen: bool = False
     layout: Layout | None = None
+    source_view: str = ""
 
     def with_layout(self, layout: Layout):
         items = remap_positions(self.layout, layout, self.positions) if self.layout else self.positions
@@ -250,7 +251,10 @@ class WallLayout:
             password_hash = ""
         if not all(isinstance(value, str) and value.strip() for value in required):
             raise ValueError("大屏布局缺少标识、名称或密码")
-        return cls._parse_layout(data, layout_id, password_hash)
+        source = data.get("source_view", "")
+        if not isinstance(source, str):
+            raise ValueError("大屏关联方案无效")
+        return replace(cls._parse_layout(data, layout_id, password_hash), source_view=source)
 
     def template_bytes(self) -> bytes:
         # Explicit allowlist. Templates are plaintext and contain no credentials or channel labels.
@@ -360,6 +364,21 @@ def parse_viewers(raw):
     return tuple(users)
 
 
+def resolve_walls(walls, views):
+    """Resolve geometry before pruning grants. Never expand a filtered viewer session."""
+    sources = {v.id: v for v in views}
+    resolved = []
+    for wall in walls:
+        if wall.source_view:
+            view = sources.get(wall.source_view)
+            if view is None:
+                raise ValueError(f"大屏「{wall.name}」引用的画面方案不存在")
+            wall = replace(wall, channels=view.channels, empty_slots=view.empty_slots,
+                           grid_size=view.grid_size, layout=view.layout)
+        resolved.append(wall)
+    return resolved
+
+
 def prune_grants(users, walls, devices):
     ids = {dev.id for dev in devices}
     allowed = {(wall.id, ch.device_id, ch.channel_no) for wall in walls
@@ -406,6 +425,7 @@ class AppConfig:
     log_retention_days: int = DEFAULT_LOG_RETENTION_DAYS
     auto_stream_grid: int = DEFAULT_AUTO_GRID
     download_workers: int = 2
+    split_minutes: int = 0
     preview_mode: str = "balanced"
     close_action: str = "ask"
     preview_buffer: int = 0  # 0 keeps the existing per-vendor defaults
@@ -431,6 +451,7 @@ class AppConfig:
     startup_view: str = ""
     last_view: str = ""
     layouts: list[Layout] = field(default_factory=list)
+    remember_grid: bool = True
     default_layout: str = ""
     theme: str = "dark"
     auto_hd: bool = True
@@ -630,7 +651,7 @@ class ConfigStore:
         passwords.extend(wall.password_hash for wall in wall_layouts)
         if any(value != "" and parse_hash(value) is None for value in passwords):
             raise ValueError("访问密码格式无效")
-        for key in ("auto_connect_on_start", "connect_all_on_start", "suspend_live_on_playback"):
+        for key in ("auto_connect_on_start", "connect_all_on_start", "remember_grid", "suspend_live_on_playback"):
             if key in raw and type(raw[key]) is not bool:
                 raise ValueError("启动或显示选项无效")
         devices = []
@@ -649,7 +670,6 @@ class ConfigStore:
             if not str(item.get("group") or "").strip():
                 device.group = default_group
             devices.append(device)
-        viewers = prune_grants(viewers, wall_layouts, devices)
         aspect = raw.get("aspect_mode", "original")
         if aspect not in ASPECT_MODES:
             raise ValueError("显示比例无效")
@@ -681,6 +701,8 @@ class ConfigStore:
             return result
 
         views = collections("views")
+        wall_layouts = resolve_walls(wall_layouts, views)
+        viewers = prune_grants(viewers, wall_layouts, devices)
         favorites = collections("favorites") if "favorites" in raw else AppConfig().favorites
         targets = [v.id for v in views + favorites]
         seconds = raw.get("patrol_seconds", 10)
@@ -713,6 +735,9 @@ class ConfigStore:
 
         auto_grid = upgrade_grid(raw.get("auto_stream_grid", DEFAULT_AUTO_GRID))
         workers = raw.get("download_workers", 2)
+        split = raw.get("split_minutes", 0)
+        if type(split) is not int or split not in (0, 30, 60):
+            raise ValueError("导出分段设置无效")
         buffer = raw.get("preview_buffer", 0)
         hardware = raw.get("hardware_decode", False)
         timeout = raw.get("substream_timeout", DEFAULT_SUBSTREAM_TIMEOUT)
@@ -750,7 +775,7 @@ class ConfigStore:
         return AppConfig(
             theme=theme,
             devices=devices,
-            layouts=layouts, default_layout=default_layout, auto_hd=auto_hd, hd_limit=hd_limit,
+            remember_grid=raw.get("remember_grid", True), layouts=layouts, default_layout=default_layout, auto_hd=auto_hd, hd_limit=hd_limit,
             tree_mode=tree_mode, first_frame_timeout=first, preview_stall_timeout=stall,
             channel_double_click=click, highlight_seconds=highlight, missing_channel=missing, **interaction,
             aspect_mode=aspect, views=views, favorites=favorites,
@@ -759,7 +784,7 @@ class ConfigStore:
             last_view=last if last in targets else "",
             groups=groups,
             default_group=default_group,
-            grid_size=grid_size, auto_stream_grid=auto_grid, download_workers=workers, preview_mode=mode,
+            grid_size=grid_size, auto_stream_grid=auto_grid, download_workers=workers, split_minutes=split, preview_mode=mode,
             suspend_live_on_playback=raw.get("suspend_live_on_playback", False),
             stream_type=stream_type, close_action=close_action,
             preview_buffer=buffer, hardware_decode=hardware, substream_timeout=timeout, **options,
@@ -776,11 +801,12 @@ class ConfigStore:
 
     @staticmethod
     def _encode_config(cfg: AppConfig, *, include_local_paths: bool) -> bytes:
+        walls = resolve_walls(cfg.wall_layouts, cfg.views)
         payload = {
             "grid_size": cfg.grid_size,
             "aspect_mode": cfg.aspect_mode,
             "layouts": [asdict(item) for item in cfg.layouts],
-            "default_layout": cfg.default_layout,
+            "default_layout": cfg.default_layout, "remember_grid": cfg.remember_grid,
             "theme": cfg.theme,
             "auto_hd": cfg.auto_hd, "hd_limit": cfg.hd_limit,
             "channel_double_click": cfg.channel_double_click, "highlight_seconds": cfg.highlight_seconds,
@@ -792,7 +818,7 @@ class ConfigStore:
             "startup_view": cfg.startup_view,
             "last_view": cfg.last_view,
             "auto_stream_grid": cfg.auto_stream_grid,
-            "download_workers": cfg.download_workers,
+            "download_workers": cfg.download_workers, "split_minutes": cfg.split_minutes,
             "preview_mode": cfg.preview_mode,
             "preview_buffer": cfg.preview_buffer,
             "substream_timeout": cfg.substream_timeout,
@@ -816,9 +842,9 @@ class ConfigStore:
             "manage_password": cfg.manage_password,
             "wall_access_enabled": cfg.wall_access_enabled,
             "account_mode": cfg.account_mode,
-            "viewers": [asdict(u) for u in prune_grants(cfg.viewers, cfg.wall_layouts, cfg.devices)],
+            "viewers": [asdict(u) for u in prune_grants(cfg.viewers, walls, cfg.devices)],
             "wall_layouts": [dict(wall.config_dict(), password_hash="" if cfg.account_mode else wall.password_hash)
-                             for wall in cfg.wall_layouts],
+                             for wall in walls],
             "devices": [asdict(device) for device in cfg.devices],
         }
         if include_local_paths:

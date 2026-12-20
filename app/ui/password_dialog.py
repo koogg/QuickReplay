@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -39,7 +40,7 @@ from app.config import (
     WallLayout,
 )
 from app.security import MIN_PASSWORD_LENGTH, hash_password, verify_password, wall_password_error
-from app.config import prune_grants
+from app.config import prune_grants, resolve_walls
 from app.ui.accounts import AccountLogin, ViewerManager
 
 class _PasswordPrompt(QDialog):
@@ -143,7 +144,7 @@ def request_manage_password(parent, stored: str, *, using_open_password: bool = 
     dialog = _PasswordPrompt(
         stored,
         title="验证打开密码" if using_open_password else "验证管理密码",
-        prompt="请输入当前打开密码，解锁配置管理。" if using_open_password else "请输入当前管理密码。",
+        prompt="请输入当前打开密码，解锁软件设置。" if using_open_password else "请输入当前管理密码。",
         accept_text="确定",
         reject_text="取消",
         parent=parent,
@@ -181,7 +182,7 @@ class SecurityDialog(QDialog):
         self._wall_layouts = list(config.wall_layouts)
         self._remove_manage_password = False
         self._restore_wall_access = False
-        self.setWindowTitle("配置管理")
+        self.setWindowTitle("软件设置")
         self.setObjectName("SecuritySettings")
         self.setModal(True)
         self.setMinimumWidth(840)
@@ -200,7 +201,7 @@ class SecurityDialog(QDialog):
         admin_layout = QVBoxLayout(admin_page)
         admin_layout.setContentsMargins(14, 14, 14, 14)
         admin_layout.setSpacing(12)
-        tabs.addTab(admin_page, "登录与管理")
+        tabs.addTab(admin_page, "账号与安全")
         self.admin_hint = QLabel()
         self.admin_hint.setWordWrap(True)
         self.admin_hint.setProperty("muted", True)
@@ -238,13 +239,13 @@ class SecurityDialog(QDialog):
         self._collections = {"views": list(config.views), "favorites": list(config.favorites)}
         self.layout_page = LayoutPage(self)
         self.picture_tabs = QTabWidget()
-        self.picture_tabs.addTab(self.layout_page, "布局管理")
         self.picture_tabs.currentChanged.connect(lambda _: self.layout_page.preview())
         layout.addWidget(self.picture_tabs)
         self.picture_tabs.hide()
         self._lists = {}
         self._collection_page("views", "画面方案")
-        self._collection_page("favorites", "收藏管理")
+        self._collection_page("favorites", "收藏组")
+        self.picture_tabs.addTab(self.layout_page, "分屏模板")
         self._refresh_collections(config.startup_connect_mode())
 
         self.wall_page = wall_page = QWidget()
@@ -252,7 +253,8 @@ class SecurityDialog(QDialog):
         wall_layout = QVBoxLayout(wall_page)
         wall_layout.setContentsMargins(14, 14, 14, 14)
         wall_layout.setSpacing(12)
-        tabs.addTab(wall_page, "大屏管理")
+        wall_page.setParent(self)
+        wall_page.hide()
         self.wall_access = QCheckBox("启用大屏密码登录")
         self.wall_access.setChecked(config.wall_access_enabled)
         self.wall_access.setVisible(config.wall_access_enabled or bool(self._wall_layouts))
@@ -302,6 +304,17 @@ class SecurityDialog(QDialog):
         self._account_controls()
         tabs.setFocus()
 
+    def show_wall_settings(self):
+        self.picture_tabs.hide()
+        self.tabs.show()
+        self.setWindowTitle("大屏管理")
+        if self.tabs.indexOf(self.wall_page) < 0:
+            self.tabs.addTab(self.wall_page, "大屏管理")
+        for i in range(self.tabs.count()):
+            self.tabs.setTabVisible(i, self.tabs.widget(i) in (self.admin_page, self.wall_page))
+        self.tabs.setCurrentWidget(self.wall_page)
+        self.wall_page.show()
+
     def _add_startup_tab(self, tabs: QTabWidget, config: AppConfig) -> None:
         page = QWidget()
         page.setObjectName("StartupSecurityPage")
@@ -315,7 +328,11 @@ class SecurityDialog(QDialog):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         startup_form = QFormLayout()
         layout.addLayout(startup_form)
-        tabs.addTab(scroll, "启动与预览")
+        tabs.addTab(scroll, "基本设置")
+        self.preview_page = QWidget()
+        preview_form = QFormLayout(self.preview_page)
+        preview_form.setSpacing(12)
+        tabs.addTab(self.preview_page, "预览与回放")
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -357,7 +374,15 @@ class SecurityDialog(QDialog):
         for size in AUTO_STREAM_GRIDS:
             self.threshold_choice.addItem(f"{size} 画面及以上使用子码流", size)
         self.threshold_choice.setCurrentIndex(self.threshold_choice.findData(config.auto_stream_grid))
-        form.addRow("自动码流规则", self.threshold_choice)
+        preview_form.addRow("自动码流规则", self.threshold_choice)
+        self.auto_hd = QCheckBox("自动码流时，重点窗口及大格位优先使用主码流")
+        self.auto_hd.setChecked(config.auto_hd)
+        self.hd_limit = QSpinBox()
+        self.hd_limit.setRange(1, 64)
+        self.hd_limit.setValue(config.hd_limit)
+        self.hd_limit.setSuffix(" 路")
+        self.hd_limit.setEnabled(config.auto_hd)
+        self.auto_hd.toggled.connect(self.hd_limit.setEnabled)
 
         self.hardware_decode = QCheckBox("海康预览和回放优先尝试硬件解码")
         self.hardware_decode.setChecked(config.hardware_decode)
@@ -402,7 +427,7 @@ class SecurityDialog(QDialog):
 
         self.suspend_live = QCheckBox("回放时暂停主窗口预览，独立大屏和下载继续")
         self.suspend_live.setChecked(config.suspend_live_on_playback)
-        form.addRow("节省带宽", self.suspend_live)
+        preview_form.addRow("录像回放", self.suspend_live)
         self.channel_action = QComboBox()
         self.channel_action.addItem("定位并高亮", "locate")
         self.channel_action.addItem("单画面查看", "zoom")
@@ -439,10 +464,15 @@ class SecurityDialog(QDialog):
         self.theme_choice.addItem("浅色 · 雾蓝", "light")
         self.theme_choice.setCurrentIndex(self.theme_choice.findData(config.theme))
         startup_form.addRow("界面主题", self.theme_choice)
-        startup_form.addRow("预览分屏", self.grid_choice)
-        self.grid_choice.setToolTip("普通预览切换分屏时自动记住，画面方案和大屏独立保存。")
-        startup_form.addRow("默认码流", self.stream_choice)
-        startup_form.addRow("画面显示比例", self.aspect_choice)
+        self.remember_grid = QCheckBox("记住上次普通预览分屏（取消后使用固定默认分屏）")
+        self.remember_grid.setChecked(config.remember_grid)
+        preview_form.addRow("分屏策略", self.remember_grid)
+        preview_form.addRow("默认分屏", self.grid_choice)
+        self.grid_choice.setToolTip("仅用于普通预览，画面方案和大屏独立保存。")
+        preview_form.insertRow(0, "默认码流", self.stream_choice)
+        preview_form.addRow("高清优先", self.auto_hd)
+        preview_form.addRow("高清格位上限", self.hd_limit)
+        preview_form.addRow("画面显示比例", self.aspect_choice)
         tree_form.addRow("双击左侧通道", self.channel_action)
         form.addRow("预览叠加", self.hide_motion_grid)
         self.presets = QComboBox()
@@ -463,27 +493,40 @@ class SecurityDialog(QDialog):
                                     "仅影响新开的实时流，不改变回放和下载。")
         self.presets.currentIndexChanged.connect(describe_profile)
         describe_profile()
-        startup_form.addRow("预览性能", self.presets)
-        self.tree_toggle = QCheckBox("设备列表显示设置")
-        layout.addWidget(self.tree_toggle)
-        layout.addWidget(self.tree_panel)
-        self.tree_panel.hide()
-        self.tree_toggle.toggled.connect(self.tree_panel.setVisible)
-        self.advanced = QCheckBox("高级设置 · 码流与解码")
-        layout.addWidget(self.advanced)
+        tabs.addTab(self.tree_panel, "设备列表")
+        performance = QWidget()
+        tabs.addTab(performance, "性能与解码")
+        performance_layout = QVBoxLayout(performance)
+        performance_layout.addLayout(form)
+        form.insertRow(0, "预览起播与缓冲", self.presets)
+        self.advanced = QCheckBox("高级设置 · 取流超时")
+        performance_layout.addWidget(self.advanced)
         panel = QWidget()
-        panel.setLayout(form)
+        timing = QFormLayout(panel)
+        self.timeouts = {}
+        for key, title, low, high in (("first_frame_timeout", "起播等待", 3, 30),
+                                      ("preview_stall_timeout", "播放停滞", 10, 120),
+                                      ("substream_timeout", "子码流等待", 1, 10)):
+            if key == "substream_timeout":
+                spin = QDoubleSpinBox()
+                spin.setDecimals(1)
+                spin.setSingleStep(0.1)
+                spin.setToolTip("实际等待时间不超过起播等待时间")
+            else:
+                spin = QSpinBox()
+            spin.setRange(low, high)
+            spin.setSuffix(" 秒")
+            spin.setValue(getattr(config, key))
+            timing.addRow(title, spin)
+            self.timeouts[key] = spin
         panel.hide()
-        layout.addWidget(panel)
+        performance_layout.addWidget(panel)
         self.advanced.toggled.connect(panel.setVisible)
-
-        def update_rules():
-            form.setRowVisible(self.threshold_choice, self.stream_choice.currentData() == AUTO_STREAM)
-        self.stream_choice.currentIndexChanged.connect(update_rules)
-        update_rules()
-
+        performance_layout.addWidget(QLabel("解码与缓冲设置在下次打开视频流时生效。"))
+        performance_layout.addStretch()
+        preview_form.addRow(QLabel("分屏门槛和高清优先适用于所有使用自动码流的方案及大屏。"))
         hint = QLabel(
-            "普通预览自动记住分屏。双击放大使用主码流，返回后恢复。解码设置在下次开流时生效。"
+            "普通预览按分屏策略恢复。双击放大使用主码流，返回后恢复。解码设置在下次开流时生效。"
         )
         hint.setWordWrap(True)
         hint.setProperty("muted", True)
@@ -498,6 +541,11 @@ class SecurityDialog(QDialog):
         form.setSpacing(12)
         advanced = QCheckBox("高级设置 · 下载并发")
         form.addRow(advanced)
+        self.default_split = QComboBox()
+        for minutes, label in ((0, "按原时段下载"), (30, "每 30 分钟分段"), (60, "每 1 小时分段")):
+            self.default_split.addItem(label, minutes)
+        self.default_split.setCurrentIndex(self.default_split.findData(config.split_minutes))
+        form.insertRow(0, "默认分段方式", self.default_split)
         self.download_choice = QComboBox()
         self.download_choice.addItem("1 路（降低录像机负载）", 1)
         self.download_choice.addItem("2 路（并行下载）", 2)
@@ -574,7 +622,7 @@ class SecurityDialog(QDialog):
         maintenance.addRow("本机日志保留", self.retention_spin)
         layout.addLayout(maintenance)
         layout.addStretch()
-        tabs.addTab(page, "配置迁移")
+        tabs.addTab(page, "系统维护")
 
     def _export_config(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -641,6 +689,9 @@ class SecurityDialog(QDialog):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        guard = getattr(self, "before_import", None)
+        if guard and not guard():
+            return
         try:
             self._store.save(imported)
         except OSError as exc:
@@ -681,7 +732,7 @@ class SecurityDialog(QDialog):
         elif self.wall_access.isChecked():
             text = "管理密码用于登录管理员。留空可保留现有密码。"
         else:
-            text = "打开密码用于启动软件，管理密码用于验证设备管理和配置管理等操作。"
+            text = "打开密码用于启动软件，管理密码用于验证设备管理和软件设置等操作。"
         self.admin_hint.setText(text)
 
     def _toggle_manage_removal(self) -> None:
@@ -717,7 +768,7 @@ class SecurityDialog(QDialog):
         row = QHBoxLayout()
         layout.addLayout(row)
         labels = [("新建", "new"), ("编辑", "edit"), ("复制", "copy"), ("删除", "delete"),
-                  ("复制为大屏" if kind == "views" else "保存为画面方案", "convert")]
+                  ("创建关联大屏" if kind == "views" else "保存为画面方案", "convert")]
         box.itemDoubleClicked.connect(lambda *_: self._edit_collection(kind, "edit"))
         for label, action in labels:
             button = QPushButton(label)
@@ -761,6 +812,10 @@ class SecurityDialog(QDialog):
             return
         current = items[row] if row >= 0 else None
         if action == "delete":
+            linked = [wall.name for wall in self._wall_layouts if wall.source_view == current.id]
+            if linked:
+                QMessageBox.warning(self, "方案正在使用", "请先将下列大屏改为独立配置或更换关联方案。\n" + "、".join(linked))
+                return
             refs = []
             if self.startup_choice.currentData() == current.id:
                 refs.append("启动目标将改为手动连接")
@@ -798,12 +853,11 @@ class SecurityDialog(QDialog):
                 self.wall_access.show()
                 self.reset_wall_button.show()
                 self._account_controls()
-                self.picture_tabs.hide()
-                self.tabs.show()
-                self.tabs.setCurrentWidget(self.wall_page)
-                self.wall_status.setText("已复制为大屏。请确认登录选项后保存。")
+                self.show_wall_settings()
+                self.wall_status.setText("已创建大屏。请确认登录选项后保存。")
             elif action == "edit":
                 items[row] = result
+                self._wall_layouts = resolve_walls(self._wall_layouts, self._collections["views"])
             else:
                 self._collections[target].append(result)
         self._refresh_collections(self.startup_choice.currentData())
@@ -812,10 +866,11 @@ class SecurityDialog(QDialog):
         from app.ui.wall_dialog import WallManagerDialog
 
         if not self._wall_layouts and (self._remove_manage_password or not self.config.manage_password):
-            QMessageBox.information(self, "大屏管理", "创建首个大屏前，请在“登录与管理”中设置并保存管理密码。")
+            QMessageBox.information(self, "大屏管理", "创建首个大屏前，请在“账号与安全”中设置并保存管理密码。")
             self.tabs.setCurrentWidget(self.admin_page)
             return
         draft = replace(self.config, layouts=self.layout_page.items, wall_layouts=list(self._wall_layouts),
+                        views=self._collections["views"],
                         viewers=self.viewers, account_mode=self.account_mode.isChecked(),
                         wall_access_enabled=self.wall_access.isChecked())
         dialog = WallManagerDialog(draft, None, self.parentWidget().device_manager, self)
@@ -914,13 +969,13 @@ class SecurityDialog(QDialog):
     def _resolve(self, edit: QLineEdit, confirm: QLineEdit, current: str) -> str | None:
         value = edit.text()
         if value != confirm.text():
-            QMessageBox.warning(self, "配置管理", "两次输入的密码不一致。")
+            QMessageBox.warning(self, "软件设置", "两次输入的密码不一致。")
             confirm.setFocus()
             return None
         if not value and current:
             return current
         if len(value) < MIN_PASSWORD_LENGTH:
-            QMessageBox.warning(self, "配置管理", f"密码至少需要 {MIN_PASSWORD_LENGTH} 个字符。")
+            QMessageBox.warning(self, "软件设置", f"密码至少需要 {MIN_PASSWORD_LENGTH} 个字符。")
             edit.setFocus()
             return None
         return hash_password(value)
@@ -945,12 +1000,12 @@ class SecurityDialog(QDialog):
         if manage_password is None:
             return
         if wall_access_enabled and not manage_password:
-            QMessageBox.warning(self, "配置管理", "启用登录保护前，请先设置管理密码。")
+            QMessageBox.warning(self, "软件设置", "启用登录保护前，请先设置管理密码。")
             return
         if manage_password and self.manage_edit.text() and any(
             verify_password(self.manage_edit.text(), wall.password_hash) for wall in self._wall_layouts
         ):
-            QMessageBox.warning(self, "配置管理", "管理密码须与各大屏密码不同。")
+            QMessageBox.warning(self, "软件设置", "管理密码须与各大屏密码不同。")
             return
         if account:
             if self.manage_edit.text() and any(verify_password(self.manage_edit.text(), u.password_hash) for u in self.viewers):
@@ -998,10 +1053,16 @@ class SecurityDialog(QDialog):
         self.config.layouts = self.layout_page.items
         self.config.theme = self.theme_choice.currentData()
         self.config.channel_double_click = self.channel_action.currentData()
+        self.config.remember_grid = self.remember_grid.isChecked()
         grid = self.grid_choice.currentData()
         self.config.default_layout = grid.id if isinstance(grid, Layout) else ""
         if isinstance(grid, int):
             self.config.grid_size = grid
+        self.config.auto_hd = self.auto_hd.isChecked()
+        self.config.hd_limit = self.hd_limit.value()
+        for key, spin in self.timeouts.items():
+            setattr(self.config, key, spin.value())
+        self.config.split_minutes = self.default_split.currentData()
         self.config.download_workers = self.download_choice.currentData()
         self.config.preview_mode, self.config.preview_buffer = self.presets.currentData()
         self.config.tree_mode = self.tree_mode.currentData()

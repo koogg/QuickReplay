@@ -615,6 +615,7 @@ class LoginResult:
     name_refresh_offset: int = 0
     names_pending: bool = False
     device_kind: str = "auto"
+    name_backlog: tuple[int, ...] = ()
 
 
 @dataclass
@@ -1488,6 +1489,16 @@ class HikSDK:
             raise HikSDKError("设置设备时间失败", int(dll.NET_DVR_GetLastError()))
 
     def refresh_channels(self, user_id: int, login: LoginResult) -> list[ChannelInfo]:
+        # Release the metadata lane between batches; never repeat ISAPI for each batch.
+        if login.name_backlog:
+            batch = set(login.name_backlog[:8])
+            result = [
+                replace(ch, name=self._resolve_channel_name(
+                    user_id, ch.channel_no, ch.display_index, {}, ch.name, read_picture_config=True
+                )) if ch.channel_no in batch else ch for ch in login.channels
+            ]
+            login.name_backlog = login.name_backlog[8:]
+            return result
         dll = self._require_dll()
         clock, returned = NET_DVR_TIME(), DWORD()
         if not dll.NET_DVR_GetDVRConfig(
@@ -1506,9 +1517,7 @@ class HikSDK:
         retry_names = bool(pending) and now >= login.name_refresh_due
         retry_picture_names = frozenset()
         if login.names_pending:
-            # Preserve the original full name lookup, off the first-frame path.
-            login.names_pending = False
-            retry_picture_names = frozenset(pending)
+            retry_picture_names = frozenset(pending[:8])
             login.name_refresh_due = now + 60
         elif retry_names:
             # Keep repeated per-channel reads bounded even on large recorders.
@@ -1516,11 +1525,20 @@ class HikSDK:
             retry_picture_names = frozenset((pending[offset:] + pending[:offset])[:4])
             login.name_refresh_offset = offset + len(retry_picture_names)
             login.name_refresh_due = now + 60
-        return self.enumerate_channels(
+        channels = self.enumerate_channels(
             user_id, login.analog_chan_num, login.analog_start_chan, login.ip_chan_num,
-            login.ip_start_chan, previous=login.channels, retry_names=retry_names,
+            login.ip_start_chan, previous=login.channels, retry_names=retry_names or login.names_pending,
             retry_picture_names=retry_picture_names,
         )
+        if login.names_pending:
+            login.names_pending = False
+            remaining = set(pending[8:])
+            login.name_backlog = tuple(
+                ch.channel_no for ch in channels if ch.channel_no in remaining and
+                (is_default_channel_name(ch.name, ch.display_index, ch.channel_no)
+                 or is_suspicious_channel_name(ch.name))
+            )
+        return channels
 
     def _on_preview_data(self, handle: int, data_type: int, _data, size: int, _user) -> None:
         if data_type == 2 and size:  # NET_DVR_STREAMDATA, including video-only payloads
@@ -1532,6 +1550,9 @@ class HikSDK:
     def preview_error(self, handle):
         state = self._monitor.streams.get(handle)
         return state.failure if state else 0
+
+    def on_first_data(self, handle, notify):
+        self._monitor.on_first_data(handle, notify)
 
     def preview_last_data(self, handle: int) -> float | None:
         return self._monitor.last_data(handle)
@@ -1770,6 +1791,7 @@ class HikSDK:
                 raise HikSDKError("实时抓图失败", err)
 
     supports_search_cancel = True
+    parallel_day_search = True  # Independent FindFile_V40 handles.
 
     def find_recordings(
         self,

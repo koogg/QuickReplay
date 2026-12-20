@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from itertools import count
-from threading import Event, Lock
+from threading import BoundedSemaphore, Event, Lock
 from time import monotonic
 
 from app.preview_budget import PreviewBudget
@@ -20,6 +20,9 @@ class DeviceSDK:
         self._backends = {"hikvision": hikvision, "dahua": dahua}
         self._handles = {}
         self._session_locks = {}
+        self._channels = {}
+        self._start_slots = {}
+        self._serial_search = set()
         self._keyed_sessions = set()
         self._streams = {}
         self._log = log
@@ -111,7 +114,9 @@ class DeviceSDK:
             handle = next(self._ids)
             self._handles[handle] = (backend, native)
             if session:
-                self._session_locks[handle] = tuple(Lock() for _ in range(self.STREAM_LANES + 4))
+                self._session_locks[handle] = tuple(Lock() for _ in range(5))
+                self._channels[handle] = {}
+                self._start_slots[handle] = BoundedSemaphore(self.STREAM_LANES)
             return handle
 
     def _target(self, handle):
@@ -156,11 +161,12 @@ class DeviceSDK:
     def logout(self, handle):
         with self._lock:
             locks = self._session_locks.pop(handle, None)
+            channels = tuple(self._channels.get(handle, {}).values())
         if locks is None:
             return
         # Reject new work before draining operations already inside the vendor SDK.
         with ExitStack() as stack:
-            for lock in locks:
+            for lock in (*locks, *channels):
                 stack.enter_context(lock)
             with self._lock:
                 streams = [stream for stream, (owner, _, _) in self._streams.items() if owner == handle]
@@ -181,6 +187,9 @@ class DeviceSDK:
                 with self._lock:
                     self._handles.pop(handle, None)
                     self._keyed_sessions.discard(handle)
+                    self._channels.pop(handle, None)
+                    self._start_slots.pop(handle, None)
+                    self._serial_search.discard(handle)
                     for stream in streams:
                         self._streams.pop(stream, None)
                         self._handles.pop(stream, None)
@@ -239,6 +248,9 @@ class DeviceSDK:
         with self._lock:
             self._handles.clear()
             self._session_locks.clear()
+            self._channels.clear()
+            self._start_slots.clear()
+            self._serial_search.clear()
             self._streams.clear()
         if errors:
             raise ExceptionGroup("SDK 清理失败", errors)
@@ -254,8 +266,14 @@ class DeviceSDK:
         software_only = kwargs.pop("software_only", False)
         # Pin native operations on a channel to the same lock, including stop and capture.
         channel = args[0] if args else kwargs.get("channel", kwargs.get("channel_no"))
-        lock = self._session_lock(handle, channel % self.STREAM_LANES)
-        with lock:
+        with self._lock:
+            if handle not in self._session_locks:
+                raise RuntimeError("设备会话已经关闭")
+            lock = self._channels[handle].setdefault(channel, Lock())
+            slots = self._start_slots[handle]
+        queued = monotonic()
+        with lock, slots:
+            entered = monotonic()
             with self._lock:
                 if handle not in self._session_locks:
                     raise RuntimeError("设备会话已经关闭")
@@ -269,6 +287,9 @@ class DeviceSDK:
                         self._decoder_pool.submit(self._configure_decoders)
                         self._decoder_running = True
                     self._decoder_tasks[stream] = 5
+            elapsed = monotonic() - entered
+            if self._log and (entered - queued > .1 or elapsed > .5):
+                self._log("INFO", f"{method} 通道 {channel} 等待 {(entered-queued)*1000:.0f} ms，SDK {elapsed*1000:.0f} ms")
             return stream
 
     def _stream_lock(self, handle):
@@ -345,6 +366,15 @@ class DeviceSDK:
         query = getattr(target[0], "preview_recovering", None) if target else None
         return query(target[1]) if query else 0.0
 
+    def on_first_data(self, handle, notify):
+        with self._lock:
+            target = self._handles.get(handle)
+        if target:
+            backend, native = target
+            register = getattr(backend, "on_first_data", None)
+            if callable(register):
+                register(native, notify)
+
     def preview_last_data(self, handle):
         with self._lock:
             target = self._handles.get(handle)
@@ -401,16 +431,82 @@ class DeviceSDK:
 
     supports_search_cancel = True
 
+    def day_capacity(self, handle):
+        with self._lock:
+            item = self._handles.get(handle)
+            return 2 if (item and handle not in self._serial_search and
+                         getattr(item[0], "parallel_day_search", False) is True) else 1
+
     def find_recordings(self, handle, *args, cancelled=None):
-        # Separate day and month searches without blocking live channels.
-        lane = -2 if args[1].date() == args[2].date() else -3
-        with self._session_lock(handle, lane):
+        day = args[1].date() == args[2].date()
+        primary = self._session_lock(handle, -2 if day else -3)
+        queued = monotonic()
+
+        def query():
             if cancelled and cancelled():
                 return []
-            backend, native = self._target(handle)
-            if getattr(backend, "supports_search_cancel", False):
-                return backend.find_recordings(native, *args, cancelled=cancelled)
-            return backend.find_recordings(native, *args)
+            with self._lock:
+                if handle not in self._session_locks:
+                    raise RuntimeError("设备会话已经关闭")
+                backend, native = self._handles[handle]
+            entered = monotonic()
+            try:
+                options = {"cancelled": cancelled} if getattr(backend, "supports_search_cancel", False) else {}
+                return backend.find_recordings(native, *args, **options)
+            finally:
+                if self._log:
+                    self._log("INFO", f"录像检索 通道 {args[0]} 锁等待 {(entered-queued)*1000:.0f} ms，"
+                                      f"SDK {(monotonic()-entered)*1000:.0f} ms")
+
+        if not day or self.day_capacity(handle) == 1:
+            with primary:
+                return query()
+
+        secondary = self._session_lock(handle, -5)
+        lane = primary if primary.acquire(blocking=False) else secondary
+        if lane is secondary:
+            secondary.acquire()
+        try:
+            if lane is primary or self.day_capacity(handle) == 2:
+                try:
+                    return query()
+                except Exception:
+                    if cancelled and cancelled():
+                        return []
+                    with self._lock:
+                        if handle not in self._session_locks:
+                            raise
+                        if lane is primary and not secondary.locked() and handle not in self._serial_search:
+                            raise
+                        self._serial_search.add(handle)
+                    if self._log:
+                        self._log("WARN", "并行日检索失败，本次设备会话回退至串行查询")
+        finally:
+            lane.release()
+        # Drain both searches in logout order before retrying. Never wait for
+        # secondary while holding primary, even if both calls failed together.
+        with secondary, primary:
+            return query()
+
+    def try_playback_status(self, handle, clock, grouped):
+        """Skip busy channels instead of queueing a poll ahead of user input."""
+        lock = self._stream_lock(handle)
+        if lock is None or not lock.acquire(blocking=False):
+            return None
+        try:
+            if self._stream_lock(handle) is not lock:
+                return None
+            progress = self._call("playback_progress", handle)
+            position = None
+            if clock and 0 <= progress < 100:
+                try:
+                    position = self._call("playback_osd_time", handle)
+                except Exception:
+                    if not grouped:
+                        raise
+            return progress, position
+        finally:
+            lock.release()
 
     def start_playback_by_time(self, handle, *args):
         return self._start_stream("start_playback_by_time", "stop_playback", handle, *args)

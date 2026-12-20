@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import sys
+from queue import Empty, Queue
+from threading import Lock, Thread
+from time import monotonic
 from datetime import datetime, timedelta
 from os import getpid
 from pathlib import Path
@@ -14,6 +17,9 @@ from app.hcnetsdk import HikSDK
 class RuntimeLogs(QObject):
     def __init__(self, data_dir: Path, parent=None, *, retention_days: int = DEFAULT_LOG_RETENTION_DAYS):
         super().__init__(parent)
+        self._writer = None
+        self._guard = Lock()
+        self._pending = Queue()
         self.app_dir = data_dir / "logs"
         self.sdk_root = data_dir / "sdk_logs"
         self.retention_days = self._clamp_retention(retention_days)
@@ -48,15 +54,56 @@ class RuntimeLogs(QObject):
         self._sdk_path = sdk.log_dir
         self.maintain()
         self._timer.start()
+        with self._guard:
+            if self._writer is None:
+                self._writer = Thread(target=self._drain, daemon=True, name="client-log")
+                self._writer.start()
 
     def write(self, level: str, message: str) -> None:
         now = datetime.now()
+        path = self.app_dir / f"client-{now:%Y-%m-%d}.log"
+        line = f"{now:%Y-%m-%d %H:%M:%S} [{level}] {message}\n"
+        with self._guard:
+            if self._writer is not None:
+                self._pending.put((path, line, level == "ERROR"))
+                return
+            self._append(path, [line])
+
+    def _append(self, path, lines):
         try:
             self.app_dir.mkdir(parents=True, exist_ok=True)
-            with (self.app_dir / f"client-{now:%Y-%m-%d}.log").open("a", encoding="utf-8") as log:
-                log.write(f"{now:%Y-%m-%d %H:%M:%S} [{level}] {message}" + chr(10))
+            with path.open("a", encoding="utf-8") as log:
+                log.writelines(lines)
         except OSError as exc:
             print(f"写入客户端日志失败：{exc}", file=sys.stderr)
+
+    def _drain(self):
+        while (row := self._pending.get()) is not None:
+            deadline = monotonic() + .2
+            batch = {}
+            for index in range(128):
+                path, line, urgent = row
+                batch.setdefault(path, []).append(line)
+                if urgent or index == 127:
+                    break
+                try:
+                    row = self._pending.get(timeout=max(0, deadline - monotonic()))
+                except Empty:
+                    break
+                if row is None:
+                    break
+            for path, lines in batch.items():
+                self._append(path, lines)
+            if row is None:
+                return
+
+    def close(self):
+        self._timer.stop()
+        with self._guard:
+            if self._writer is not None:
+                self._pending.put(None)
+                self._writer.join()
+                self._writer = None
 
     def maintain(self, now: datetime | None = None) -> None:
         now = now or datetime.now()

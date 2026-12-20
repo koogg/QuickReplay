@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from app.export_queue import ExportQueue
 
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -12,20 +12,25 @@ from app.ui.export_dialog import ExportDialog
 
 
 class ExportCenter(QDialog):
-    """One FIFO per login. Each batch retains its own bounded download/remux pools."""
+    """One shared download budget and publisher per login."""
 
     count_changed = Signal(int)
     saved = Signal(object)
+    exit_ready = Signal()
 
     def __init__(self, manager, parent):
         super().__init__(parent)
         self.setWindowTitle("下载任务")
         self.resize(820, 390)
         self.manager = manager
-        self._queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="export-queue")
+        self._queue = ExportQueue()
         self._tasks: dict[ExportDialog, QTreeWidgetItem] = {}
         self._closing = False
+        self.cancel_exit = QPushButton("已设置下载完成后退出 · 点击取消自动退出")
+        self.cancel_exit.hide()
+        self.cancel_exit.clicked.connect(self.cancel_exit.hide)
         layout = QVBoxLayout(self)
+        layout.addWidget(self.cancel_exit)
         self.list = QTreeWidget()
         self.list.setRootIsDecorated(False)
         self.list.setHeaderLabels(["录像通道", "录像时段", "进度", "状态"])
@@ -93,6 +98,9 @@ class ExportCenter(QDialog):
             elif job.device_id == device_id and job._running and session.user_id != job.user_id:
                 job.cancel_task()
 
+    def set_limit(self, count):
+        self._queue.set_limit(count)
+
     def submit(self, job, start, end, jobs, overwrite):
         if job not in self._tasks:
             self._tasks[job] = QTreeWidgetItem(self.list)
@@ -105,7 +113,7 @@ class ExportCenter(QDialog):
         item.setText(1, f"{start:%m-%d %H:%M:%S} – {end:%m-%d %H:%M:%S}")
         self.list.setCurrentItem(item)
         job._show_status("等待下载")
-        job.future = self._queue.submit(job._run, start, end, jobs, overwrite)
+        job.future = self._queue.submit(job, start, end, jobs, overwrite)
         self._update(job)
 
     def _update(self, job):
@@ -118,10 +126,25 @@ class ExportCenter(QDialog):
         self.count_changed.emit(sum(task._running for task in self._tasks))
         self._buttons()
 
+    def request_exit(self):
+        if self.has_active_tasks():
+            self.cancel_exit.show()
+        else:
+            self.showNormal()
+
     def _completed(self, job):
         if not self._closing and job.output_path:
             self.saved.emit(job.output_path)
         self._update(job)
+        if self._closing or self.cancel_exit.isHidden():
+            return
+        if not job.completed_ok:
+            self.cancel_exit.hide()
+            self.showNormal()
+            self.raise_()
+        elif not self.has_active_tasks():
+            self.cancel_exit.hide()
+            self.exit_ready.emit()
 
     def has_active_tasks(self) -> bool:
         return any(task._running for task in self._tasks)
@@ -131,5 +154,5 @@ class ExportCenter(QDialog):
         for job in self._tasks:
             job.cancel_task()
             job.hide()
-        self._queue.shutdown(wait=True, cancel_futures=True)
+        self._queue.shutdown()
         self.hide()

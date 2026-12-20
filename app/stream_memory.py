@@ -46,6 +46,22 @@ class StreamMemory:
                 if log:
                     log("WARN", "码流缓存无法读取，将重新检测")
 
+        self._reindex()
+
+    def _reindex(self):
+        self._hints = {}
+        for key, (mode, stamp) in self.entries.items():
+            if mode in ("sub", "missing"):
+                self._hints.setdefault(key.rpartition(":")[0], {})[key] = mode, stamp
+
+    def _drop_hint(self, key):
+        device = key.rpartition(":")[0]
+        hints = self._hints.get(device)
+        if hints:
+            hints.pop(key, None)
+            if not hints:
+                del self._hints[device]
+
     def configure(self, cfg, *, edited=False):
         devices = {d.id: sha256(repr((d.id, d.endpoint, d.username)).encode()).hexdigest()
                    for d in cfg.devices}
@@ -58,6 +74,7 @@ class StreamMemory:
         self.endpoints = {d.id: (d.endpoint, d.username) for d in cfg.devices}
         if edited and removed:
             self.entries = {k: v for k, v in self.entries.items() if k.partition(":")[0] not in removed}
+            self._reindex()
             self._changed()
         if self.enabled and not cfg.remember_streams:
             self.clear()
@@ -79,11 +96,11 @@ class StreamMemory:
         if direct is not None or not self.enabled or not infer:
             return direct == 0
         # Only hard rejections from distinct channels justify a short recorder hint.
-        prefix = self._key(device, "")
+        identity = self.devices.get(device, device)
         now = time()
         count = 0
-        for key, (mode, stamp) in self.entries.items():
-            if not key.startswith(prefix) or not 0 <= now - stamp < self.MONTH:
+        for mode, stamp in self._hints.get(identity, {}).values():
+            if not 0 <= now - stamp < self.MONTH:
                 continue
             if mode == "sub":
                 return False
@@ -94,10 +111,12 @@ class StreamMemory:
     def forget_device(self, device):
         prefix = self.devices.get(device, device) + ":"
         self.entries = {k: v for k, v in self.entries.items() if not k.startswith(prefix)}
+        self._hints.pop(prefix[:-1], None)
         self._changed()
 
     def clear(self):
         self.entries.clear()
+        self._hints.clear()
         self._changed()
 
     def _key(self, device, channel):
@@ -136,8 +155,13 @@ class StreamMemory:
             mode = {"trial": "main", "main": "confirmed"}.get(old, "trial")
         self.entries.pop(key, None)
         self.entries[key] = (mode, now)
+        self._drop_hint(key)
+        if mode in ("sub", "missing"):
+            self._hints.setdefault(self.devices.get(device, device), {})[key] = (mode, now)
         if len(self.entries) > self.LIMIT:
-            del self.entries[next(iter(self.entries))]
+            victim = next(iter(self.entries))
+            self._drop_hint(victim)
+            del self.entries[victim]
         self._changed()
 
     def _changed(self):

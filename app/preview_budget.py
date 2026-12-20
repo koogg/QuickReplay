@@ -8,8 +8,12 @@ class PreviewBudget:
         self.opening = WeakValueDictionary()
         self.cooldown = {}
         self.slow = {}
+        self.quick = {}
 
     def counts(self, now):
+        for device, (_, expires) in list(self.quick.items()):
+            if now >= expires or device in self.slow:
+                del self.quick[device]
         for mapping in (self.cooldown, self.slow):
             for device, until in list(mapping.items()):
                 if now >= until:
@@ -22,10 +26,20 @@ class PreviewBudget:
     def release(self, request):
         self.opening.pop(id(request), None)
 
-    def limit(self, device, normal):
+    def observe(self, device, elapsed, now):
+        if not 0 <= elapsed < 0.8 or device in self.slow:
+            self.quick.pop(device, None)
+            return
+        count, expiry = self.quick.get(device, (0, 0))
+        self.quick[device] = (min(8, count + 1) if expiry > now else 1, now + 60)
+
+    def limit(self, device, normal, ceiling=None):
         if device in self.cooldown:
             return 0
-        return min(normal, 2) if device in self.slow else normal
+        if device in self.slow:
+            return min(normal, 2)
+        count, _ = self.quick.get(device, (0, 0))
+        return min(ceiling or normal, normal + 2 * (count // 4))
 
     def overflow(self, device, now):
         self.slow[device] = now + 90

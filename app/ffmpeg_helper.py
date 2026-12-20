@@ -39,39 +39,35 @@ def find_ffmpeg_executable() -> str | None:
     return None
 
 
-def remux_to_mp4(
-    input_path: Path,
-    output_path: Path,
-    ffmpeg_exe: str | None = None,
-    log_cb: Callable[[str], None] | None = None,
-    *,
-    cancelled: Callable[[], bool] | None = None,
-    parts: tuple[Path, ...] = (),
-    verify_frame: bool = False,
-) -> tuple[bool, str]:
-    """Copy video and retain every audio track in a compatible MP4."""
-    exe = ffmpeg_exe or find_ffmpeg_executable()
-    if not exe:
-        return False, "未找到 FFmpeg，无法确认音轨"
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = output_path.with_name(f".remux_{output_path.stem}.mp4")
+def _tools(exe, cancelled):
     base = [exe, "-y", "-nostdin", "-hide_banner"]
-    manifest = tmp_out.with_suffix(".ffconcat")
 
-    def run(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+    def run(args: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
         cmd = [*base, *args]
         options = dict(text=True, encoding="utf-8", errors="replace",
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if cancelled is None:
+        if cancelled is None and timeout is not None:
             return subprocess.run(cmd, capture_output=True, timeout=timeout, **options)
-        deadline = time.monotonic() + timeout
+        # Probes have a fixed deadline. Remux may run for hours on slow storage.
+        output = Path(args[-1]) if timeout is None else None
+        last_size = 0
+        deadline = time.monotonic() + (timeout or 600)
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
             while True:
-                if cancelled() or time.monotonic() >= deadline:
+                now = time.monotonic()
+                if output is not None:
+                    try:
+                        size = output.stat().st_size
+                    except OSError:
+                        size = 0
+                    if size > last_size:
+                        last_size = size
+                        deadline = now + 600
+                stopped = cancelled is not None and cancelled()
+                if stopped or now >= deadline:
                     process.kill()
                     process.communicate()
-                    return subprocess.CompletedProcess(cmd, process.returncode, "", "已取消导出" if cancelled() else "封装超时")
+                    return subprocess.CompletedProcess(cmd, process.returncode, "", "已取消导出" if stopped else "封装超时")
                 try:
                     stdout, stderr = process.communicate(timeout=0.25)
                     return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
@@ -91,6 +87,43 @@ def remux_to_mp4(
         duration = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", report)
         seconds = (int(duration[1])*3600 + int(duration[2])*60 + float(duration[3])) if duration else None
         return signature, audio, seconds
+
+    return run, inspect
+
+
+def probe_segment(path, exe, cancelled):
+    stat = path.stat()
+    return (stat.st_size, stat.st_mtime_ns), _tools(exe, cancelled)[1](path)
+
+
+def remux_to_mp4(
+    input_path: Path,
+    output_path: Path,
+    ffmpeg_exe: str | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+    parts: tuple[Path, ...] = (),
+    verify_frame: bool = False,
+    probes: dict | None = None,
+) -> tuple[bool, str]:
+    """Copy video and retain every audio track in a compatible MP4."""
+    exe = ffmpeg_exe or find_ffmpeg_executable()
+    if not exe:
+        return False, "未找到 FFmpeg，无法确认音轨"
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = output_path.with_name(f".remux_{output_path.stem}.mp4")
+    manifest = tmp_out.with_suffix(".ffconcat")
+    run, inspect_file = _tools(exe, cancelled)
+
+    def inspect(path):
+        if probes and path in probes:
+            stat = path.stat()
+            identity, result = probes[path]
+            if identity == (stat.st_size, stat.st_mtime_ns) and result[0] and result[2]:
+                return result
+        return inspect_file(path)
 
     try:
         if cancelled and cancelled():
@@ -126,7 +159,7 @@ def remux_to_mp4(
         args = ["-loglevel", "error", *source, "-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"]
         result = run([*args, *codec, str(tmp_out)])
         copied = "copy" in codec
-        if result.returncode and copied and not (cancelled and cancelled()):
+        if result.returncode and result.stderr != "封装超时" and copied and not (cancelled and cancelled()):
             tmp_out.unlink(missing_ok=True)
             result = run([*args, "-c:a", "aac", str(tmp_out)])
             copied = False
