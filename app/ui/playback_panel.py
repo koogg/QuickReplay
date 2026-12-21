@@ -33,10 +33,12 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTimeEdit,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
+from app.audio_probe import AudioPresence
 from app.config import DeviceConfig
 from app.device_manager import DeviceManager
 from app.hcnetsdk import (
@@ -480,6 +482,11 @@ class PlaybackPanel(QWidget):
         self._wanted_audio = None
         self._listening = None  # Only the serialized playback executor changes this.
         self._audio_revision = 0
+        self._audio_check = None
+        self._audio_timer = QTimer(self)
+        self._audio_timer.setSingleShot(True)
+        self._audio_timer.setInterval(3000)
+        self._audio_timer.timeout.connect(self._finish_audio_check)
         self._audio_pending = False
         self._audio_dialog = None
 
@@ -744,6 +751,7 @@ class PlaybackPanel(QWidget):
         if self._closing:
             return
         self._closing = True
+        self._cancel_audio_check()
         if self._audio_dialog is not None:
             self._audio_dialog.shutdown()
         self._active = False
@@ -783,6 +791,44 @@ class PlaybackPanel(QWidget):
         self._wanted_audio = handle
         self._sync_audio()
 
+    def _sound_hint(self, message):
+        button = self.sound_btn
+        button.setToolTip(message)
+        QToolTip.showText(button.mapToGlobal(button.rect().bottomLeft()), message, button, button.rect(), 5000)
+        self.log_emitted.emit("WARN", message)
+
+    def _start_audio_check(self, handle):
+        if self._audio_check or not callable(getattr(self.sdk, "begin_audio_probe", None)):
+            return
+        check = self._audio_check = (handle, AudioPresence())
+
+        def attached(_, error):
+            if self._audio_check is not check:
+                return
+            if error:
+                self._audio_check = None
+                self.log_emitted.emit("INFO", f"回放声音检测不可用，保留监听：{error}")
+            else:
+                self._audio_timer.start()
+
+        self._submit_playback(lambda: self.sdk.begin_audio_probe(*check), attached)
+
+    def _cancel_audio_check(self):
+        self._audio_timer.stop()
+        check, self._audio_check = self._audio_check, None
+        if check:
+            self._submit_playback(lambda: self.sdk.end_audio_probe(*check),
+                                  lambda _, err: self.log_emitted.emit("WARN", f"结束回放声音检测失败：{err}") if err else None)
+
+    def _finish_audio_check(self):
+        if not self._audio_check:
+            return
+        handle, probe = self._audio_check
+        self._cancel_audio_check()
+        if (not probe.received and handle == self._wanted_audio == self._listening
+                and handle in self._audio_channels() and self._active and not self._closing):
+            self._sound_hint("当前录像暂未检测到音频数据，请检查录像音频配置。视频回放不受影响。")
+
     def _sync_audio(self):
         channels = self._audio_channels()
         if self._wanted_audio not in channels:
@@ -795,6 +841,8 @@ class PlaybackPanel(QWidget):
         blocked = (self._closing or self._is_paused or self._speed != 1 or self._seek_pending is not None
                    or self._control_pending is not None)
         target = None if blocked else self._wanted_audio
+        if self._audio_check and self._audio_check[0] != target:
+            self._cancel_audio_check()
         if blocked and active:
             self.sound_btn.setText("取消监听")
             self.sound_btn.setToolTip("正常速度播放后恢复监听")
@@ -829,7 +877,9 @@ class PlaybackPanel(QWidget):
                 self.sound_btn.setText("关闭声音" if self._listening is not None else "开启声音")
                 self.sound_btn.setIcon(icon("sound" if self._listening is not None else "audio-muted"))
                 self.osd_label.setText(f"回放声音切换失败：{error}")
-                self.log_emitted.emit("WARN", self.osd_label.text())
+                self._sound_hint(self.osd_label.text())
+            elif target is not None and self._listening == target:
+                self._start_audio_check(target)
         self._submit_playback(apply, finished)
 
     def _submit_playback(self, action, completed=None, *, opening=None, surface=None) -> None:

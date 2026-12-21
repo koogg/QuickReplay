@@ -67,6 +67,45 @@ class AudioTests(unittest.TestCase):
             sdk.begin_audio_probe(handle, probe)
         sdk.logout(user)
 
+    def test_playback_missing_audio_warns_but_silent_packets_and_unsupported_do_not(self):
+        sdk = SimulatedSDK()
+        sdk.set_playback_sound = Mock()
+        sdk.begin_audio_probe = Mock()
+        sdk.end_audio_probe = Mock()
+        dev = DeviceConfig(name="测试")
+        with tempfile.TemporaryDirectory() as tmp:
+            win = MainWindow(sdk, ConfigStore(Path(tmp)), AppConfig(devices=[dev], auto_connect_on_start=False))
+            try:
+                win.show()
+                win._on_connect_all()
+                self.wait(lambda: win.device_manager.get_session(dev.id).status == "online")
+                win._switch_tab(1, camera=(dev.id, 35))
+                panel = win.playback_panel
+                self.wait(lambda: bool(panel._audio_channels()))
+                handle = panel._play_handle
+                panel._audio_timer.setInterval(120)
+                panel.sound_btn.click()
+                self.wait(lambda: "暂未检测到音频" in panel.sound_btn.toolTip())
+                self.assertEqual(panel._listening, handle)
+                self.wait(lambda: sdk.end_audio_probe.call_count == 1)
+                panel.sound_btn.click()
+                self.wait(lambda: panel._listening is None)
+                panel._sound_hint = Mock()
+                silent = (c.c_short * 4)()
+                sdk.begin_audio_probe.side_effect = lambda h, probe: probe.push(silent, 8, 0)
+                panel.sound_btn.click()
+                self.wait(lambda: sdk.end_audio_probe.call_count == 2)
+                panel._sound_hint.assert_not_called()
+                panel.sound_btn.click()
+                self.wait(lambda: panel._listening is None)
+                sdk.begin_audio_probe.side_effect = RuntimeError("unsupported")
+                panel.sound_btn.click()
+                self.wait(lambda: sdk.begin_audio_probe.call_count == 3 and panel._audio_check is None)
+                self.assertEqual(panel._listening, handle)
+                panel._sound_hint.assert_not_called()
+            finally:
+                win.close()
+
     def test_playback_listening_is_single_and_follows_controls(self):
         sdk = SimulatedSDK()
         sdk.set_playback_sound = Mock()
@@ -110,10 +149,11 @@ class AudioTests(unittest.TestCase):
                 panel.audio_options.click()
                 self.assertFalse(any("检测" in b.text() for b in dialog.findChildren(QPushButton)))
                 dialog.reject()
-                sdk.begin_audio_probe.assert_not_called()
-                sdk.end_audio_probe.assert_not_called()
+                self.wait(panel._audio_timer.isActive)
                 panel.stop_playback()
                 self.wait(lambda: panel._listening is None)
+                self.assertFalse(panel._audio_timer.isActive())
+                self.assertEqual(sdk.begin_audio_probe.call_args_list, sdk.end_audio_probe.call_args_list)
                 sdk.set_playback_sound.assert_called_with(second, False)
             finally:
                 win.close()

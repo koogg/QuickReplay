@@ -2842,11 +2842,40 @@ class TestSurveillanceClient(unittest.TestCase):
         sdk._dll = Mock()
         sdk.video_log = Mock()
         sdk._dll.CLIENT_QueryDevInfo.return_value = False
-        sdk._dll.CLIENT_GetLastError.side_effect = [23, 23, 25]
+        sdk._dll.CLIENT_GetLastError.side_effect = [23, 23, 23, 23, 25, 25]
         for _ in range(3):
             self.assertEqual(sdk._channel_states(11, 2), {})
         self.assertEqual(sdk.video_log.call_count, 2)
         self.assertIn("25", sdk.video_log.call_args.args[1])
+
+    def test_dahua_partial_state_retries_only_unresolved_channels(self):
+        sdk = DahuaSDK()
+        sdk._dll = Mock()
+        sdk.video_log = Mock()
+        requests = []
+        def query(handle, kind, query_ptr, result_ptr, unused, timeout):
+            query, result = query_ptr._obj, result_ptr._obj
+            requests.append((query.all, query.channels[:query.count]))
+            rows = [(0, 2), (1, 0), (3, 3)] if query.all else [(0, 3), (1, 2), (2, 5)]
+            result.count = 4
+            for item, (number, state) in zip(result.items[:len(rows)], rows):
+                item.channel, item.state = number, state
+            return True
+        sdk._dll.CLIENT_QueryDevInfo.side_effect = query
+        self.assertEqual(sdk._channel_states(17, 4), {0: 2, 1: 2, 2: 5, 3: 3})
+        self.assertEqual(requests, [(True, []), (False, [1, 2])])
+        sdk.video_log.assert_not_called()
+
+    def test_dahua_unknown_and_connecting_are_not_confirmed(self):
+        sdk = DahuaSDK()
+        sdk._dll = Mock()
+        sdk._channel_states = Mock(return_value=dict(enumerate(range(6))))
+        sdk._channel_names = Mock(return_value={})
+        login = LoginResult(17, "recorder", 0, 0, 6, 0, [])
+        channels = sdk.refresh_channels(17, login)
+        self.assertEqual([(ch.channel_no, ch.online, ch.status_known) for ch in channels],
+                         [(0, True, False), (1, True, False), (2, True, True),
+                          (3, False, True), (5, False, True)])
 
     def test_stream_probe_is_async_and_retired_session_is_ignored(self):
         backend = SimulatedSDK()

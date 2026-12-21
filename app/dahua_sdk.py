@@ -233,8 +233,8 @@ class DahuaSDK:
             states = self._channel_states(handle, count)
             channels = [
                 ChannelInfo(
-                    n, f"通道{n + 1}", states.get(n, 2) in (0, 2),
-                    display_index=n + 1, status_known=n in states,
+                    n, f"通道{n + 1}", states.get(n) not in (3, 5),
+                    display_index=n + 1, status_known=states.get(n) in (2, 3, 5),
                 )
                 for n in range(count) if states.get(n) != 4
             ]
@@ -303,25 +303,47 @@ class DahuaSDK:
             and not is_default_channel_name(item["Name"], n + 1)
         }
 
+    def _read_states(self, handle, count, requested=None):
+        items = (_CameraState * count)()
+        for item in items:
+            item.channel = -1  # Unwritten rows must not overwrite channel zero.
+        query = _CameraStateIn(c.sizeof(_CameraStateIn), requested is None, 0)
+        if requested is not None:
+            query.count = len(requested)
+            query.channels[:query.count] = requested
+        result = _CameraStateOut(c.sizeof(_CameraStateOut), 0, count, items)
+        timeout = 2000 if requested is None else 1000
+        if not self._dll.CLIENT_QueryDevInfo(handle, 0x0E, c.byref(query), c.byref(result), None, timeout):
+            return {}, f"SDK 错误 {self._dll.CLIENT_GetLastError()}"
+        states = {}
+        for item in items[:max(0, min(count, result.count))]:
+            if 0 <= item.channel < count and 0 <= item.state <= 5:
+                if item.state >= 2 or item.channel not in states:
+                    states[item.channel] = item.state
+        return states, f"返回 {result.count} 项"
+
     def _channel_states(self, handle: int, count: int) -> dict[int, int]:
         if not count:
             return {}
-        items = (_CameraState * count)()
-        query = _CameraStateIn(c.sizeof(_CameraStateIn), 1, 0)
-        result = _CameraStateOut(c.sizeof(_CameraStateOut), 0, count, items)
-        if self._dll.CLIENT_QueryDevInfo(handle, 0x0E, c.byref(query), c.byref(result), None, 2000):
-            states = {item.channel: item.state for item in items[:max(0, min(count, result.count))]
-                      if 0 <= item.channel < count}
-            if states:
-                self._state_errors.pop(handle, None)
-                return states
-            reason = "未返回有效通道"
-        else:
-            reason = f"SDK 错误 {self._dll.CLIENT_GetLastError()}"
+        states, reason = self._read_states(handle, count)
+        # Some recorders omit channels in all-channel mode. Retry in one bounded
+        # request and never replace a definitive result with a partial reply.
+        missing = [n for n in range(count) if states.get(n, 0) < 2]
+        if missing:
+            extra, detail = self._read_states(handle, count, missing)
+            for n in missing:
+                if n in extra:
+                    states[n] = extra[n]
+            reason += f"，按编号补查 {len(missing)} 路，{detail}"
+        unresolved = [n + 1 for n in missing if states.get(n, 0) < 2]
+        if not unresolved:
+            self._state_errors.pop(handle, None)
+            return states
+        reason += f"，仍有 {len(unresolved)}/{count} 路待确认，通道 {unresolved[:12]}"
         if self.video_log and self._state_errors.get(handle) != reason:
             self._state_errors[handle] = reason
-            self.video_log("WARN", f"大华会话 {handle} 查询通道状态失败，{reason}")
-        return {}
+            self.video_log("WARN", f"大华会话 {handle} 通道状态不完整，{reason}")
+        return states
 
     def logout(self, handle: int) -> None:
         if self._dll is not None:
@@ -370,8 +392,8 @@ class DahuaSDK:
         return [
             ChannelInfo(
                 n, names.get(n, f"通道{n + 1}") if n in missing_names else known[n].name,
-                states[n] in (0, 2) if n in states else known[n].online, display_index=n + 1,
-                status_known=n in states or known[n].status_known,
+                states[n] not in (3, 5) if n in states else known[n].online, display_index=n + 1,
+                status_known=states[n] in (2, 3, 5) if n in states else known[n].status_known,
             )
             for n in channels
         ]

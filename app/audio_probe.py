@@ -31,6 +31,17 @@ class AudioReport:
                 f"{rate}采样率和声道数待核对。")
 
 
+class AudioPresence:
+    """Count silent frames as audio. Never copy or retain the samples."""
+    def __init__(self):
+        self.token = next(_ids)
+        self.received = False
+
+    def push(self, data, size, stamp):
+        if data and size > 0:
+            self.received = True
+
+
 class PcmProbe:
     def __init__(self):
         self.token = next(_ids)
