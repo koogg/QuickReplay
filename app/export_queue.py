@@ -8,6 +8,51 @@ from time import perf_counter
 
 
 @dataclass
+class _DeviceRate:
+    """Compare aggregate transfer rates only while the active set is stable."""
+    solo: float = 0
+    sampled: float = 0
+    since: float = 0
+    size: int = 0
+    weak: int = 0
+    serial_until: float = 0
+
+    def reset(self, now):
+        self.since = now
+        self.size = self.weak = 0
+
+    def observe(self, active, delta, now):
+        self.size += delta
+        elapsed = now - self.since
+        if elapsed < 10:
+            return False
+        rate = self.size / elapsed
+        self.since, self.size = now, 0
+        if active == 1 and rate:
+            self.solo = rate if now - self.sampled > 600 or not self.solo else (self.solo + rate) / 2
+            self.sampled = now
+        # A dual transfer should improve aggregate throughput. Avoid penalizing
+        # lock-only SDK files, an isolated short dip or a stale baseline.
+        if active == 2 and now - self.sampled <= 600 and 0 < rate < self.solo * 1.05:
+            self.weak += 1
+        else:
+            self.weak = 0
+        if self.weak >= 2 and self.serial_until <= now:
+            self.serial_until = now + 120
+            self.weak = 0
+            return True
+        return False
+
+
+@dataclass
+class DownloadProgress:
+    device: object
+    delta: int
+    log: object
+    label: str
+
+
+@dataclass
 class _Batch:
     dialog: object
     start: object
@@ -34,6 +79,7 @@ class ExportQueue:
 
     def submit(self, dialog, start, end, jobs, overwrite):
         batch = _Batch(dialog, start, end, jobs, overwrite)
+        dialog.download_events = self.events
         self.events.put(batch)
         return batch.future
 
@@ -48,6 +94,7 @@ class ExportQueue:
     def _dispatch(self):
         waiting = []
         busy = Counter()
+        rates = {}
         turns = 0
         last_device = {}
         inflight = {}
@@ -62,7 +109,18 @@ class ExportQueue:
                     closing = True
                 elif isinstance(event, int):
                     limit = event
+                elif isinstance(event, DownloadProgress):
+                    rate = rates.get(event.device)
+                    if rate and rate.observe(busy[event.device], event.delta, perf_counter()):
+                        event.log.emit("INFO", f"{event.label} 双路总速度未明显提升，同设备后续下载暂用单路 120 秒")
                 elif isinstance(event, _Batch):
+                    if getattr(event.dialog, "publish_only", False) is True:
+                        if event.future.set_running_or_notify_cancel():
+                            ch, path = next(iter(event.jobs.items()))
+                            task = publisher.submit(event.dialog._publish, ch, None, path, False)
+                            inflight[task] = event, ch, False
+                            task.add_done_callback(self.events.put)
+                        continue
                     if limit is None:
                         limit = min(2, max(1, event.dialog.download_workers))
                     waiting.extend((event, ch) for ch in event.jobs)
@@ -72,6 +130,7 @@ class ExportQueue:
                     active -= int(downloading)
                     if downloading:
                         busy[batch.device(ch)] -= 1
+                        rates[batch.device(ch)].reset(perf_counter())
                     try:
                         result = event.result()
                         if downloading and result is not None:
@@ -83,6 +142,9 @@ class ExportQueue:
                         else:
                             path, message = result or (None, "已取消导出")
                     except Exception as exc:
+                        if downloading and isinstance(exc.__cause__ or exc, TimeoutError):
+                            rates[batch.device(ch)].serial_until = perf_counter() + 120
+                            job.log_emitted.emit("WARN", f"{job.channels[ch]} 超时，同设备后续下载暂用单路 120 秒")
                         path, message = None, f"导出失败：{exc}"
                     if message is not None:
                         batch.results.append((ch, path, message))
@@ -96,21 +158,29 @@ class ExportQueue:
                     def priority(index):
                         batch, channel = waiting[index]
                         device = batch.device(channel)
-                        return batch.turn, busy[device], last_device.get(device, 0)
+                        return busy[device], batch.turn, last_device.get(device, 0)
 
-                    batch, ch = waiting.pop(min(range(len(waiting)), key=priority))
+                    index = min(range(len(waiting)), key=priority)
+                    batch, ch = waiting[index]
+                    device = batch.device(ch)
+                    # With a global maximum of two, a blocked recorder is the
+                    # only busy one here. Any idle recorder sorts before it.
+                    if busy[device] and rates[device].serial_until > perf_counter():
+                        break
+                    waiting.pop(index)
                     if batch.future.cancelled():
                         continue
                     if not batch.future.running() and not batch.future.set_running_or_notify_cancel():
                         continue
                     turns += 1
                     batch.turn = turns
-                    device = batch.device(ch)
                     last_device[device] = turns
                     busy[device] += 1
+                    rates.setdefault(device, _DeviceRate()).reset(perf_counter())
                     job = batch.dialog
                     delay = perf_counter() - batch.submitted
-                    job.log_emitted.emit("INFO", f"{job.channels[ch]} 下载排队 {delay:.2f} 秒")
+                    job.log_emitted.emit("INFO", f"{job.channels[ch]} 下载排队 {delay:.2f} 秒，"
+                                         f"同设备 {busy[device]} 路，总计 {active+1}/{limit} 路")
                     task = downloads.submit(job._stage_download, ch, batch.start, batch.end, batch.jobs[ch])
                     active += 1
                     inflight[task] = batch, ch, True

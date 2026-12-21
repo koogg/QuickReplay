@@ -1,14 +1,94 @@
 from __future__ import annotations
 
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from time import perf_counter
+from uuid import uuid4
+
 from app.export_queue import ExportQueue
+from app.ffmpeg_helper import remux_to_mp4
 
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QHeaderView, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout,
 )
 
 from app.ui.export_dialog import ExportDialog
+
+
+class RecoveryDialog(ExportDialog):
+    """A local publication job. Never pass the archive to download staging cleanup."""
+
+    publish_only = True
+
+    def __init__(self, folder, center):
+        self.archive = folder
+        stem = re.sub(r"\.[a-f0-9]{8}$", "", folder.stem, flags=re.I)
+        match = re.search(r"(\d{8}_\d{6})-(\d{8}_\d{6})(?:_\d+)?$", stem)
+        self.expected = None
+        start = datetime.now()
+        end = start + timedelta(seconds=1)
+        if match:
+            start, end = (datetime.strptime(s, "%Y%m%d_%H%M%S") for s in match.groups())
+            self.expected = (end - start).total_seconds()
+        self.interval = start, end
+        super().__init__(None, -1, 0, "重新封装 · " + stem, start, end, folder.parent, center)
+        self.center = center
+        self.setWindowTitle("重新封装录像分片")
+        self.target = folder.parent / (stem + "_恢复.mp4")
+        self.path_edit.setText(str(self.target))
+        self.path_edit.setReadOnly(True)
+        self.browse_button.hide()
+        self.export_button.setText("重新封装")
+        self.selection_info.setText(folder.name)
+        self.split.hide()
+        for editor in (self.start_edit, self.end_edit):
+            editor.hide()
+            for label in self.findChildren(QLabel):
+                if label.buddy() is editor:
+                    label.hide()
+
+    def _start_export(self):
+        if self._running:
+            return
+        self._cancel.clear()
+        self._percent = {0: 0}
+        self._set_running(True)
+        self.progress.show()
+        self.progress.setValue(0)
+        self.center.submit(self, *self.interval, {0: self.target}, False)
+
+    def _publish(self, channel, raw, path, overwrite):
+        started = perf_counter()
+        parts = self._extra_parts(self.archive)
+        temp = path.with_name(f".recovery-{uuid4().hex}.mp4")
+
+        def log(message):
+            self.log_emitted.emit("INFO", f"{self.archive.name} {message}")
+            self._progress.emit(0, 50, message)
+
+        try:
+            ok, detail = remux_to_mp4(self.archive / "recording.mp4", temp, parts=parts,
+                                      cancelled=self._cancel.is_set, log_cb=log,
+                                      verify_frame=True, expected_seconds=self.expected)
+            if self._cancel.is_set():
+                return None, "已取消导出"
+            if not ok:
+                return None, detail
+            index = 1
+            while not self._cancel.is_set():
+                candidate = path if index == 1 else path.with_stem(f"{path.stem}_{index}")
+                try:
+                    temp.rename(candidate)
+                    return candidate, f"{detail}，耗时 {perf_counter()-started:.1f} 秒，原分片已保留"
+                except FileExistsError:
+                    index += 1
+            return None, "已取消导出"
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 class ExportCenter(QDialog):
@@ -17,12 +97,14 @@ class ExportCenter(QDialog):
     count_changed = Signal(int)
     saved = Signal(object)
     exit_ready = Signal()
+    log_emitted = Signal(str, str)
 
     def __init__(self, manager, parent):
         super().__init__(parent)
         self.setWindowTitle("下载任务")
         self.resize(820, 390)
         self.manager = manager
+        self.export_directory = Path.cwd
         self._queue = ExportQueue()
         self._tasks: dict[ExportDialog, QTreeWidgetItem] = {}
         self._closing = False
@@ -42,7 +124,8 @@ class ExportCenter(QDialog):
         self.details = QPushButton("详情 / 重试")
         self.cancel = QPushButton("取消任务")
         self.folder = QPushButton("打开目录")
-        for button, action in ((self.details, self._details), (self.cancel, self._cancel),
+        for button, action in ((QPushButton("重新封装分片…"), self._recover),
+                               (self.details, self._details), (self.cancel, self._cancel),
                                (self.folder, self._folder), (QPushButton("清除已结束"), self._clear),
                                (QPushButton("关闭"), self.hide)):
             button.clicked.connect(action)
@@ -52,6 +135,22 @@ class ExportCenter(QDialog):
         self.list.itemDoubleClicked.connect(self._details)
         self.manager.device_updated.connect(self._device_changed)
         self._buttons()
+
+    def _recover(self):
+        selected = QFileDialog.getExistingDirectory(self, "选择保留的 .parts 目录", str(self.export_directory()))
+        if not selected:
+            return
+        folder = Path(selected)
+        if folder.suffix.lower() != ".parts" or not (folder / "recording.mp4").is_file():
+            QMessageBox.warning(self, "无法重新封装", "请选择包含 recording.mp4 的 .parts 目录。")
+            return
+        try:
+            job = RecoveryDialog(folder, self)
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法重新封装", str(exc))
+            return
+        job.log_emitted.connect(self.log_emitted)
+        job._start_export()
 
     def _current(self):
         item = self.list.currentItem()
@@ -110,9 +209,10 @@ class ExportCenter(QDialog):
         title = job.channels[next(iter(jobs))]
         item.setText(0, title if len(jobs) == 1 else f"{title} 等 {len(jobs)} 路")
         item.setToolTip(0, "\n".join(job.channels[ch] for ch in jobs))
-        item.setText(1, f"{start:%m-%d %H:%M:%S} – {end:%m-%d %H:%M:%S}")
+        local = isinstance(job, RecoveryDialog)
+        item.setText(1, "本地分片" if local else f"{start:%m-%d %H:%M:%S} – {end:%m-%d %H:%M:%S}")
         self.list.setCurrentItem(item)
-        job._show_status("等待下载")
+        job._show_status("等待重新封装" if local else "等待下载")
         job.future = self._queue.submit(job, start, end, jobs, overwrite)
         self._update(job)
 

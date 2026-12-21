@@ -356,6 +356,7 @@ class VideoGridWidget(QWidget):
     _sound_config_checked = Signal(int, int, object)
     _preview_finished = Signal(int, object, object)
     _payload = Signal(int, object)
+    _first_frame = Signal(int, object)
     playback_jump_requested = Signal(str, int)  # device_id, channel_no
     ptz_requested = Signal(str, int)
     zoom3d_requested = Signal(str, int, int, int, int, int, int)  # device_id, user_id, channel, x1,y1,x2,y2
@@ -417,6 +418,7 @@ class VideoGridWidget(QWidget):
         self._low_load = True
         self._hide_motion_grid = True
         self._pending = deque()
+        self._last_page_turn = -1.0
         self._retries: dict[int, _PreviewRetry] = {}
         self._manual_stops: set[tuple[str, int]] = set()
         self._preview_active = True
@@ -432,6 +434,7 @@ class VideoGridWidget(QWidget):
         ]
         self._preview_requests: dict[int, _PreviewStart] = {}
         self._payload.connect(self._first_payload, Qt.ConnectionType.QueuedConnection)
+        self._first_frame.connect(self._accept_first_frame, Qt.ConnectionType.QueuedConnection)
         self._preview_finished.connect(self._on_preview_finished, Qt.ConnectionType.QueuedConnection)
         self._preview_timer = QTimer(self)
         self._preview_timer.setInterval(1)
@@ -1159,17 +1162,22 @@ class VideoGridWidget(QWidget):
             return
         self._budget.release(request)
         request.observed = True
-        device, name, _, _, label = request.item
-        elapsed = stamp - request.pull_started
-        if request.stream_type == 1 and elapsed >= self._sub_timeout:
-            self._budget.slow[device] = monotonic() + 90
-        self.log_emitted.emit("INFO", f"[{name} · {label}] 首次收包确认 {elapsed*1000:.0f} ms")
+        self._record_payload(request, stamp)
         if request.has_counter:
             self._probe_frames(idx, request, monotonic())
         self._confirm_stream(request, self.slots[idx].assignment)
         self._update_stats()
         if self._pending:
             self._preview_timer.start(1)
+
+    def _record_payload(self, request, stamp):
+        device, name, _, _, label = request.item
+        wait = max(0, stamp - request.opened)
+        if wait >= self._sub_timeout:
+            self._budget.slow[device] = monotonic() + 90
+            self._budget.quick.pop(device, None)
+        self.log_emitted.emit("INFO", f"[{name} · {label}] 首次收包确认 {(stamp-request.pull_started)*1000:.0f} ms"
+                              f"，SDK {(request.opened-request.pull_started)*1000:.0f} ms，句柄后等待 {wait*1000:.0f} ms")
 
     def _on_preview_finished(self, slot_idx: int, request: _PreviewStart, error: Exception | None) -> None:
         if self._closing or self._preview_requests.get(slot_idx) is not request:
@@ -1326,6 +1334,22 @@ class VideoGridWidget(QWidget):
         if now >= request.next_probe:
             request.next_probe = now + (2 if request.frame_at else 0.25)
             request.frame_future = self._submit_slot(idx, probe, request.handle)
+            if not request.frame_at:
+                def notify(done):
+                    if request.cancelled.is_set() or done.cancelled() or done.exception():
+                        return
+                    frames = done.result()
+                    if type(frames) is int and frames > 0:
+                        self._first_frame.emit(idx, request)
+                request.frame_future.add_done_callback(notify)
+
+    def _accept_first_frame(self, idx, request):
+        if (self._closing or not self._preview_active or request.cancelled.is_set()
+                or self._preview_requests.get(idx) is not request or request.frame_at):
+            return
+        self._probe_frames(idx, request, monotonic())
+        self._confirm_stream(request, self.slots[idx].assignment)
+        self._update_stats()
 
     def _confirm_stream(self, request, assignment):
         if request.ready:
@@ -1334,7 +1358,7 @@ class VideoGridWidget(QWidget):
             return
         request.ready = True
         now = monotonic()
-        self._budget.observe(assignment.device_id, now - request.pull_started, now)
+        self._budget.observe(assignment.device_id, now - request.opened, now)
         self.reception_changed.emit()
         if not self._detect:
             return
@@ -1392,12 +1416,10 @@ class VideoGridWidget(QWidget):
                 if not request.observed and (activity > request.pull_started or request.frame_at):
                     request.observed = True
                     self._budget.release(request)
-                    elapsed = now - request.pull_started
-                    if request.stream_type == 1 and elapsed >= self._sub_timeout:
-                        self._budget.slow[assignment.device_id] = now + 90
-                    stream = "子码流" if assignment.stream_type else "主码流"
-                    self.log_emitted.emit("INFO", f"[{assignment.device_name} · {assignment.channel_name}] "
-                                                  f"{stream}预览收到数据 {elapsed*1000:.0f} ms")
+                    if activity and activity > request.pull_started:
+                        self._record_payload(request, activity)
+                    if self._pending:
+                        self._preview_timer.start(1)
                 self._confirm_stream(request, assignment)
                 try_main = self._detect and assignment.stream_type == 1 and not request.stream_fallback
                 waiting = try_main and not request.observed
@@ -1598,8 +1620,9 @@ class VideoGridWidget(QWidget):
             tag = f"[{request.item[1]} · {request.item[4]}] 句柄 {request.handle} · {request.stop_reason}"
             for attempt in range(2):
                 try:
+                    started = monotonic()
                     self.sdk.stop_realplay(request.handle)
-                    self.log_emitted.emit("INFO", f"{tag} · 已停流")
+                    self.log_emitted.emit("INFO", f"{tag} · 已停流 {(monotonic()-started)*1000:.0f} ms")
                     return
                 except Exception as exc:
                     self.log_emitted.emit("WARN", f"{tag} · 停流失败 {attempt + 1}：{exc}")
@@ -1715,7 +1738,7 @@ class VideoGridWidget(QWidget):
         self.clear_location()
         self.exit_zoom()
         self._current_page = (self._current_page - 1) % total
-        self.apply_current_page()
+        self._turn_page()
 
     def next_page(self) -> None:
         if not self._playlist:
@@ -1724,7 +1747,16 @@ class VideoGridWidget(QWidget):
         self.clear_location()
         self.exit_zoom()
         self._current_page = (self._current_page + 1) % total
+        self._turn_page()
+
+    def _turn_page(self):
+        now = monotonic()
+        rapid = now - self._last_page_turn < 0.25
+        self._last_page_turn = now
         self.apply_current_page()
+        if rapid and self._preview_timer.isActive():
+            # Let repeated clicks replace the queue before starting obsolete pulls.
+            self._preview_timer.start(90)
 
     def _update_stats(self):
         if self.stats.active:
@@ -1844,7 +1876,8 @@ class VideoGridWidget(QWidget):
         budget = self._available_starts()
         priority = self._zoomed_slot if self.is_zoomed else self._selected_slot
         if not self._locate_priority and self._authorize_preview is None and not self.is_zoomed:
-            priority = None
+            # Keep the first visible channel first even while its old HWND drains.
+            priority = self._pending[0][0] if self._pending else None
         def order(entry):
             idx = entry[0]
             lane = self._slot_lanes.get(idx)

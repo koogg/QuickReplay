@@ -33,6 +33,105 @@ class PerformanceTests(unittest.TestCase):
         user = sdk.login("test", 8000, "", "").user_id
         return sdk, backend, user
 
+    def test_early_hik_packet_survives_handle_registration(self):
+        from app.preview_activity import PreviewActivity, PreviewMonitor
+        monitor = PreviewMonitor()
+        old, new = PreviewActivity(1), PreviewActivity(2)
+        monitor.register(4, old)
+        monitor.begin(new)
+        monitor.data(4, new.token)
+        self.assertEqual(old.last, 0)
+        monitor.register(4, new)
+        monitor.finish(new)
+        callback = Mock()
+        monitor.on_first_data(4, callback)
+        monitor.data(4, old.token)
+        monitor.data(4, new.token)
+        callback.assert_called_once_with()
+        self.assertGreater(monitor.last_data(4), 0)
+
+    def test_slow_sdk_init_does_not_reduce_device_capacity(self):
+        from app.ui.video_grid import VideoGridWidget, _PreviewStart
+        from app.preview_budget import PreviewBudget
+        grid = Mock(_budget=PreviewBudget(), _sub_timeout=1.5)
+        req = _PreviewStart(("a", "nvr", 1, 33, "channel"), 1, 0, 0, pull_started=10, opened=12.5)
+        VideoGridWidget._record_payload(grid, req, 12.6)
+        self.assertEqual(grid._budget.limit("a", 4), 4)
+        VideoGridWidget._record_payload(grid, req, 16.7)
+        self.assertEqual(grid._budget.limit("a", 4), 2)
+        self.assertEqual(grid._budget.limit("b", 4), 4)
+
+    def test_rate_backoff_needs_stable_comparable_windows(self):
+        from app.export_queue import _DeviceRate
+        rate = _DeviceRate()
+        self.assertFalse(rate.observe(1, 100, 10))
+        rate.reset(10)
+        self.assertFalse(rate.observe(2, 150, 20))
+        self.assertFalse(rate.observe(2, 100, 30))
+        self.assertTrue(rate.observe(2, 100, 40))
+        self.assertEqual(rate.serial_until, 160)
+        rate.reset(700)
+        self.assertFalse(rate.observe(2, 50, 710))
+        self.assertFalse(rate.observe(2, 50, 720))
+
+    def test_timeout_isolates_one_recorder_without_blocking_another(self):
+        queue = ExportQueue()
+        entered, release = threading.Event(), threading.Event()
+        order = []
+        job = Mock(download_workers=1, batch=True, sources={1:("a",), 2:("a",), 3:("a",), 4:("b",)})
+        job.channels = dict.fromkeys(job.sources, "camera")
+        def stage(ch, *args):
+            order.append(ch)
+            if ch == 1:
+                raise TimeoutError()
+            if ch == 2:
+                entered.set()
+                release.wait(3)
+            return None
+        job._stage_download.side_effect = stage
+        try:
+            queue.submit(job, START, END, {1: Path("a")}, False).result(2)
+            a = queue.submit(job, START, END, {2: Path("b"), 3: Path("c")}, False)
+            self.assertTrue(entered.wait(2))
+            queue.set_limit(2)
+            queue.submit(job, START, END, {4: Path("d")}, False).result(2)
+            self.assertEqual(order, [1, 2, 4])
+            release.set()
+            a.result(2)
+            self.assertEqual(order[-1], 3)
+        finally:
+            release.set()
+            queue.shutdown()
+
+    def test_month_cache_refreshes_tail_then_expires(self):
+        from datetime import date
+        from types import SimpleNamespace
+        from app.ui.playback_panel import PlaybackPanel, _MonthEntry
+        class Today(date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 1, 21)
+        first, last = datetime(2026, 1, 1), datetime(2026, 1, 31, 23, 59, 59)
+        key = ("a", 1, 33, first, last)
+        previous = _MonthEntry({date(2026, 1, 3), date(2026, 1, 20)}, date(2026, 1, 20), 100, 100)
+        self.assertFalse(previous.fresh(Today.today(), last.date(), 101))
+        panel = SimpleNamespace(_closing=False, _inflight={}, _search_jobs={}, sdk=Mock(),
+                                log_emitted=Mock(), _search_finished=Mock(), _search_pool=Mock())
+        panel.sdk.supports_search_cancel = False
+        panel.sdk.find_recordings.return_value = [SimpleNamespace(start_time=datetime(2026, 1, 21, 1),
+                                                                   stop_time=datetime(2026, 1, 21, 2))]
+        panel._search_pool.submit.side_effect = lambda run: run()
+        with patch("app.ui.playback_panel.date", Today), patch("app.ui.playback_panel.time.monotonic", return_value=200):
+            PlaybackPanel._submit_search(panel, "month", key, previous=previous)
+        panel.sdk.find_recordings.assert_called_once_with(1, 33, datetime(2026, 1, 19), datetime(2026, 1, 21, 23, 59, 59))
+        result = panel._search_finished.emit.call_args.args[3]
+        self.assertEqual(result.days, {date(2026, 1, 3), Today.today()})
+        self.assertTrue(result.fresh(Today.today(), last.date(), 319))
+        self.assertFalse(result.fresh(Today.today(), last.date(), 320))
+        self.assertEqual(result.full_scan, 100)
+        result.updated = 1899
+        self.assertFalse(result.fresh(Today.today(), last.date(), 1900))
+
     def test_hik_pair_and_reject_fallback(self):
         sdk, backend, user = self.router()
         backend.parallel_day_search = True

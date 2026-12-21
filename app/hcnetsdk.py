@@ -1577,12 +1577,16 @@ class HikSDK:
         host = self._login_hosts.get(user_id)
         state = PreviewActivity(user_id, endpoint=(host, channel_no) if host else None,
                                 started=time.time(), sub=stream_type == 1)
-        handle = int(dll.NET_DVR_RealPlay_V40(int(user_id), ctypes.byref(info), self._preview_callback, state.token))
-        if handle < 0:
-            err = int(dll.NET_DVR_GetLastError())
-            raise HikSDKError(f"启动通道 {channel_no} 预览失败", err)
-        self._monitor.register(handle, state)
-        return handle
+        self._monitor.begin(state)
+        try:
+            handle = int(dll.NET_DVR_RealPlay_V40(int(user_id), ctypes.byref(info), self._preview_callback, state.token))
+            if handle < 0:
+                err = int(dll.NET_DVR_GetLastError())
+                raise HikSDKError(f"启动通道 {channel_no} 预览失败", err)
+            self._monitor.register(handle, state)
+            return handle
+        finally:
+            self._monitor.finish(state)
 
     def set_preview_sound(self, real_handle: int, enabled: bool) -> None:
         dll = self._require_dll()

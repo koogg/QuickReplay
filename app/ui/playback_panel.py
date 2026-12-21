@@ -377,6 +377,18 @@ class PlaybackTile(QWidget):
             super().mouseDoubleClickEvent(event)
 
 
+@dataclass
+class _MonthEntry:
+    days: set[date]
+    through: date
+    updated: float
+    full_scan: float
+
+    def fresh(self, today, month_end, now):
+        return (self.through == min(today, month_end) and now - self.full_scan < 1800
+                and (month_end < today or now - self.updated < 120))
+
+
 class PlaybackPanel(QWidget):
     """Playback search, timeline scrubbing, and MP4 export workspace."""
 
@@ -467,6 +479,8 @@ class PlaybackPanel(QWidget):
 
         self._build_ui()
         self.exports = ExportCenter(device_manager, self.window())
+        self.exports.export_directory = lambda: self.export_dir
+        self.exports.log_emitted.connect(self.log_emitted)
         self.exports.saved.connect(self._remember_export)
         self._search_finished.connect(self._on_search_finished)
         self._playback_finished.connect(self._on_playback_finished, Qt.ConnectionType.QueuedConnection)
@@ -541,7 +555,7 @@ class PlaybackPanel(QWidget):
         filters.addLayout(time_row)
 
         self.search_btn = QPushButton(icon("reload"), "刷新录像")
-        self.search_btn.clicked.connect(lambda: self._schedule_search(force=True, bypass_cache=True))
+        self.search_btn.clicked.connect(self._refresh_recordings)
         filters.addWidget(self.search_btn)
         filters.addStretch(1)
 
@@ -1367,6 +1381,11 @@ class PlaybackPanel(QWidget):
             return dev_id, self._camera_models[dev_id][0], number
         return None
 
+    def _refresh_recordings(self):
+        self._cancel_search("month")
+        self._month_cache.pop(self._desired_month, None)
+        self._schedule_search(force=True, bypass_cache=True)
+
     def _cached_range(self, desired):
         now = time.monotonic()
         start, end = desired[-2:]
@@ -1476,12 +1495,18 @@ class PlaybackPanel(QWidget):
         if token is not None:
             token.set()
 
-    def _submit_search(self, kind: str, key: tuple) -> None:
+    def _submit_search(self, kind: str, key: tuple, *, previous: _MonthEntry | None = None) -> None:
         if self._closing or kind in self._inflight:
             return
         token = self._inflight[kind] = threading.Event()
         _, user_id, channel, start, end = key
         submitted = time.monotonic()
+        if kind == "month":
+            today = date.today()
+            end = min(end, datetime.combine(today, dt_time(23, 59, 59)))
+            if previous:
+                # Recheck the preceding day for recordings completed after midnight.
+                start = max(start, datetime.combine(previous.through - timedelta(days=1), dt_time()))
 
         def run() -> None:
             try:
@@ -1493,19 +1518,21 @@ class PlaybackPanel(QWidget):
                 if token.is_set():
                     return
                 elapsed = (time.monotonic() - submitted) * 1000
-                query = "日" if kind != "month" else "月"
+                query = "日" if kind != "month" else ("月增量" if previous else "月")
                 self.log_emitted.emit("INFO", f"通道 {channel} {query}录像查询 {elapsed:.0f} ms（排队 {(entered-submitted)*1000:.0f} ms），共 {len(found)} 段")
                 if kind == "month":
                     # The calendar only needs dates; build them on the worker and avoid
                     # transferring and sorting a potentially large month result set.
-                    days = set()
+                    days = {day for day in previous.days if day < start.date()} if previous else set()
                     for segment in found:
                         if token.is_set():
                             return
                         first = max(segment.start_time, start).date()
                         last = min(segment.stop_time, end).date()
                         days.update(first + timedelta(days=n) for n in range((last - first).days + 1))
-                    self._search_finished.emit(kind, token, key, days, "")
+                    entry = _MonthEntry(days, end.date(), time.monotonic(),
+                                        previous.full_scan if previous else submitted)
+                    self._search_finished.emit(kind, token, key, entry, "")
                     return
                 result = sorted(found, key=lambda segment: segment.start_time)
                 self._search_finished.emit(kind, token, key, result, "")
@@ -1679,19 +1706,26 @@ class PlaybackPanel(QWidget):
             self._cancel_search("month")
         self._desired_month = (*camera, start, end)
         cached = self._month_cache.get(self._desired_month)
-        ttl = 1800 if next_month <= date.today() else 120
-        if cached and time.monotonic() - cached[0] < ttl:
-            self._month_cache.move_to_end(self._desired_month)
-            self._show_month_dates(cached[1])
+        now, today = time.monotonic(), date.today()
+        if first > today:
+            self._show_month_dates(set())
             return
+        if cached and cached.fresh(today, end.date(), now):
+            self._month_cache.move_to_end(self._desired_month)
+            self._show_month_dates(cached.days)
+            return
+        if cached:
+            self._show_month_dates(cached.days)
         self.calendar_status.setText("正在查找本月有录像的日期…")
         if self._day_timer.isActive() or any(k != "month" for k in self._inflight):
             # Let the day query finish first: it gates first-frame latency, while
             # the month scan only decorates the calendar.
             self._month_timer.start(250)
             return
-        self._show_month_dates(set())
-        self._submit_search("month", self._desired_month)
+        if not cached:
+            self.calendar.set_recorded_dates(set())
+        previous = cached if cached and now - cached.full_scan < 1800 and cached.through <= today else None
+        self._submit_search("month", self._desired_month, previous=previous)
 
     def _show_month_dates(self, days: set[date]) -> None:
         dates = set(days)
@@ -1710,21 +1744,12 @@ class PlaybackPanel(QWidget):
                 if key == self._desired_month:
                     self.calendar_status.setText("整月标记不可用，可选日期查询")
             else:
-                if isinstance(result, set):
-                    days = result
-                else:
-                    _, _, _, start, end = key
-                    days = set()
-                    for segment in result or []:
-                        first = max(segment.start_time, start).date()
-                        last = min(segment.stop_time, end).date()
-                        days.update(first + timedelta(days=n) for n in range((last - first).days + 1))
                 if len(self._month_cache) >= 64 and key not in self._month_cache:
                     self._month_cache.popitem(last=False)
-                self._month_cache[key] = (time.monotonic(), days)
+                self._month_cache[key] = result
                 self._month_cache.move_to_end(key)
                 if key == self._desired_month:
-                    self._show_month_dates(days)
+                    self._show_month_dates(result.days)
             if key != self._desired_month:
                 self._request_month()
             return
@@ -1770,8 +1795,8 @@ class PlaybackPanel(QWidget):
         self._result_query = key
         self._populate_segments(intervals)
         if intervals:
-            days = self._month_cache.get(self._desired_month, (0, set()))[1]
-            self._show_month_dates(days)
+            cached = self._month_cache.get(self._desired_month)
+            self._show_month_dates(cached.days if cached else set())
             last_recording_end = max(segment.stop_time for segment in intervals)
             if self._user_stopped:
                 self.osd_label.setText("回放已停止")

@@ -6,6 +6,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from app.ffmpeg_helper import find_ffmpeg_executable, remux_to_mp4, probe_segment
 from app.export_checkpoint import ExportCheckpoint
-from app.export_queue import ExportQueue
+from app.export_queue import DownloadProgress, ExportQueue
 from app.hcnetsdk import HikSDK
 from app.ui.icons import icon
 
@@ -39,6 +40,7 @@ class ExportDialog(QDialog):
         self.sdk = sdk
         self.user_id = user_id
         self.download_workers = download_workers
+        self.download_events = None
         self.directory = directory
         self.destination = directory
         self.center = None
@@ -441,6 +443,7 @@ class ExportDialog(QDialog):
         step = timedelta(minutes=self._split_minutes) if self._split_minutes else end - start
         cursor = start
         completed = 0
+        reused = 0
         probes = {}
         inspector = None
         checkpoint = None
@@ -459,6 +462,7 @@ class ExportDialog(QDialog):
                 self._part_progress[channel] = ((cursor - start) / (end - start), (until - cursor) / (end - start))
                 restored = checkpoint and checkpoint.restore(completed, target, self._cancel.is_set)
                 if restored:
+                    reused += 1
                     self.log_emitted.emit("INFO", f"{self.channels[channel]} 已校验并复用第 {completed + 1} 段")
                 elif not self._cancel.is_set():
                     self._download(channel, cursor, until, target)
@@ -492,7 +496,11 @@ class ExportDialog(QDialog):
             if probes:
                 self._probes[channel] = {p: f.result() for p, f in probes.items() if not f.exception()}
             elapsed = time.perf_counter() - began
-            self.log_emitted.emit("INFO", f"{self.channels[channel]} 下载完成，耗时 {elapsed:.1f} 秒，{completed} 段")
+            files = list(staging.rglob("recording*.mp4"))
+            size = sum(p.stat().st_size for p in files)
+            speed = f"复用 {reused} 个时段" if reused else f"平均 {size / max(elapsed, .001) / 1048576:.2f} MiB/s"
+            self.log_emitted.emit("INFO", f"{self.channels[channel]} 下载完成，耗时 {elapsed:.1f} 秒，"
+                                  f"{completed} 个时段，{len(files)} 个文件，{size} 字节，{speed}")
             self._progress.emit(channel, 89, "等待封装 MP4…")
             return raw
         except Exception as exc:
@@ -526,7 +534,11 @@ class ExportDialog(QDialog):
     @staticmethod
     def _extra_parts(staging: Path) -> tuple[Path, ...]:
         result = []
-        for folder in (staging, *sorted(staging.glob("part-*"))):
+        for index, folder in enumerate((staging, *sorted(staging.glob("part-*")))):
+            if index and folder.name != f"part-{index:05}":
+                raise ValueError("录像时段编号不连续")
+            if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+                raise ValueError("录像分片目录异常")
             if folder != staging:
                 result.append(folder / "recording.mp4")
             numbered = {}
@@ -540,6 +552,9 @@ class ExportDialog(QDialog):
                 if first not in (0, 1, 2) or max(numbered) - first + 1 != len(numbered):
                     raise ValueError("录像分片编号不连续")
                 result.extend(numbered[i] for i in sorted(numbered))
+        for file in (staging / "recording.mp4", *result):
+            if file.is_symlink() or not file.is_file() or not file.stat().st_size:
+                raise ValueError(f"录像分片缺失或无效：{file.name}")
         return tuple(result)
 
     def _publish(self, channel: int, raw: Path, path: Path, overwrite: bool) -> tuple[Path | None, str]:
@@ -562,6 +577,7 @@ class ExportDialog(QDialog):
                 if probes:
                     options["probes"] = probes
                 ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set,
+                                          log_cb=lambda msg: self.log_emitted.emit("INFO", f"{self.channels[channel]} {msg}"),
                                           parts=parts, **options)
                 if self._cancel.is_set():
                     return None, "已取消导出"
@@ -623,7 +639,8 @@ class ExportDialog(QDialog):
         lost = self._lost.get(channel)
         if lost and lost.is_set():
             raise RuntimeError("录像机连接已变更，请重试")
-        user, number = self.sources[channel][1:3] if self.sources else (self.user_id, channel)
+        device, user, number = (self.sources[channel][:3] if self.sources else
+                                (self.device_id or id(self), self.user_id, channel))
         handle = self.sdk.start_download_by_time(user, number, start, end, raw)
         try:
             offset, fraction = self._part_progress.get(channel, (0, 1))
@@ -631,6 +648,7 @@ class ExportDialog(QDialog):
             last_size = 0
             next_scan = 0.0
             began = reported = last_progress = time.monotonic()
+            samples = deque([(began, 0)])
             while not self._cancel.is_set():
                 if lost and lost.is_set():
                     raise RuntimeError("录像机连接已变更，请重试")
@@ -645,6 +663,12 @@ class ExportDialog(QDialog):
                     next_scan = now + 1.0
                     try:
                         size = raw.stat().st_size + sum(p.stat().st_size for p in raw.parent.glob("recording_*.mp4"))
+                        samples.append((now, size))
+                        while len(samples) > 2 and samples[1][0] <= now - 5:
+                            samples.popleft()
+                        if self.download_events is not None and size > last_size:
+                            self.download_events.put(DownloadProgress(
+                                device, size - last_size, self.log_emitted, self.channels[channel]))
                     except OSError:
                         pass  # Some SDKs lock the file while writing.
                 if size > last_size:
@@ -664,7 +688,10 @@ class ExportDialog(QDialog):
                     if size and elapsed >= 1:
                         mb = size / (1024 * 1024)
                         prefix = "本段" if fraction < 1 else ""
-                        text += f" · {prefix}{mb:.1f} MiB · {mb/elapsed:.1f} MiB/s"
+                        t0, b0 = samples[0]
+                        t1, b1 = samples[-1]
+                        recent = max(0, b1-b0) / 1048576 / (t1-t0) if t1 > t0 else mb / elapsed
+                        text += f" · {prefix}{mb:.1f} MiB · {recent:.1f} MiB/s（平均 {mb/elapsed:.1f}）"
                     if percent and elapsed >= 2:
                         remaining = int(elapsed * (1 - progress) / (fraction * percent / 100))
                         text += f" · 预计剩余 {remaining//60} 分 {remaining%60} 秒"

@@ -25,7 +25,16 @@ class PreviewActivity:
 class PreviewMonitor:
     def __init__(self):
         self.streams: dict[int, PreviewActivity] = {}
+        self._starting = {}
         self._lock = Lock()
+
+    def begin(self, state):
+        with self._lock:
+            self._starting[state.token] = state
+
+    def finish(self, state):
+        with self._lock:
+            self._starting.pop(state.token, None)
 
     def register(self, handle, state):
         with self._lock:
@@ -45,7 +54,14 @@ class PreviewMonitor:
     def data(self, handle, token):
         state = self.streams.get(handle)
         if not state or state.token != token:
-            return
+            # HCNetSDK can call back synchronously, before returning its handle.
+            with self._lock:
+                state = self._starting.get(token) or self.streams.get(handle)
+                if not state or state.token != token:
+                    return
+                if self.streams.get(handle) is not state:
+                    state.last = monotonic()
+                    return
         notify = None
         if state.last == 0:
             with self._lock:
