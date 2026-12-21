@@ -1588,6 +1588,15 @@ class HikSDK:
         finally:
             self._monitor.finish(state)
 
+    def audio_port(self, handle, playback):
+        from app.audio_probe import AudioPort
+        dll = self._require_dll()
+        getter = dll.NET_DVR_GetPlayBackPlayerIndex if playback else dll.NET_DVR_GetRealPlayerIndex
+        return AudioPort(ctypes.WinDLL(str(self.sdk_lib_dir / "PlayCtrl.dll")), int(getter(handle)), dahua=False)
+
+    def set_playback_sound(self, handle, enabled):
+        self.playback_control(handle, NET_DVR_PLAYSTARTAUDIO if enabled else NET_DVR_PLAYSTOPAUDIO)
+
     def set_preview_sound(self, real_handle: int, enabled: bool) -> None:
         dll = self._require_dll()
         handle = int(real_handle)

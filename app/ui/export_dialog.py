@@ -8,8 +8,10 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import perf_counter
 
 from PySide6.QtCore import QDateTime, Signal
 from PySide6.QtWidgets import (
@@ -19,12 +21,24 @@ from PySide6.QtWidgets import (
 
 from app.ffmpeg_helper import find_ffmpeg_executable, remux_to_mp4, probe_segment
 from app.export_checkpoint import ExportCheckpoint
-from app.export_queue import DownloadProgress, ExportQueue
-from app.hcnetsdk import HikSDK
+from app.export_queue import DownloadProgress, DownloadTimeout, ExportQueue
+from app.hcnetsdk import HikSDK, HikSDKError
+from app.dahua_sdk import DahuaSDKError
 from app.ui.icons import icon
 
 
+@dataclass(eq=False)
+class PlaybackRelease:
+    camera: tuple[str, int, int]
+    ready: threading.Event = field(default_factory=threading.Event)
+    finished: threading.Event = field(default_factory=threading.Event)
+
+
 class ExportDialog(QDialog):
+    RETRY_DELAYS = (1, 3, 6)
+    release_requested = Signal(object)
+    release_finished = Signal(object)
+    check_connection = Signal(str, int)
     log_emitted = Signal(str, str)
     _progress = Signal(int, int, str)
     _finished = Signal(object)
@@ -50,6 +64,7 @@ class ExportDialog(QDialog):
         self.sources = dict(sources or {})
         self._verify_channels = set()
         self._lost = {}
+        self._releases = {}
         self._folders = {}
         for device, _, _, name in self.sources.values():
             if device in self._folders:
@@ -515,6 +530,10 @@ class ExportDialog(QDialog):
             raise
         finally:
             self._part_progress.pop(channel, None)
+            release = self._releases.pop(channel, None)
+            if release is not None:
+                release.finished.set()
+                self.release_finished.emit(release)
 
     def _keep_parts(self, staging, path, checkpoint=None):
         saved = path.with_suffix(f".{uuid.uuid4().hex[:8]}.parts")
@@ -635,13 +654,74 @@ class ExportDialog(QDialog):
             elif cleanup:
                 shutil.rmtree(staging, ignore_errors=True)
 
+    def _start_download(self, channel, device, user, number, start, end, raw):
+        """Retry only creation failures, never restart an accepted transfer."""
+        lost = self._lost.get(channel)
+        label = f"{self.channels[channel]} · 通道 {number} · {start:%m-%d %H:%M:%S}–{end:%m-%d %H:%M:%S}"
+        offset = int(self._part_progress.get(channel, (0, 1))[0] * 88)
+        for attempt in range(len(self.RETRY_DELAYS) + 1):
+            if self._cancel.is_set():
+                return None
+            if lost and lost.is_set():
+                raise RuntimeError("录像机连接已变更，请重试")
+            began = perf_counter()
+            try:
+                handle = self.sdk.start_download_by_time(user, number, start, end, raw)
+            except (HikSDKError, DahuaSDKError) as exc:
+                timeout = isinstance(exc, HikSDKError) and exc.error_code == 10
+                occupied = isinstance(exc, DahuaSDKError) and (exc.error_code & 0x7fffffff) == 1033
+                if not (timeout or occupied):
+                    raise
+                self.log_emitted.emit("WARN", f"{label} 第 {attempt+1} 次创建耗时 "
+                                      f"{perf_counter()-began:.2f} 秒，{exc}")
+                if self._cancel.is_set():
+                    return None
+                if lost and lost.is_set():
+                    raise RuntimeError("录像机连接已变更，请重试") from exc
+                if timeout and self.download_events is not None:
+                    self.download_events.put(DownloadTimeout(device))
+                if timeout and attempt == 1 and isinstance(device, str):
+                    self.check_connection.emit(device, user)
+                if attempt == len(self.RETRY_DELAYS):
+                    tip = ("请检查设备在线状态、网络和录像机负载" if timeout else
+                           "请检查其他客户端是否正在回放或下载该通道")
+                    raise RuntimeError(f"{exc}，重试 {attempt} 次仍失败。{tip}") from exc
+                # A failed SDK call may leave files. Never mix them into the next attempt.
+                for path in (raw, *raw.parent.glob("recording_*.mp4")):
+                    if path.is_file():
+                        path.rename(path.with_name(f"failed-{attempt}-{path.name}"))
+                if occupied and attempt == 1 and self.center is not None and channel not in self._releases:
+                    release = PlaybackRelease((device, user, number))
+                    self._releases[channel] = release
+                    self.release_requested.emit(release)
+                    deadline = perf_counter() + 5
+                    while not release.ready.wait(.1) and perf_counter() < deadline:
+                        if self._cancel.is_set() or (lost and lost.is_set()):
+                            break
+                delay = self.RETRY_DELAYS[attempt]
+                reason = "设备响应超时" if timeout else "通道占用"
+                status = f"{reason}，{delay} 秒后重试（{attempt+1}/{len(self.RETRY_DELAYS)}）"
+                self._progress.emit(channel, offset, status)
+                self.log_emitted.emit("INFO", f"{label} {status}")
+                if lost is None:
+                    self._cancel.wait(delay)
+                else:
+                    # Mixed exports can lose a single recorder without cancelling the batch.
+                    deadline = perf_counter() + delay
+                    while (remaining := deadline - perf_counter()) > 0:
+                        if lost.is_set() or self._cancel.wait(min(.1, remaining)):
+                            break
+                continue
+            self.log_emitted.emit("INFO", f"{label} 第 {attempt+1} 次创建下载成功，耗时 {perf_counter()-began:.2f} 秒")
+            return handle
+
     def _download(self, channel: int, start: datetime, end: datetime, raw: Path) -> None:
         lost = self._lost.get(channel)
-        if lost and lost.is_set():
-            raise RuntimeError("录像机连接已变更，请重试")
         device, user, number = (self.sources[channel][:3] if self.sources else
                                 (self.device_id or id(self), self.user_id, channel))
-        handle = self.sdk.start_download_by_time(user, number, start, end, raw)
+        handle = self._start_download(channel, device, user, number, start, end, raw)
+        if handle is None:
+            return
         try:
             offset, fraction = self._part_progress.get(channel, (0, 1))
             last_position = -1

@@ -473,9 +473,15 @@ class PlaybackPanel(QWidget):
         self._retire_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="playback-close")
         self._retiring = {}  # coordinator only, one fence per native surface
         self._streams: dict[PlaybackTile, _PlaybackStream] = {}
+        self._export_holds = {}
         self._poll_pending = False
         self._seek_pending: threading.Event | None = None
         self._control_pending = None
+        self._wanted_audio = None
+        self._listening = None  # Only the serialized playback executor changes this.
+        self._audio_revision = 0
+        self._audio_pending = False
+        self._audio_dialog = None
 
         self._build_ui()
         self.exports = ExportCenter(device_manager, self.window())
@@ -655,6 +661,14 @@ class PlaybackPanel(QWidget):
         self.osd_label = QLabel("选择通道与日期后自动播放")
         self.osd_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         status_row.addWidget(self.osd_label, 1)
+        self.sound_btn = QPushButton(icon("audio-muted"), "开启声音")
+        self.sound_btn.clicked.connect(self._toggle_sound)
+        self.sound_btn.setEnabled(False)
+        status_row.addWidget(self.sound_btn)
+        self.audio_options = QPushButton("音频…")
+        self.audio_options.setToolTip("选择监听通道、调节音量")
+        self.audio_options.clicked.connect(self._audio_options)
+        status_row.addWidget(self.audio_options)
         self.export_btn = QPushButton(icon("download", accent=True), "导出回放")
         self.export_btn.setProperty("accent", True)
         self.export_btn.setEnabled(False)
@@ -730,6 +744,8 @@ class PlaybackPanel(QWidget):
         if self._closing:
             return
         self._closing = True
+        if self._audio_dialog is not None:
+            self._audio_dialog.shutdown()
         self._active = False
         self._day_timer.stop()
         self._month_timer.stop()
@@ -747,6 +763,74 @@ class PlaybackPanel(QWidget):
     @property
     def _play_handle(self) -> int:
         return self._primary_tile.handle
+
+    def _audio_channels(self):
+        tiles = [self._zoom_aux or self._primary_tile] if self._single_view else [self._primary_tile, *self._secondary_tiles]
+        return {tile.handle: tile.caption.text() or f"通道 {tile.channel[1]}" for tile in tiles
+                if tile.handle >= 0 and tile.channel and tile in self._streams}
+
+    def _audio_options(self):
+        from app.ui.audio_dialog import AudioDialog
+        if self._audio_dialog is None:
+            self._audio_dialog = AudioDialog(self, self.sdk, self._audio_channels, self.log_emitted,
+                                             lambda handle: self._listening == handle, self._listen_to)
+        self._audio_dialog.present(self._wanted_audio)
+
+    def _toggle_sound(self):
+        self._listen_to(None if self._wanted_audio is not None else next(iter(self._audio_channels()), None))
+
+    def _listen_to(self, handle):
+        self._wanted_audio = handle
+        self._sync_audio()
+
+    def _sync_audio(self):
+        channels = self._audio_channels()
+        if self._wanted_audio not in channels:
+            self._wanted_audio = None
+        active = self._wanted_audio is not None
+        self.sound_btn.setEnabled(bool(channels))
+        self.sound_btn.setText("关闭声音" if active else "开启声音")
+        self.sound_btn.setIcon(icon("sound" if active else "audio-muted", accent=active))
+        self.sound_btn.setToolTip(channels.get(self._wanted_audio, "默认监听首个播放画面，可在音频中选择通道"))
+        blocked = (self._closing or self._is_paused or self._speed != 1 or self._seek_pending is not None
+                   or self._control_pending is not None)
+        target = None if blocked else self._wanted_audio
+        if blocked and active:
+            self.sound_btn.setText("取消监听")
+            self.sound_btn.setToolTip("正常速度播放后恢复监听")
+        self._audio_revision += 1
+        revision = self._audio_revision
+        if target is None and self._listening is None and not self._audio_pending:
+            return
+        self._audio_pending = True
+
+        def apply():
+            if self._listening is not None and self._listening != target:
+                old = self._listening
+                try:
+                    self.sdk.set_playback_sound(old, False)
+                except Exception:
+                    # Retiring handles are about to be stopped by the same coordinator.
+                    if old not in channels:
+                        self._listening = None
+                    raise
+                else:
+                    self._listening = None
+            if target is not None and revision == self._audio_revision and self._listening != target:
+                self.sdk.set_playback_sound(target, True)
+                self._listening = target
+
+        def finished(_, error):
+            if revision != self._audio_revision:
+                return
+            self._audio_pending = False
+            if error:
+                self._wanted_audio = self._listening
+                self.sound_btn.setText("关闭声音" if self._listening is not None else "开启声音")
+                self.sound_btn.setIcon(icon("sound" if self._listening is not None else "audio-muted"))
+                self.osd_label.setText(f"回放声音切换失败：{error}")
+                self.log_emitted.emit("WARN", self.osd_label.text())
+        self._submit_playback(apply, finished)
 
     def _submit_playback(self, action, completed=None, *, opening=None, surface=None) -> None:
         def run() -> None:
@@ -804,6 +888,7 @@ class PlaybackPanel(QWidget):
                 self._zoom_release.stop()
                 self._zoom_aux = None
             self._layout_playback_grid()
+            self._sync_audio()
 
     def _on_primary_double_clicked(self) -> None:
         if len(self._camera_entries()) > 1:
@@ -1099,6 +1184,10 @@ class PlaybackPanel(QWidget):
     def _start_stream(
         self, tile: PlaybackTile, camera: tuple[str, int, int], start: datetime, end: datetime,
     ) -> None:
+        hold = self._export_holds.get(tile)
+        if hold and hold.camera == camera:
+            return
+        self._export_holds.pop(tile, None)
         if self._group_playing and not self._covered(tile.channel, start):
             self._gap_tiles.add(tile)
             tile.placeholder.setText("所选时段没有录像" if not self._day_by_channel.get(tile.channel) else "该时段无录像")
@@ -1173,6 +1262,7 @@ class PlaybackPanel(QWidget):
                 self._submit_playback(catch_up, started)
                 return
             tile.handle = request.handle
+            self._sync_audio()
             tile.healthy_since = time.monotonic()
             if self._group_playing and tile is not self._primary_tile and self._play_handle < 0:
                 self._set_transport_enabled(True)
@@ -1220,6 +1310,7 @@ class PlaybackPanel(QWidget):
     def _stop_tiles(self, tiles, text: str = "双击查看") -> None:
         requests = []
         for tile in tiles:
+            self._export_holds.pop(tile, None)
             request = self._streams.pop(tile, None)
             tile.handle = -1
             if request is not None:
@@ -1244,6 +1335,7 @@ class PlaybackPanel(QWidget):
                 self._retiring[tile] = self._retire_pool.submit(stop_stream, request, self._retiring.get(tile))
 
         if requests:
+            self._sync_audio()
             self._submit_playback(retire)
 
     def _run_tiles(self, action, items):
@@ -1951,6 +2043,7 @@ class PlaybackPanel(QWidget):
             self._seek_pending.set()
         self._poll_generation += 1
         pending = self._seek_pending = threading.Event()
+        self._sync_audio()
         self._tile_timer.stop()
         self._set_play_time(target)
         self._update_seek_editor(target)
@@ -1973,6 +2066,7 @@ class PlaybackPanel(QWidget):
             if self._seek_pending is not pending:
                 return
             self._seek_pending = None
+            self._sync_audio()
             if self._streams.get(self._primary_tile) is not primary and not self._group_playing:
                 return
             failures = list(filter(None, results or ()))
@@ -2049,6 +2143,7 @@ class PlaybackPanel(QWidget):
             return
         self._poll_generation += 1
         pending = self._control_pending = object()
+        self._sync_audio()
         _, anchor = primary
 
         def control():
@@ -2084,6 +2179,7 @@ class PlaybackPanel(QWidget):
                 return
             self._control_pending = None
             if error is not None:
+                self._sync_audio()
                 self.log_emitted.emit("WARN", f"回放控制失败：{error}")
                 return
             applied, failures = result
@@ -2096,6 +2192,7 @@ class PlaybackPanel(QWidget):
                     self._speed = 0.5
                 else:
                     self._is_paused = command == NET_DVR_PLAYPAUSE
+            self._sync_audio()
             self._update_pause_button()
             self._update_speed_buttons()
             for tile, request, error in failures:
@@ -2249,7 +2346,8 @@ class PlaybackPanel(QWidget):
         self._submit_playback(seek, finished)
 
     def _finish_playback_if_idle(self) -> None:
-        if (self._active_play_start is not None and not self._streams and not self._tile_timer.isActive()
+        if (self._active_play_start is not None and not self._streams and not self._export_holds
+                and not self._tile_timer.isActive()
                 and not any(tile.retry_due is not None for tile in (self._primary_tile, *self._secondary_tiles))):
             self.stop_playback()
             self.osd_label.setText("回放已结束")
@@ -2364,6 +2462,35 @@ class PlaybackPanel(QWidget):
         self.export_dir = output.parent
         self.export_btn.setToolTip(f"上次保存位置：{self.export_dir}")
 
+    def _check_export_connection(self, device, user):
+        if not self._closing and self.device_manager.get_session(device).user_id == user:
+            self.device_manager.refresh_connections({device})
+
+    def _release_for_export(self, release):
+        # A paused SDK stream still owns its channel. Retire just the matching handle.
+        tile = next((t for t, r in self._streams.items() if r.camera == release.camera), None)
+        if (tile is None or self._closing or not self._active or release.finished.is_set()
+                or self._seek_pending or self._control_pending):
+            release.ready.set()
+            return
+        self.log_emitted.emit("INFO", f"大华下载占用冲突，暂时释放回放 · {tile.caption.text()}")
+        self._stop_tile(tile, "正在导出此通道，下载结束后恢复回放")
+        self._export_holds[tile] = release
+        # The coordinator waits on this surface's stop fence without blocking Qt.
+        self._submit_playback(release.ready.set, surface=tile)
+
+    def _restore_after_export(self, release):
+        tile = next((t for t, hold in self._export_holds.items() if hold is release), None)
+        if tile is None:
+            return
+        del self._export_holds[tile]
+        if (self._closing or self._user_stopped or not self._active_play_start
+                or self._key_for(tile.channel) != release.camera or tile in self._streams
+                or self.device_manager.get_session(release.camera[0]).user_id != release.camera[1]):
+            return
+        if self._start_tile(tile):
+            self.log_emitted.emit("INFO", f"通道下载结束，恢复回放 · {tile.caption.text()}")
+
     def _on_export_clicked(self) -> None:
         start, end = self._export_range()
         sources = {}
@@ -2408,6 +2535,9 @@ class PlaybackPanel(QWidget):
                 check.setChecked(ref == focus and (not sources or sources[key][1] >= 0))
         dialog.center = self.exports
         dialog.device_id = dev_id
+        dialog.check_connection.connect(self._check_export_connection)
+        dialog.release_requested.connect(self._release_for_export)
+        dialog.release_finished.connect(self._restore_after_export)
         dialog.log_emitted.connect(self.log_emitted)
         dialog.exec()
         if dialog.output_path is not None and not dialog._running:

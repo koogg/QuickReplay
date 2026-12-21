@@ -244,6 +244,11 @@ class MainWindow(QMainWindow):
         self.preview_sound_btn = QPushButton(icon("audio-muted"), "开启声音")
         self.preview_sound_btn.clicked.connect(lambda: self.video_grid.toggle_selected_sound())
         lt_layout.addWidget(self.preview_sound_btn)
+        self.audio_options = QPushButton("音频…")
+        self.audio_options.setToolTip("调节选中画面的音量")
+        self.audio_options.clicked.connect(self._preview_audio_options)
+        lt_layout.addWidget(self.audio_options)
+        self._audio_dialog = None
 
         lt_layout.addStretch(1)
 
@@ -347,12 +352,23 @@ class MainWindow(QMainWindow):
         self.video_grid.sound_error.connect(self._show_preview_sound_error)
         self._update_preview_sound_button()
 
+    def _preview_audio_options(self):
+        from app.ui.audio_dialog import AudioDialog
+        def channels():
+            a = self.video_grid.selected_assignment()
+            return {a.real_handle: f"{a.device_name} · {a.channel_name}"} if a else {}
+        if self._audio_dialog is None:
+            self._audio_dialog = AudioDialog(self, self.sdk, channels, self.video_grid.log_emitted,
+                                             lambda _: self.video_grid.selected_sound_state()[1])
+        self._audio_dialog.present(None)
+
     def _show_preview_sound_error(self, message: str) -> None:
         button = self.preview_sound_btn
         QToolTip.showText(button.mapToGlobal(QPoint(0, button.height())), message, button)
 
     def _update_preview_sound_button(self) -> None:
         available, active = self.video_grid.selected_sound_state()
+        self.audio_options.setEnabled(available)
         button = self.preview_sound_btn
         button.setEnabled(available)
         if self.video_grid.sound_is_pending():
@@ -1901,6 +1917,8 @@ class MainWindow(QMainWindow):
         if self._tray_icon is not None:
             self._tray_icon.hide()
         self._fullscreen_toolbar_timer.stop()
+        if self._audio_dialog is not None:
+            self._audio_dialog.shutdown()
         self.video_grid.shutdown()
         if self._playback_panel is not None:
             self._playback_panel.shutdown()

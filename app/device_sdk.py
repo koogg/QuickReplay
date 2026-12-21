@@ -25,6 +25,8 @@ class DeviceSDK:
         self._serial_search = set()
         self._keyed_sessions = set()
         self._streams = {}
+        self._audio_probes = {}
+        self._volumes = {}
         self._log = log
         self._hardware_decode = False
         self._decoder_tasks = {}
@@ -312,6 +314,12 @@ class DeviceSDK:
             self._decoder_tasks.pop(handle, None)
             stream = self._streams.get(handle)
         if stream is not None:
+            self._volumes.pop(handle, None)
+            try:
+                self._detach_probe(handle)
+            except Exception as exc:
+                if self._log:
+                    self._log("WARN", f"关闭音频诊断失败：{exc}")
             if stream[1] == "stop_realplay":
                 # Keep both mappings until the vendor confirms teardown.
                 self._call("stop_realplay", handle)
@@ -404,6 +412,50 @@ class DeviceSDK:
 
     def set_preview_sound(self, handle, enabled):
         self._call_stream("set_preview_sound", handle, enabled)
+
+    def set_playback_sound(self, handle, enabled):
+        self._call_stream("set_playback_sound", handle, enabled)
+
+    def _audio_port(self, handle):
+        with self._lock:
+            stream = self._streams.get(handle)
+        if not stream or stream[1] not in ("stop_realplay", "stop_playback"):
+            raise RuntimeError("视频连接已关闭")
+        return self._call("audio_port", handle, stream[1] == "stop_playback")
+
+    def audio_volume(self, handle):
+        return self._volumes.get(handle, 100)
+
+    def set_audio_volume(self, handle, percent):
+        lock = self._stream_lock(handle)
+        if lock is None:
+            raise RuntimeError("视频连接已关闭")
+        with lock:
+            self._audio_port(handle).volume(percent)
+            self._volumes[handle] = percent
+
+    def begin_audio_probe(self, handle, probe):
+        lock = self._stream_lock(handle)
+        if lock is None:
+            raise RuntimeError("视频连接已关闭")
+        with lock:
+            if handle in self._audio_probes:
+                raise RuntimeError("此画面正在检测声音")
+            port = self._audio_port(handle)
+            port.attach(probe)
+            self._audio_probes[handle] = port, probe
+
+    def _detach_probe(self, handle, probe=None):
+        pair = self._audio_probes.get(handle)
+        if pair and (probe is None or probe is pair[1]):
+            self._audio_probes.pop(handle)
+            pair[0].detach(pair[1])
+
+    def end_audio_probe(self, handle, probe):
+        lock = self._stream_lock(handle)
+        if lock is not None:
+            with lock:
+                self._detach_probe(handle, probe)
 
     def preview_audio_config(self, handle, channel):
         with self._session_lock(handle, -4):

@@ -45,6 +45,11 @@ class _DeviceRate:
 
 
 @dataclass
+class DownloadTimeout:
+    device: object
+
+
+@dataclass
 class DownloadProgress:
     device: object
     delta: int
@@ -70,6 +75,11 @@ class _Batch:
             return sources[channel][0]
         return getattr(self.dialog, "device_id", "") or id(self.dialog)
 
+    def source(self, channel):
+        sources = getattr(self.dialog, "sources", None)
+        ref = sources.get(channel, ()) if isinstance(sources, dict) else ()
+        return self.device(channel), ref[2] if len(ref) >= 3 else channel
+
 
 class ExportQueue:
     def __init__(self):
@@ -94,6 +104,7 @@ class ExportQueue:
     def _dispatch(self):
         waiting = []
         busy = Counter()
+        occupied = set()
         rates = {}
         turns = 0
         last_device = {}
@@ -109,6 +120,8 @@ class ExportQueue:
                     closing = True
                 elif isinstance(event, int):
                     limit = event
+                elif isinstance(event, DownloadTimeout):
+                    rates[event.device].serial_until = perf_counter() + 120
                 elif isinstance(event, DownloadProgress):
                     rate = rates.get(event.device)
                     if rate and rate.observe(busy[event.device], event.delta, perf_counter()):
@@ -129,6 +142,7 @@ class ExportQueue:
                     job = batch.dialog
                     active -= int(downloading)
                     if downloading:
+                        occupied.remove(batch.source(ch))
                         busy[batch.device(ch)] -= 1
                         rates[batch.device(ch)].reset(perf_counter())
                     try:
@@ -160,14 +174,15 @@ class ExportQueue:
                         device = batch.device(channel)
                         return busy[device], batch.turn, last_device.get(device, 0)
 
-                    index = min(range(len(waiting)), key=priority)
-                    batch, ch = waiting[index]
-                    device = batch.device(ch)
-                    # With a global maximum of two, a blocked recorder is the
-                    # only busy one here. Any idle recorder sorts before it.
-                    if busy[device] and rates[device].serial_until > perf_counter():
+                    now = perf_counter()
+                    available = (i for i, (b, c) in enumerate(waiting)
+                                 if b.source(c) not in occupied and
+                                 (not busy[b.device(c)] or rates[b.device(c)].serial_until <= now))
+                    index = min(available, key=priority, default=None)
+                    if index is None:
                         break
-                    waiting.pop(index)
+                    batch, ch = waiting.pop(index)
+                    device = batch.device(ch)
                     if batch.future.cancelled():
                         continue
                     if not batch.future.running() and not batch.future.set_running_or_notify_cancel():
@@ -175,6 +190,7 @@ class ExportQueue:
                     turns += 1
                     batch.turn = turns
                     last_device[device] = turns
+                    occupied.add(batch.source(ch))
                     busy[device] += 1
                     rates.setdefault(device, _DeviceRate()).reset(perf_counter())
                     job = batch.dialog

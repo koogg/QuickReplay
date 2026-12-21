@@ -183,6 +183,7 @@ class DahuaSDK:
             23: "当前 SDK 不支持该操作", 25: "权限不足",
             100: "密码错误", 101: "账号不存在", 104: "账号已锁定",
             107: "连接设备超时", 108: "网络连接失败", 117: "账号或密码错误",
+            1033: "通道已打开或被占用",
         }
         detail = meanings.get(code)
         message = f"{action} · {detail}（大华 0x{error:08X}）" if detail else f"{action}（大华 0x{error:08X}）"
@@ -411,6 +412,16 @@ class DahuaSDK:
         if not self._dll.CLIENT_StopRealPlayEx(handle):
             raise self._error("停止大华预览失败")
         self._monitor.release(handle, state)
+
+    def audio_port(self, handle, playback):
+        from app.audio_probe import AudioPort
+        getter = self._dll.CLIENT_GetPlayBackPort if playback else self._dll.CLIENT_GetRealPlayPort
+        getter.argtypes = [Handle]
+        getter.restype = Int
+        return AudioPort(c.WinDLL(str(self.directory.resolve() / "play.dll")), int(getter(handle)), dahua=True)
+
+    def set_playback_sound(self, handle, enabled):
+        self.audio_port(handle, True).sound(enabled)
 
     def set_preview_sound(self, handle: int, enabled: bool) -> None:
         ok = self._dll.CLIENT_OpenSound(handle) if enabled else self._dll.CLIENT_CloseSound()
