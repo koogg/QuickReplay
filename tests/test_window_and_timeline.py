@@ -4,9 +4,9 @@ import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSettings, Qt, QTimer
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -18,6 +18,7 @@ from app.ui.main_window import MainWindow
 from app.ui.playback_panel import PlaybackTile
 from app.ui.timeline import TimelineWidget
 from app.ui.video_grid import SlotAssignment, VideoSlotWidget
+from app.ui.window_state import WindowState
 from test_client import SimulatedSDK, simulate_remux
 
 
@@ -175,7 +176,10 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_layout_restored_after_fullscreen_and_maximize(self):
         win = self.window()
-        win.resize(1270, 750)
+        # Exercise an exact round trip within the current work area, leaving
+        # room for the native frame and title bar on small Windows runners.
+        available = win.screen().availableGeometry()
+        win.resize(min(1270, available.width() - 32), min(750, available.height() - 64))
         win.main_split.setSizes([345, 900])
         win._switch_tab(1)
         panel = win.playback_panel
@@ -197,6 +201,19 @@ class WorkspaceTests(unittest.TestCase):
         QTest.qWait(60)
         self.assertEqual((other.size(), other.side_panel.width(), other.playback_panel.details_pane.width()), previous)
         self.assertFalse((self.root / "config.dat").exists())
+
+    def test_saved_window_larger_than_new_work_area(self):
+        settings = QSettings(str(self.root / "tree.ini"), QSettings.Format.IniFormat)
+        settings.setValue("window/width", 1270)
+        settings.setValue("window/height", 750)
+        # Check the requested client size before the window manager applies
+        # its own decoration and minimum-size constraints.
+        window = Mock()
+        window.screen.return_value.availableGeometry.return_value = QRect(0, 0, 1024, 728)
+        window.side_panel.minimumWidth.return_value = 280
+        window.side_panel.maximumWidth.return_value = 600
+        WindowState(settings).restore(window)
+        window.resize.assert_called_once_with(1024, 728)
 
     def test_bad_window_sizes_clamped(self):
         settings = QSettings(str(self.root / "tree.ini"), QSettings.Format.IniFormat)
