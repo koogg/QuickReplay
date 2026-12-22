@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+from hashlib import sha256
 from itertools import count
 from threading import BoundedSemaphore, Event, Lock
-from time import monotonic
+from time import monotonic, sleep
 
+from app.diagnostics import trace
 from app.preview_budget import PreviewBudget
 
 
@@ -24,9 +26,9 @@ class DeviceSDK:
         self._start_slots = {}
         self._serial_search = set()
         self._keyed_sessions = set()
+        self._export_identities = {}
         self._streams = {}
         self._audio_probes = {}
-        self._volumes = {}
         self._log = log
         self._hardware_decode = False
         self._decoder_tasks = {}
@@ -137,12 +139,13 @@ class DeviceSDK:
         result = getattr(backend, method)(native, *args, **kwargs)
         return self._register(backend, result, session=False)
 
-    def _stop(self, method, handle):
+    def export_identity(self, handle):
         with self._lock:
-            item = self._handles.pop(handle, None)
-        if item is not None:
-            backend, native = item
-            getattr(backend, method)(native)
+            return self._export_identities.get(handle)
+
+    def is_dahua(self, handle):
+        with self._lock:
+            return self._handles.get(handle, (None,))[0] is self._backends["dahua"]
 
     def uses_stream_key(self, handle):
         with self._lock:
@@ -155,6 +158,12 @@ class DeviceSDK:
         options = {"stream_key": stream_key} if stream_key else {}
         result = backend.login(host, port, username, password, **options)
         handle = self._register(backend, result.user_id)
+        serial = (result.serial_number or "").strip()
+        if serial.strip(" 0-") and serial.casefold() not in ("unknown", "未知", "n/a"):
+            identity = (vendor, host.strip().casefold(), port, serial)
+            with self._lock:
+                self._export_identities[handle] = sha256(repr(identity).encode()).hexdigest()
+        trace("登录会话", vendor=vendor, session=handle, native=result.user_id)
         if stream_key:
             with self._lock:
                 self._keyed_sessions.add(handle)
@@ -189,6 +198,7 @@ class DeviceSDK:
                 with self._lock:
                     self._handles.pop(handle, None)
                     self._keyed_sessions.discard(handle)
+                    self._export_identities.pop(handle, None)
                     self._channels.pop(handle, None)
                     self._start_slots.pop(handle, None)
                     self._serial_search.discard(handle)
@@ -253,6 +263,7 @@ class DeviceSDK:
             self._channels.clear()
             self._start_slots.clear()
             self._serial_search.clear()
+            self._export_identities.clear()
             self._streams.clear()
         if errors:
             raise ExceptionGroup("SDK 清理失败", errors)
@@ -314,20 +325,26 @@ class DeviceSDK:
             self._decoder_tasks.pop(handle, None)
             stream = self._streams.get(handle)
         if stream is not None:
-            self._volumes.pop(handle, None)
             try:
                 self._detach_probe(handle)
             except Exception as exc:
                 if self._log:
                     self._log("WARN", f"关闭音频诊断失败：{exc}")
-            if stream[1] == "stop_realplay":
-                # Keep both mappings until the vendor confirms teardown.
-                self._call("stop_realplay", handle)
-                with self._lock:
-                    self._handles.pop(handle, None)
-            else:
-                self._stop(stream[1], handle)
+            # Preview has its own retry loop. Keep both mappings on failure so
+            # logout can still drain the native handle under this channel lock.
+            attempts = 1 if stream[1] == "stop_realplay" else 2
+            for attempt in range(attempts):
+                try:
+                    self._call(stream[1], handle)
+                    break
+                except Exception as exc:
+                    if attempt + 1 == attempts:
+                        raise
+                    if self._log:
+                        self._log("WARN", f"{stream[1]} 句柄 {handle} 停止失败，正在重试：{exc}")
+                    sleep(.1)
             with self._lock:
+                self._handles.pop(handle, None)
                 self._streams.pop(handle, None)
 
     def _call_stream(self, method, handle, *args):
@@ -422,17 +439,6 @@ class DeviceSDK:
         if not stream or stream[1] not in ("stop_realplay", "stop_playback"):
             raise RuntimeError("视频连接已关闭")
         return self._call("audio_port", handle, stream[1] == "stop_playback")
-
-    def audio_volume(self, handle):
-        return self._volumes.get(handle, 100)
-
-    def set_audio_volume(self, handle, percent):
-        lock = self._stream_lock(handle)
-        if lock is None:
-            raise RuntimeError("视频连接已关闭")
-        with lock:
-            self._audio_port(handle).volume(percent)
-            self._volumes[handle] = percent
 
     def begin_audio_probe(self, handle, probe):
         lock = self._stream_lock(handle)

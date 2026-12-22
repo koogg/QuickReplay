@@ -84,7 +84,6 @@ def player_check(vendor, filename, rate):
             call("OpenFile", port, filename.encode("mbcs"))
             call("Play", port, hwnd)
             try:
-                audio.volume(0)
                 time.sleep(.25)
                 probe = PcmProbe()
                 audio.attach(probe)

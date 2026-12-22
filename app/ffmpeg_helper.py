@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 import re
 import shutil
 import subprocess
 import sys
 import time
+from threading import Thread
+from statistics import median
 from uuid import uuid4
 from pathlib import Path
 from typing import Callable
+
+from app.diagnostics import enabled, trace
+from app.media_timing import duration_matches, track_lengths, timeline_error
 
 
 def find_ffmpeg_executable() -> str | None:
@@ -40,22 +46,94 @@ def find_ffmpeg_executable() -> str | None:
     return None
 
 
-def _tools(exe, cancelled):
+class _Capture:
+    """Drain a subprocess pipe continuously, keeping headers and the error tail."""
+    LIMIT = 65536
+    MARKERS = (b"non-monotonic", b"invalid", b"no space left")
+
+    def __init__(self, pipe):
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total = 0
+        self.counts = dict.fromkeys(self.MARKERS, 0)
+        self.thread = Thread(target=self._read, args=(pipe,), daemon=True)
+        self.thread.start()
+
+    def _read(self, pipe):
+        overlap = b""
+        while block := pipe.read(32768):
+            self.total += len(block)
+            text = overlap + block.lower()
+            for marker in self.MARKERS:
+                self.counts[marker] += text.count(marker) - overlap.count(marker)
+            overlap = text[-16:]
+            take = min(len(block), self.LIMIT - len(self.head))
+            self.head.extend(block[:take])
+            self.tail.extend(block[take:])
+            del self.tail[:-self.LIMIT]
+
+    def result(self):
+        self.thread.join()
+        gap = b"\n...[truncated]...\n" if self.total > 2 * self.LIMIT else b""
+        return (self.head + gap + self.tail).decode("utf8", "replace").replace("\r\n", "\n")
+
+
+def _tools(exe, cancelled, notify=None, task=""):
     base = [exe, "-y", "-nostdin", "-hide_banner"]
 
-    def run(args: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
+    def run(args: list[str], timeout: int | None = None, *, duration=None) -> subprocess.CompletedProcess:
         cmd = [*base, *args]
-        options = dict(text=True, encoding="utf-8", errors="replace",
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if cancelled is None and timeout is not None:
-            return subprocess.run(cmd, capture_output=True, timeout=timeout, **options)
+        options = dict(creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         # Probes have a fixed deadline. Remux may run for hours on slow storage.
         output = Path(args[-1]) if timeout is None else None
         last_size = 0
         deadline = time.monotonic() + (timeout or 600)
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
+        with ExitStack() as stack:
+            monitor = output is not None and notify is not None
+            if monitor:
+                stats = output.with_suffix(".progress")
+                stack.callback(stats.unlink, missing_ok=True)
+                cmd[1:1] = ["-nostats", "-progress", str(stats)]
+                position = offset = 0
+                buffer = ""
+                speed = 0.0
+                began = time.monotonic()
+                last_ui = last_log = began - 10
+                phase = "核对视频包" if output.suffix == ".hash" else "封装 MP4"
+            process = stack.enter_context(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options))
+            out, err = _Capture(process.stdout), _Capture(process.stderr)
+            def finish():
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                out.thread.join()
+                err.thread.join()
+            stack.callback(finish)
+            if monitor:
+                trace("FFmpeg启动", task=task, pid=process.pid, phase=phase)
             while True:
                 now = time.monotonic()
+                if monitor:
+                    try:
+                        with stats.open("rb") as file:
+                            file.seek(offset)
+                            buffer += file.read(65536).decode("ascii", "ignore")
+                            offset = file.tell()
+                    except OSError:
+                        pass
+                    *rows, buffer = buffer.split("\n")
+                    buffer = buffer[-1024:]
+                    for row in rows:
+                        key, _, value = row.strip().partition("=")
+                        if key == "out_time_us" and len(value) <= 20 and value.isdigit() and int(value) > position:
+                            position = int(value)
+                            deadline = now + 600
+                        elif key == "speed":
+                            try:
+                                speed = float(value.rstrip("x"))
+                            except ValueError:
+                                speed = 0
+
                 if output is not None:
                     try:
                         size = output.stat().st_size
@@ -64,14 +142,43 @@ def _tools(exe, cancelled):
                     if size > last_size:
                         last_size = size
                         deadline = now + 600
+                if monitor and now - last_ui >= 1:
+                    last_ui = now
+                    idle = int(max(0, now + 600 - deadline))
+                    seconds = position / 1e6
+                    msg = f"{phase} · 已处理 {seconds:.1f} 秒 · {last_size / 1048576:.1f} MiB"
+                    if 0 < speed < 1e9:
+                        msg += f" · {speed:.1f}x"
+                        if duration and duration > seconds:
+                            msg += f" · 预计剩余 {int((duration-seconds)/speed)} 秒"
+                    if idle >= 60:
+                        msg += f" · {'可能停滞' if idle >= 180 else '进度异常'} {idle} 秒"
+                    notify(min(97, 88 + int(10 * seconds / duration)) if duration else 88, msg)
+                    if enabled() and now - last_log >= 10:
+                        last_log = now
+                        try:
+                            free = shutil.disk_usage(output.parent).free
+                        except OSError:
+                            free = None
+                        trace("FFmpeg运行", task=task, pid=process.pid, phase=phase, seconds=seconds,
+                              speed=speed, size=last_size, free=free, idle=idle, elapsed=int(now-began))
                 stopped = cancelled is not None and cancelled()
                 if stopped or now >= deadline:
+                    trace("FFmpeg终止", task=task, cancelled=stopped, timeout=not stopped, size=last_size)
                     process.kill()
-                    process.communicate()
+                    process.wait()
                     return subprocess.CompletedProcess(cmd, process.returncode, "", "已取消导出" if stopped else "封装超时")
                 try:
-                    stdout, stderr = process.communicate(timeout=0.25)
-                    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+                    process.wait(timeout=0.25)
+                    stdout, stderr = out.result(), err.result()
+                    if monitor:
+                        trace("FFmpeg退出", task=task, code=process.returncode,
+                              dts=err.counts[b"non-monotonic"], invalid=err.counts[b"invalid"],
+                              disk_full=bool(err.counts[b"no space left"]), stderr_bytes=err.total,
+                              size=output.stat().st_size if output.exists() else 0)
+                    result = subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+                    result.non_monotonic = bool(err.counts[b"non-monotonic"])
+                    return result
                 except subprocess.TimeoutExpired:
                     continue
 
@@ -83,6 +190,10 @@ def _tools(exe, cancelled):
             match = re.search(r"Input #0, mpeg,.*?Duration: [^,]+, start: (-?[\d.]+)", report, re.S)
             return float(match[1]) if match else None
         streams = re.findall(r"^\s*Stream #0:[^\n]*?: (Video|Audio): ([^\r\n]+)", report, re.M)
+        if enabled() and task:
+            trace("媒体探测", task=task, role="输出" if path.name.startswith(".remux_") else "源文件",
+                  demuxer=re.findall(r"^Input #0, ([\w,]+), from ", report, re.M)[:1],
+                  timing=re.findall(r"(?:start: -?[0-9.]+|[0-9.]+[kM]? (?:fps|tbr|tbn)|[0-9]{2,5}x[0-9]{2,5})", report)[:24])
         audio = [text.split()[0] for kind, text in streams if kind == "Audio"]
         signature = []
         for kind, text in streams:
@@ -93,6 +204,27 @@ def _tools(exe, cancelled):
         return signature, audio, seconds
 
     return run, inspect
+
+
+def _sample_packets(run, path, task, role, cancelled):
+    # Bounded stream-copy probes. Only numeric timestamps are retained, never packet data.
+    first = None
+    for location, seek in (("开头", []), ("尾部", ["-sseof", "-2"])):
+        if cancelled and cancelled():
+            return
+        try:
+            probe = run(["-v", "error", *seek, "-copyts", "-i", str(path), "-map", "0:v:0",
+                         "-c:v", "copy", "-frames:v", "32", "-f", "framecrc", "-"], timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            trace("时间戳抽样失败", task=task, role=role, location=location)
+            continue
+        rows = re.findall(r"^0,\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),", probe.stdout, re.M)
+        scale = re.search(r"#tb 0: (\d+/\d+)", probe.stdout)
+        if seek and rows and rows == first:
+            trace("尾部定位未确认", task=task, role=role, reason="时间戳与开头相同")
+        first = rows
+        trace("视频包抽样", task=task, role=role, location=location, code=probe.returncode,
+              time_base=scale[1] if scale else None, dts_pts_duration=rows)
 
 
 def probe_segment(path, exe, cancelled):
@@ -164,6 +296,65 @@ def _volume_sources(files, lengths, inspect):
     return sources
 
 
+def _identical_files(left, right, cancelled):
+    if left.stat().st_size != right.stat().st_size:
+        return False
+    with left.open("rb") as a, right.open("rb") as b:
+        while chunk := a.read(1024 * 1024):
+            if cancelled and cancelled():
+                raise ValueError("已取消导出")
+            if chunk != b.read(len(chunk)):
+                return False
+    return True
+
+
+def _check_slices(lengths, expected, cancelled, invalid_slice=None):
+    # A recorder can split one time request into several native volumes.
+    groups = {}
+    for path, seconds in lengths.items():
+        groups.setdefault(path.parent, []).append((path, seconds))
+    if len(groups) != len(expected):
+        raise ValueError("实际下载时段数量与录像索引不符")
+    previous = None
+    for i, (group, seconds) in enumerate(zip(groups.values(), expected), 1):
+        total = sum(length for _, length in group)
+        if not duration_matches(total, seconds):
+            if invalid_slice:
+                invalid_slice(i-1)
+            raise ValueError(f"第 {i} 段预计有效录像 {seconds:.1f} 秒，实际 {total:.1f} 秒，可能缺失或重叠")
+        if previous and len(group) == len(previous) and all(
+                _identical_files(left, right, cancelled) for (left, _), (right, _) in zip(previous, group)):
+            if invalid_slice:
+                invalid_slice(i-2)
+                invalid_slice(i-1)
+            raise ValueError(f"第 {i-1}、{i} 段内容完全重复，无法确认录像连续性")
+        previous = group
+
+
+def _check_samples(run, path, length, task, cancelled):
+    rates = []
+    for offset in sorted({0, length / 2, max(0, length - 2)} if length >= 4 else {0}):
+        if cancelled and cancelled():
+            raise ValueError("已取消导出")
+        result = run(["-v", "error", "-xerror", "-ss", str(offset), "-i", str(path),
+                      "-map", "0:v:0", "-frames:v", "16", "-an", "-fps_mode", "passthrough",
+                      "-enc_time_base", "1:1000000", "-vf", "scale=64:-2", "-f", "framecrc", "-"],
+                     timeout=30)
+        pts = [int(x) for x in re.findall(r"^0,\s*-?\d+,\s*(-?\d+),", result.stdout, re.M)]
+        if result.returncode or not pts:
+            raise ValueError(f"录像 {offset:.1f} 秒处解码失败，请检查录像数据、码流密钥及编码")
+        steps = [b-a for a, b in zip(pts, pts[1:])]
+        if any(step <= 0 for step in steps):
+            raise ValueError(f"录像 {offset:.1f} 秒处的画面时间戳未递增")
+        if len(steps) >= 5:
+            fps = 1_000_000 / median(steps)
+            rates.append(fps)
+            trace("视频帧间隔抽样", task=task, position=offset, fps=round(fps, 2))
+    # Avoid treating a low or variable frame rate alone as corrupted video.
+    if rates and (median(rates) > 240 or (max(rates) > 120 and max(rates) > 4 * min(rates))):
+        raise ValueError(f"视频时间戳异常，抽样帧率最高 {max(rates):.1f} fps，可能出现快进")
+
+
 def remux_to_mp4(
     input_path: Path,
     output_path: Path,
@@ -175,6 +366,10 @@ def remux_to_mp4(
     verify_frame: bool = False,
     probes: dict | None = None,
     expected_seconds: float | None = None,
+    requested_seconds: float | None = None,
+    slice_seconds: tuple = (),
+    invalid_slice=None,
+    progress=None, task="", dahua_seconds=None,
 ) -> tuple[bool, str]:
     """Copy video and retain every audio track in a compatible MP4."""
     exe = ffmpeg_exe or find_ffmpeg_executable()
@@ -185,7 +380,9 @@ def remux_to_mp4(
     tmp_out = output_path.with_name(f".remux_{uuid4().hex}.mp4")
     report = tmp_out.with_suffix(".hash")
     manifest = tmp_out.with_suffix(".ffconcat")
-    run, inspect_file = _tools(exe, cancelled)
+    run, inspect_file = _tools(exe, cancelled, progress, task)
+    if progress:
+        progress(86, "正在分析录像格式和分片…")
 
     def inspect(path):
         if probes and path in probes:
@@ -196,16 +393,28 @@ def remux_to_mp4(
         return inspect_file(path)
 
     try:
+        requested = requested_seconds or dahua_seconds or expected_seconds
+        expected = expected_seconds or requested
+        gap = ""
         if cancelled and cancelled():
             return False, "已取消导出"
         signature, audio, duration = inspect(input_path)
+        if dahua_seconds is not None and enabled():
+            _sample_packets(run, input_path, task, "源文件", cancelled)
+            if parts:
+                _sample_packets(run, parts[-1], task, "末分片", cancelled)
         source = ["-xerror", "-i", str(input_path)]
         repaired = False
         if parts:
             if not duration or not any(kind == "Video" for kind, _ in signature):
+                if invalid_slice and not (cancelled and cancelled()):
+                    invalid_slice(0)
                 return False, "无法确认首段录像的时长或视频格式"
             lengths = {input_path: duration}
             for index, part in enumerate((input_path, *parts)):
+                if progress:
+                    progress(86 + index * 2 // (len(parts)+1), f"分析分片 {index+1}/{len(parts)+1}")
+                trace("分析分片", task=task, index=index+1, total=len(parts)+1)
                 if cancelled and cancelled():
                     return False, "已取消导出"
                 relative = part.relative_to(input_path.parent).as_posix()
@@ -214,9 +423,13 @@ def remux_to_mp4(
                 if index:
                     other, _, seconds = inspect(part)
                     if other != signature or not seconds:
+                        if invalid_slice and not (cancelled and cancelled()):
+                            invalid_slice(int(part.parent.name[5:]) if part.parent != input_path.parent else 0)
                         return False, "录像分片格式不一致或时长未知"
                     duration += seconds
                     lengths[part] = seconds
+            if slice_seconds:
+                _check_slices(lengths, slice_seconds, cancelled, invalid_slice)
             sources = _volume_sources((input_path, *parts), lengths, inspect_file)
             if log_cb:
                 log_cb(f"{len(parts)+1} 个文件，按 {len(sources)} 段读取，预计 {duration:.2f} 秒")
@@ -232,8 +445,14 @@ def remux_to_mp4(
                 source = ["-xerror", "-protocol_whitelist", "file,concat,subfile", "-f", "concat",
                           "-safe", "0", "-i", str(manifest)]
 
-        if expected_seconds and (not duration or abs(duration - expected_seconds) > max(2, expected_seconds * .002)):
-            return False, "分片总时长与请求时段不符，请检查下载是否完整"
+        if enabled():
+            codecs = [(kind, token) for kind, text in signature for token in text.split()[:1]
+                      if re.fullmatch(r"[a-zA-Z0-9_]{1,32}", token)]
+            trace("源录像", task=task, seconds=duration, parts=len(parts)+1, requested=dahua_seconds, codecs=codecs)
+        if not parts and len(slice_seconds) > 1:
+            return False, "缺少下载时段，未生成 MP4"
+        if expected and duration and not duration_matches(duration, expected):
+            return False, f"预计有效录像 {expected:.1f} 秒，源录像 {duration:.1f} 秒，请检查下载是否完整"
         # Optional mapping covers silent recordings without a failed first encode.
         codec = ["-c:a", "aac"]
         for i, name in enumerate(audio):
@@ -241,11 +460,11 @@ def remux_to_mp4(
                 codec.extend([f"-c:a:{i}", "copy"])
         if log_cb:
             log_cb("正在封装 MP4，保留视频及兼容的 AAC 音轨")
-        args = ["-loglevel", "error", *source, "-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"]
+        args = ["-loglevel", "warning" if enabled() else "error", *source, "-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"]
         def encode(audio_codec):
             nonlocal repaired
-            result = run([*args, *audio_codec, str(tmp_out)])
-            if not result.returncode or "Non-monotonic DTS" not in result.stderr:
+            result = run([*args, *audio_codec, str(tmp_out)], duration=duration)
+            if not result.returncode or not getattr(result, "non_monotonic", "non-monotonic" in result.stderr.lower()):
                 return result
             if log_cb:
                 log_cb("检测到 DTS 异常，正在核对视频包时间戳及内容")
@@ -254,15 +473,24 @@ def remux_to_mp4(
                          "-f", "framehash", str(report)])
             if check.returncode:
                 return check
-            duplicates = _duplicate_packets(report, cancelled)
+            try:
+                duplicates = _duplicate_packets(report, cancelled)
+            except ValueError as exc:
+                trace("视频包核对失败", task=task, reason=str(exc)[:100])
+                raise
+            trace("视频包核对完成", task=task, duplicates=len(duplicates))
             if not duplicates:
-                return result
+                if audio:
+                    # The DTS error may belong to an AAC packet at the cut.
+                    # Let the normal audio transcode fallback run.
+                    return result
+                raise ValueError("视频时间戳异常，未找到可安全移除的重复包")
             if log_cb:
                 log_cb(f"确认 {len(duplicates)} 个重复视频包，位置（秒）" +
                        ", ".join(f"{pos:.3f}" for _, pos in duplicates))
             drop = "+".join(f"eq(n,{index})" for index, _ in duplicates)
             repaired = True
-            return run([*args, "-bsf:v", f"noise=drop='{drop}'", *audio_codec, str(tmp_out)])
+            return run([*args, "-bsf:v", f"noise=drop='{drop}'", *audio_codec, str(tmp_out)], duration=duration)
 
         result = encode(codec)
         copied = "copy" in codec
@@ -271,13 +499,29 @@ def remux_to_mp4(
             result = encode(["-c:a", "aac"])
             copied = False
         if result.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-            if parts or repaired or expected_seconds:
+            if progress:
+                progress(98, "正在校验 MP4 时长及音轨…")
+            if parts or repaired or expected or verify_frame:
                 output, tracks, length = inspect(tmp_out)
-                if (not any(k == "Video" for k, _ in output) or len(tracks) != len(audio) or not length or not duration
-                        or abs(length - duration) > max(1, duration * 0.002)):
-                    return False, "合并后时长或音轨校验失败"
+                if dahua_seconds is not None and enabled():
+                    _sample_packets(run, tmp_out, task, "输出", cancelled)
+                media = track_lengths(tmp_out)
+                error = timeline_error(requested, duration, length, media, covered=expected)
+                trace("时间轴校验", task=task, requested=requested, expected=expected, source=duration,
+                      container=length, tracks=media, error=error)
+                if error:
+                    return False, error
+                if (not any(k == "Video" for k, _ in output) or len(tracks) != len(audio)
+                        or len(media.get("soun", ())) != len(audio)):
+                    return False, "封装后视频或音轨数量校验失败"
+                if requested and expected < requested:
+                    gap = f"存在录像空档，请求 {requested:.1f} 秒，实际录像 {length:.1f} 秒。"
+                _check_samples(run, tmp_out, length, task, cancelled)
                 boundary = 0
-                for part in (input_path, *parts[:-1]) if parts else ():
+                for i, part in enumerate((input_path, *parts[:-1]) if parts else ()):
+                    if progress:
+                        progress(98, f"校验分片交界 {i+1}/{len(parts)}")
+                    trace("校验分片交界", task=task, index=i+1, count=len(parts))
                     boundary += lengths[part]
                     probe = run(["-v", "error", "-xerror", "-ss", str(max(0, boundary - 1)),
                                  "-i", str(tmp_out), "-t", "2", "-map", "0:v:0", "-f", "framecrc", "-"],
@@ -288,23 +532,16 @@ def remux_to_mp4(
                     log_cb(f"封装校验通过，时长 {length:.2f} 秒，音轨 {len(tracks)} 路")
             if cancelled and cancelled():
                 return False, "已取消导出"
-            if verify_frame or repaired:
-                # Stream copy can succeed on encrypted payload. Decode one frame
-                # before publishing, without passing any key to the child process.
-                probe = run(["-v", "error", "-i", str(tmp_out), "-map", "0:v:0", "-frames:v", "1",
-                             "-an", "-f", "framecrc", "-"], timeout=30)
-                if probe.returncode or not re.search(r"^\s*0,", probe.stdout, re.M):
-                    return False, "无法解码导出录像首帧，请核对码流密钥及录像编码"
-                if cancelled and cancelled():
-                    return False, "已取消导出"
+            if progress:
+                progress(99, "校验通过，正在保存…")
             tmp_out.replace(output_path)
             if copied and all(name == "aac" for name in audio):
-                return True, "已导出 MP4，直接保留 AAC 音轨"
+                return True, gap + "已导出 MP4，直接保留 AAC 音轨"
             if audio:
-                return True, "已导出 MP4，音轨已转为 AAC"
-            return True, "已导出 MP4，源录像未检测到音轨"
+                return True, gap + "已导出 MP4，音轨已转为 AAC"
+            return True, gap + "已导出 MP4，源录像未检测到音轨"
         detail = (result.stderr or result.stdout).strip()
-        return False, f"MP4 封装失败：{detail or result.returncode}"
+        return False, f"MP4 封装失败：{detail[-1024:] or result.returncode}"
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return False, f"MP4 封装失败：{exc}"
     finally:

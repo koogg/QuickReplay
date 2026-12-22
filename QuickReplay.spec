@@ -1,5 +1,5 @@
 from pathlib import Path
-import json
+import runpy
 
 import imageio_ffmpeg
 import PySide6
@@ -12,15 +12,8 @@ from PyInstaller.utils.win32.versioninfo import (
 
 
 root = Path(SPECPATH)
-app_info = json.loads((root / "app_info.json").read_text(encoding="utf-8-sig"))
-title = app_info["title"].strip()
-version = app_info["version"].strip()
-if not title:
-    raise ValueError("app_info.json title must be nonempty")
-parts = tuple(map(int, version.split(".")))
-if not 1 <= len(parts) <= 4 or any(not 0 <= part <= 65535 for part in parts):
-    raise ValueError("app_info.json version must contain one to four Windows version numbers")
-version_numbers = parts + (0,) * (4 - len(parts))
+release_info = runpy.run_path(str(root / "app" / "app_info.py"))["release_info"]
+title, version, version_numbers = release_info(root / "app_info.json")
 build_info = Path(CONF["workpath"]) / "_quickreplay_build_info.py"
 build_info.write_text(f"TITLE = {title!r}\nVERSION = {version!r}\n", encoding="utf-8")
 

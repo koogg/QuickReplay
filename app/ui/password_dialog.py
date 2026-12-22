@@ -3,10 +3,13 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QDate, QUrl
+from PySide6.QtGui import QDesktopServices
+from app import diagnostics
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -464,6 +467,9 @@ class SecurityDialog(QDialog):
         self.theme_choice.addItem("浅色 · 雾蓝", "light")
         self.theme_choice.setCurrentIndex(self.theme_choice.findData(config.theme))
         startup_form.addRow("界面主题", self.theme_choice)
+        self.debug_mode = QCheckBox("启用调试模式（保存后生效，保留 7 天，最多 500 MiB）")
+        self.debug_mode.setChecked(config.debug_mode)
+        startup_form.addRow("日志与诊断", self.debug_mode)
         self.remember_grid = QCheckBox("记住上次普通预览分屏（取消后使用固定默认分屏）")
         self.remember_grid.setChecked(config.remember_grid)
         preview_form.addRow("分屏策略", self.remember_grid)
@@ -621,6 +627,33 @@ class SecurityDialog(QDialog):
         maintenance = QFormLayout()
         maintenance.addRow("本机日志保留", self.retention_spin)
         layout.addLayout(maintenance)
+        dates = QHBoxLayout()
+        today = QDate.currentDate()
+        first, last = QDateEdit(today.addDays(-6)), QDateEdit(today)
+        for control in (first, last):
+            control.setCalendarPopup(True)
+            control.setDisplayFormat("yyyy-MM-dd")
+            dates.addWidget(control)
+        export = QPushButton("导出调试日志…")
+        folder = QPushButton("打开日志目录")
+        dates.addWidget(export)
+        dates.addWidget(folder)
+        maintenance.addRow("诊断日期", dates)
+        folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(diagnostics.directory))))
+
+        def save_debug():
+            path, _ = QFileDialog.getSaveFileName(self, "导出调试日志", "QuickReplay-debug.zip", "ZIP (*.zip)")
+            if path:
+                try:
+                    diagnostics.archive(path, first.text(), last.text())
+                except FileExistsError:
+                    QMessageBox.warning(self, "导出调试日志", "文件已存在，请选择新文件名。")
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "导出调试日志", str(exc))
+                else:
+                    QMessageBox.information(self, "导出调试日志", "已导出所选日期的调试日志。")
+
+        export.clicked.connect(save_debug)
         layout.addStretch()
         tabs.addTab(page, "系统维护")
 
@@ -1077,5 +1110,6 @@ class SecurityDialog(QDialog):
         self.config.capture_dir = self.capture_path.text()
         self.config.set_startup_connect_mode(str(self.startup_choice.currentData()))
         self.config.suspend_live_on_playback = self.suspend_live.isChecked()
+        self.config.debug_mode = self.debug_mode.isChecked()
         self.config.log_retention_days = int(self.retention_spin.value())
         super().accept()

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 
+from app import diagnostics
 from app.config import DEFAULT_LOG_RETENTION_DAYS, LOG_RETENTION_RANGE
 from app.hcnetsdk import HikSDK
 
@@ -18,6 +19,9 @@ class RuntimeLogs(QObject):
     def __init__(self, data_dir: Path, parent=None, *, retention_days: int = DEFAULT_LOG_RETENTION_DAYS):
         super().__init__(parent)
         self._writer = None
+        self._debug_file = None
+        self._debug_size = 0
+        self._next_scan = 0
         self._guard = Lock()
         self._pending = Queue()
         self.app_dir = data_dir / "logs"
@@ -62,9 +66,13 @@ class RuntimeLogs(QObject):
     def write(self, level: str, message: str) -> None:
         now = datetime.now()
         path = self.app_dir / f"client-{now:%Y-%m-%d}.log"
+        if level == "DEBUG":
+            path = self.app_dir / f"debug-{now:%Y-%m-%d-%H}0000.log"
         line = f"{now:%Y-%m-%d %H:%M:%S} [{level}] {message}\n"
         with self._guard:
             if self._writer is not None:
+                if level == "DEBUG" and self._pending.qsize() >= 4096:
+                    return
                 self._pending.put((path, line, level == "ERROR"))
                 return
             self._append(path, [line])
@@ -72,8 +80,28 @@ class RuntimeLogs(QObject):
     def _append(self, path, lines):
         try:
             self.app_dir.mkdir(parents=True, exist_ok=True)
+            debug = path.name.startswith("debug-")
+            if debug:
+                if self.app_dir.is_symlink() or self.app_dir.is_junction() or path.is_symlink():
+                    return
+                if self._debug_file and self._debug_file.name[:19] == path.name[:19]:
+                    path = self._debug_file
+                if path.exists() and path.stat().st_size >= 8 * 1024 * 1024:
+                    path = path.with_name(f"debug-{datetime.now():%Y-%m-%d-%H%M%S}.log")
+                    self._debug_file = path
+                if path.is_symlink():
+                    return
             with path.open("a", encoding="utf-8") as log:
+                if debug:
+                    before = log.tell()
                 log.writelines(lines)
+                if debug:
+                    self._debug_size += max(0, log.tell() - before)
+            if debug:
+                now = monotonic()
+                if now >= self._next_scan or self._debug_size > diagnostics.LIMIT:
+                    self._debug_size = diagnostics.prune(self.app_dir, datetime.now())
+                    self._next_scan = now + 60
         except OSError as exc:
             print(f"写入客户端日志失败：{exc}", file=sys.stderr)
 
@@ -115,6 +143,7 @@ class RuntimeLogs(QObject):
             except (OSError, RuntimeError) as exc:
                 self.write("WARN", f"切换 SDK 日志目录失败：{exc}")
 
+        diagnostics.prune(self.app_dir, now)
         cutoff = (now - timedelta(days=self.retention_days)).timestamp()
         self._prune(self.app_dir, cutoff, "client-*.log")
         self._prune(self.sdk_root, cutoff, "SdkLog_*.log")

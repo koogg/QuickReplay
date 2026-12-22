@@ -7,13 +7,14 @@
 import argparse
 import io
 import json
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+
+from app.app_info import release_info
 
 
 ROOT = Path(__file__).resolve().parent
@@ -54,7 +55,7 @@ def run(*command: str) -> None:
 
 
 def check_prerequisites() -> str:
-    for path in (SPEC, ROOT / "app" / "assets" / "quickreplay.ico",
+    for path in (SPEC, ROOT / "README.md", ROOT / "app" / "assets" / "quickreplay.ico",
                  ROOT / "sdk" / "hikvision-6.1.11.40" / "HCNetSDK.dll",
                  ROOT / "sdk" / "dahua" / "dhnetsdk.dll"):
         if not path.is_file():
@@ -105,12 +106,7 @@ def clean() -> None:
 
 
 def build() -> None:
-    app_info = json.loads((ROOT / "app_info.json").read_text(encoding="utf-8-sig"))
-    version = app_info.get("version") if isinstance(app_info, dict) else None
-    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){0,3}", version):
-        raise ValueError("app_info.json 中的 version 必须是由点分隔的一到四段数字。")
-    if any(int(part) > 65535 for part in version.split(".")):
-        raise ValueError("app_info.json 中的版本号每段不得超过 65535。")
+    _, version, _ = release_info(ROOT / "app_info.json")
 
     python = check_prerequisites()
     clean()
@@ -119,6 +115,8 @@ def build() -> None:
     if not executable.is_file() or not (APP_DIR / "_internal").is_dir():
         raise FileNotFoundError("构建完成但未找到 QuickReplay.exe 或 _internal 运行组件。")
     (APP_DIR / "Data").mkdir(exist_ok=True)
+    readme = APP_DIR / "README.md"
+    shutil.copyfile(ROOT / "README.md", readme)
 
     archive = DIST / f"QuickReplay-{version}-windows-x64.zip"
     with NamedTemporaryFile(dir=DIST, suffix=".zip", delete=False) as file:
@@ -126,7 +124,7 @@ def build() -> None:
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as package:
             package.mkdir("QuickReplay/Data/")
-            for path in (executable, *sorted((APP_DIR / "_internal").rglob("*"))):
+            for path in (executable, readme, *sorted((APP_DIR / "_internal").rglob("*"))):
                 if path.is_file():
                     package.write(path, path.relative_to(DIST))
         # Do not replace the last good archive until the extracted copy runs.
@@ -164,11 +162,17 @@ def main() -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="打包 QuickReplay Windows 目录版及 ZIP")
-    parser.add_argument("--clean", action="store_true", help="仅清理构建缓存和目录产物")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--clean", action="store_true", help="仅清理构建缓存和目录产物")
+    mode.add_argument("--prepare", action="store_true", help="校验发布信息并准备构建依赖，不清理或生成发布包")
     args = parser.parse_args()
     try:
         if args.clean:
             clean()
+        elif args.prepare:
+            _, version, _ = release_info(ROOT / "app_info.json")
+            check_prerequisites()
+            print(f"[build] QuickReplay {version} 构建依赖检查通过")
         else:
             build()
     except (OSError, ValueError, BadZipFile, subprocess.SubprocessError) as exc:

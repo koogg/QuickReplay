@@ -9,6 +9,7 @@ from threading import Lock
 from time import monotonic
 from typing import Callable
 
+from app.diagnostics import enabled, trace
 from app.preview_activity import PreviewActivity, PreviewMonitor
 
 from app.hcnetsdk import (
@@ -107,15 +108,20 @@ def _decode_device_text(data: bytes) -> str:
 class DahuaSDK:
     """Win64 NetSDK adapter for direct TCP connections."""
 
+    STATE_TTL = 60
+
     def __init__(self, directory: Path | None = None):
         self.directory = directory or Path(__file__).resolve().parent.parent / "sdk" / "dahua"
         self._dll = None
         self.preview_buffer = 0
         self.video_log = None
         self._state_errors = {}
+        self._state_backoff = {}
+        self._confirmed_at = {}
         self._directory_handle = None
         self._init_lock = Lock()
         self._callbacks = {}
+        self._callback_owners = {}
         self._play_ranges = {}
         self._states: dict[tuple[str, int], list[int]] = {}
         self._monitor = PreviewMonitor()
@@ -195,9 +201,12 @@ class DahuaSDK:
                 self._dll.CLIENT_Cleanup()
                 self._dll = None
                 self._callbacks.clear()
+                self._callback_owners.clear()
                 self._states.clear()
                 self._play_ranges.clear()
                 self._state_errors.clear()
+                self._state_backoff.clear()
+                self._confirmed_at.clear()
                 self._monitor.streams.clear()
                 self._directory_handle.close()
                 self._directory_handle = None
@@ -225,12 +234,15 @@ class DahuaSDK:
             raise self._error(f"登录 {host}:{port} 失败")
         try:
             count = result.info.channels
+            trace("大华登录成功", native=handle, kind=result.info.kind, channels=count)
             if not 0 <= count <= 1024:
                 raise DahuaSDKError("设备返回的通道数量无效")
             # Query both recorded stream types, with all recording reasons enabled.
             self._dll.CLIENT_SetDeviceMode(handle, 6, c.byref(Int(0)))
             self._dll.CLIENT_SetDeviceMode(handle, 8, c.byref(Int(RECORD_ALL)))
             states = self._channel_states(handle, count)
+            now = monotonic()
+            self._confirmed_at[handle] = {n: now for n, state in states.items() if state in (2, 3, 5)}
             channels = [
                 ChannelInfo(
                     n, f"通道{n + 1}", states.get(n) not in (3, 5),
@@ -313,28 +325,51 @@ class DahuaSDK:
             query.channels[:query.count] = requested
         result = _CameraStateOut(c.sizeof(_CameraStateOut), 0, count, items)
         timeout = 2000 if requested is None else 1000
+        began = monotonic()
+        mode = "全部" if requested is None else requested
         if not self._dll.CLIENT_QueryDevInfo(handle, 0x0E, c.byref(query), c.byref(result), None, timeout):
-            return {}, f"SDK 错误 {self._dll.CLIENT_GetLastError()}"
+            code = self._dll.CLIENT_GetLastError()
+            trace("大华通道查询失败", native=handle, requested=mode, code=f"0x{code & 0xffffffff:08X}",
+                  ms=int((monotonic()-began)*1000))
+            return {}, f"SDK 错误 {code}", code & 0xffffffff
         states = {}
         for item in items[:max(0, min(count, result.count))]:
             if 0 <= item.channel < count and 0 <= item.state <= 5:
                 if item.state >= 2 or item.channel not in states:
                     states[item.channel] = item.state
-        return states, f"返回 {result.count} 项"
+        if enabled():
+            trace("大华通道查询", native=handle, requested=mode, count=result.count, capacity=count,
+                  ms=int((monotonic()-began)*1000), sizes=(query.size, result.size, c.sizeof(_CameraState)),
+                  raw=[(row.channel, row.state) for row in items[:max(0, min(count, result.count))]])
+        return states, f"返回 {result.count} 项", None
 
     def _channel_states(self, handle: int, count: int) -> dict[int, int]:
         if not count:
             return {}
-        states, reason = self._read_states(handle, count)
+        failures, retry_at = self._state_backoff.get(handle, (0, 0))
+        if retry_at and monotonic() < retry_at:
+            return {}
+        states, reason, error = self._read_states(handle, count)
+        fallback_error = None
         # Some recorders omit channels in all-channel mode. Retry in one bounded
         # request and never replace a definitive result with a partial reply.
         missing = [n for n in range(count) if states.get(n, 0) < 2]
         if missing:
-            extra, detail = self._read_states(handle, count, missing)
+            extra, detail, fallback_error = self._read_states(handle, count, missing)
             for n in missing:
                 if n in extra:
                     states[n] = extra[n]
             reason += f"，按编号补查 {len(missing)} 路，{detail}"
+        # Only suppress this repeated pair of failures. Device time checks,
+        # live data and expiry of previously known states remain independent.
+        if error == fallback_error == 0x8000004F:
+            failures += 1
+            delay = (0, 60, 120, 240, 300)[min(failures - 1, 4)]
+            self._state_backoff[handle] = failures, monotonic() + delay
+            if delay:
+                trace("大华通道状态查询退避", native=handle, seconds=delay)
+        else:
+            self._state_backoff.pop(handle, None)
         unresolved = [n + 1 for n in missing if states.get(n, 0) < 2]
         if not unresolved:
             self._state_errors.pop(handle, None)
@@ -348,9 +383,20 @@ class DahuaSDK:
     def logout(self, handle: int) -> None:
         if self._dll is not None:
             owned = self._monitor.owned(handle)
+            callbacks = [(key, self._callbacks.get(key)) for key, owner in
+                         self._callback_owners.copy().items() if owner == handle]
             if not self._dll.CLIENT_Logout(handle):
                 raise self._error("注销大华设备失败")
+            for key, callback in callbacks:
+                if self._callbacks.get(key) is callback and self._callback_owners.get(key) == handle:
+                    self._callback_owners.pop(key, None)
+                    self._callbacks.pop(key, None)
+                    self._states.pop(key, None)
+                    if key[0] == "play":
+                        self._play_ranges.pop(key[1], None)
             self._state_errors.pop(handle, None)
+            self._confirmed_at.pop(handle, None)
+            self._state_backoff.pop(handle, None)
             for stream, state in owned:
                 self._monitor.release(stream, state)
 
@@ -384,6 +430,17 @@ class DahuaSDK:
             or is_suspicious_channel_name(known[n].name)
         }
         now = monotonic()
+        confirmed = self._confirmed_at.setdefault(handle, {})
+        for number, state in states.items():
+            if state in (2, 3, 5):
+                confirmed[number] = now
+            else:
+                confirmed.pop(number, None)
+        # Missing rows may keep a recent observation, never renew its age.
+        for number, channel in known.items():
+            if number not in states and channel.status_known and now - confirmed.setdefault(number, now) >= self.STATE_TTL:
+                states[number] = 0
+                confirmed.pop(number)
         names = {}
         if missing_names and (now >= login.name_refresh_due or missing_names.difference(known)):
             names = self._channel_names(handle)
@@ -531,6 +588,7 @@ class DahuaSDK:
         if not play:
             raise self._error("启动大华回放失败")
         self._callbacks["play", play] = progress
+        self._callback_owners["play", play] = handle
         self._states["play", play] = state
         self._play_ranges[play] = (start.replace(microsecond=0), end.replace(microsecond=0))
         return play
@@ -574,7 +632,8 @@ class DahuaSDK:
     def stop_playback(self, handle: int) -> None:
         interval = self._play_ranges.pop(handle, None)
         try:
-            self._stop_with_callback("play", handle, self._dll.CLIENT_StopPlayBack)
+            if not self._stop_with_callback("play", handle, self._dll.CLIENT_StopPlayBack):
+                raise self._error("停止大华回放失败")
         finally:
             if interval and ("play", handle) in self._callbacks:
                 self._play_ranges.setdefault(handle, interval)
@@ -583,14 +642,18 @@ class DahuaSDK:
         # Keep the ctypes callback alive during stop, without deleting a reused handle.
         key = (kind, handle)
         callback = self._callbacks.pop(key, None)
+        owner = self._callback_owners.pop(key, None)
         state = self._states.pop(key, None)
         stopped = False
         try:
             stopped = stop(handle)
+            return stopped
         finally:
             if not stopped and callback is not None:
                 self._callbacks.setdefault(key, callback)
                 self._states.setdefault(key, state)
+                if owner is not None:
+                    self._callback_owners.setdefault(key, owner)
 
     def start_download_by_time(self, handle: int, channel: int, start: datetime, end: datetime, path: Path) -> int:
         state = [0]
@@ -606,6 +669,7 @@ class DahuaSDK:
         if not download:
             raise self._error("启动大华录像下载失败")
         self._callbacks["download", download] = progress
+        self._callback_owners["download", download] = handle
         self._states["download", download] = state
         return download
 
@@ -613,4 +677,5 @@ class DahuaSDK:
         return self._states.get(("download", handle), [200])[0]
 
     def stop_download(self, handle: int) -> None:
-        self._stop_with_callback("download", handle, self._dll.CLIENT_StopDownload)
+        if not self._stop_with_callback("download", handle, self._dll.CLIENT_StopDownload):
+            raise self._error("停止大华下载失败")

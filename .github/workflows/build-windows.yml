@@ -80,12 +80,12 @@ jobs:
             throw "Visual C++ 2008 runtime installation failed: $($process.ExitCode)"
           }
 
-      - name: Build Windows package
+      - name: Prepare Windows build and test dependencies
         if: steps.version.outputs.build == 'true'
         run: |
           python -m venv .venv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\.venv\Scripts\python.exe build.py
+          .\.venv\Scripts\python.exe build.py --prepare
 
       - name: Check Windows DPAPI
         if: steps.version.outputs.build == 'true'
@@ -104,6 +104,10 @@ jobs:
           if ($testExit -ne 0) {
             throw "Windows regression process failed (exit code $testExit)."
           }
+
+      - name: Build Windows package
+        if: steps.version.outputs.build == 'true'
+        run: .\.venv\Scripts\python.exe build.py
 
       - name: Verify the packaged executable
         id: verify

@@ -12,8 +12,12 @@ class VideoSurface(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet("background-color: #000000;")
+        # The SDK paints directly into this HWND. Keep it out of the parent's
+        # backing store and never flush a stale Qt background over a video
+        # frame. The placeholder, controls and 3D rubber band are separate.
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setUpdatesEnabled(False)
         self._zoom3d_mode = False
         self._zoom3d_origin: QPoint | None = None
         self._zoom3d_band: QRubberBand | None = None

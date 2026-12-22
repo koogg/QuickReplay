@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from random import uniform
 from time import monotonic
 from typing import Literal
 
@@ -92,6 +93,9 @@ class _DeviceWatch:
     status_fallback: bool = False
     clock_waiting: bool = False
     probing: bool = False
+    last_error: str = ""
+    last_error_at: float = 0
+    suppressed: int = 0
 
 
 class DeviceManager(QObject):
@@ -104,6 +108,7 @@ class DeviceManager(QObject):
     _probe_finished = Signal(str, int, int, object)
     _job_finished = Signal(str, object, str, object, object)
     CHECK_INTERVAL = 15
+    LOGIN_LIMIT = 4
     RETRY_DELAYS = (3, 6, 12, 24, 48, 60)
 
     def __init__(self, sdk: HikSDK, parent: QObject | None = None):
@@ -112,8 +117,12 @@ class DeviceManager(QObject):
         self.sessions: dict[str, DeviceSession] = {}
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="device-login")
         self._closing = False
+        self._retiring = set()
+        self._drained = False
         self._watches: dict[str, _DeviceWatch] = {}
         self._jobs: set[str] = set()
+        self._logins = set()
+        self.visible_devices = set
         self._job_finished.connect(self._on_job_finished)
         self._probe_finished.connect(self._accept_stream_info)
         self._stream_generation = 0
@@ -141,7 +150,7 @@ class DeviceManager(QObject):
         self._watches[dev.id] = _DeviceWatch(dev, monotonic())
         if not self._timer.isActive():
             self._timer.start()
-        if dev.id not in self._jobs:
+        if dev.id not in self._jobs and len(self._logins) < self.LOGIN_LIMIT:
             self._start_job(self._watches[dev.id])
 
     def update_metadata(self, device: DeviceConfig) -> None:
@@ -170,8 +179,15 @@ class DeviceManager(QObject):
         if self._closing:
             return
         now = monotonic()
-        for device_id, watch in tuple(self._watches.items()):
-            if device_id not in self._jobs and watch.due is not None and watch.due <= now:
+        due = [w for key, w in self._watches.items()
+               if key not in self._jobs and w.due is not None and w.due <= now]
+        if not due:
+            return
+        visible = self.visible_devices()
+        for watch in sorted(due, key=lambda w: (w.device.id not in visible, w.due)):
+            if watch.login is None and len(self._logins) >= self.LOGIN_LIMIT:
+                continue
+            if self._watches.get(watch.device.id) is watch and watch.device.id not in self._jobs:
                 self._start_job(watch)
 
     def _start_job(self, watch: _DeviceWatch) -> None:
@@ -181,6 +197,7 @@ class DeviceManager(QObject):
             watch.due = None
             return
         if login is None:
+            self._logins.add(dev.id)
             sess = self.get_session(dev.id)
             sess.status = "connecting"
             sess.error_message = ""
@@ -241,6 +258,10 @@ class DeviceManager(QObject):
 
     def _on_job_finished(self, device_id: str, watch: _DeviceWatch, kind: str, result, error) -> None:
         self._jobs.discard(device_id)
+        if kind == "login":
+            self._logins.discard(device_id)
+            if not self._closing and len(self._watches) > self.LOGIN_LIMIT:
+                QTimer.singleShot(0, self, self._check_devices)
         clock_job = kind in ("clock-read", "clock-sync")
         watch.probing = False
         if self._closing or self._watches.get(device_id) is not watch:
@@ -296,6 +317,10 @@ class DeviceManager(QObject):
             self._retry(watch, sess, error)
             return
         watch.login = result
+        if watch.suppressed:
+            self.log_emitted.emit("INFO", f"设备 [{watch.device.name}] 恢复连接，合并了 {watch.suppressed} 次重复错误")
+        watch.last_error = ""
+        watch.suppressed = 0
         watch.retry_count = 0
         watch.missed_checks = 0
         # Publish basic channel status first. The next background probe fills names.
@@ -415,17 +440,27 @@ class DeviceManager(QObject):
     def _retry(self, watch: _DeviceWatch, sess: DeviceSession, error: Exception) -> None:
         sess.status = "error"
         sess.error_message = str(error) or "连接失败"
+        cause = sess.error_message
+        now = monotonic()
         if getattr(error, "retryable", True):
             delay = self.RETRY_DELAYS[min(watch.retry_count, len(self.RETRY_DELAYS) - 1)]
             watch.retry_count += 1
-            watch.due = monotonic() + delay
+            if len(self._watches) > 1:
+                upper = delay if watch.retry_count == 1 else min(60, delay * 1.2)
+                delay = round(uniform(delay * .8, upper), 1)
+            watch.due = now + delay
             sess.error_message += f" · {delay} 秒后重试"
         else:
             watch.due = None
             sess.error_message += " · 已暂停自动重试"
             if not isinstance(error, StreamKeyError):
                 sess.error_message += "，请检查账号与权限"
-        self.log_emitted.emit("WARN", f"设备 [{watch.device.name}] {sess.error_message}")
+        if watch.due is not None and watch.last_error == cause and now - watch.last_error_at < 60:
+            watch.suppressed += 1
+        else:
+            summary = f"（合并 {watch.suppressed} 次重复错误）" if watch.suppressed else ""
+            self.log_emitted.emit("WARN", f"设备 [{watch.device.name}] {sess.error_message}{summary}")
+            watch.last_error, watch.last_error_at, watch.suppressed = cause, now, 0
         self.device_updated.emit(sess.device_id)
 
     def disconnect_device(self, device_id: str) -> None:
@@ -448,7 +483,7 @@ class DeviceManager(QObject):
 
     def _retire_login(self, user_id: int) -> None:
         if self._closing:
-            self._logout(user_id)
+            self._retiring.add(user_id)
         else:
             self._executor.submit(self._logout, user_id)
 
@@ -485,12 +520,36 @@ class DeviceManager(QObject):
         self.sdk.logout(res.user_id)
         return res
 
-    def shutdown(self) -> None:
+    def begin_shutdown(self):
         if self._closing:
             return
         self._closing = True
+        self.visible_devices = set
         self.disconnect_all()
-        self._stream_pool.shutdown(wait=True, cancel_futures=True)
-        self._executor.shutdown(wait=True)
+
+    def shutdown(self, wait_for=None) -> None:
+        if self._drained:
+            return
+        self.begin_shutdown()
+
+        def join_jobs():
+            self._stream_pool.shutdown(wait=True, cancel_futures=True)
+            self._executor.shutdown(wait=True)
+
+        if wait_for is None:
+            join_jobs()
+        else:
+            wait_for("等待设备查询结束", join_jobs)
         # Release successful native logins queued while the window was closing.
         QCoreApplication.sendPostedEvents(self, QEvent.Type.MetaCall)
+        users = tuple(self._retiring)
+        if users:
+            def release():
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="device-logout") as pool:
+                    list(pool.map(self._logout, users))
+            if wait_for is None:
+                release()
+            else:
+                wait_for(f"正在注销 {len(users)} 台设备", release)
+            self._retiring.clear()
+        self._drained = True

@@ -3,8 +3,50 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from queue import Queue
-from threading import Thread
+from threading import Lock, Thread
+import shutil
 from time import perf_counter
+
+
+class ExportSpace:
+    """Reserve only bytes still to be written, shared by all jobs on a volume."""
+    MARGIN = 64 * 1024 * 1024
+
+    def __init__(self):
+        self._lock = Lock()
+        self._reserved = {}
+
+    @staticmethod
+    def estimate(records, seconds):
+        # Weight the bitrate by duration. Overlapping index rows must not
+        # inflate the length already merged in RecordingPlan.
+        size = duration = 0
+        for record in records:
+            length = (record.stop_time - record.start_time).total_seconds()
+            amount = getattr(record, "file_size", 0)
+            if length > 0 and isinstance(amount, int) and amount > 0:
+                size += amount
+                duration += length
+        return int(seconds * size / duration) if duration else 0
+
+    def check(self, key, folder, estimate, written=0, *, complete=False):
+        # Allow for MP4 overhead. Without an index use actual file growth.
+        total = written if complete else max(estimate, written)
+        needed = total + total * 105 // 100 - written
+        volume = folder.stat().st_dev
+        free = shutil.disk_usage(folder).free
+        with self._lock:
+            other = sum(n for k, (v, n) in self._reserved.items() if v == volume and k != key)
+            if free < needed + other + self.MARGIN:
+                raise OSError(f"导出磁盘空间不足，剩余 {free/1048576:.1f} MiB，"
+                              f"本路仍需约 {needed/1048576:.1f} MiB，其他任务预留 {other/1048576:.1f} MiB，"
+                              f"需保留 {self.MARGIN/1048576:.0f} MiB")
+            self._reserved[key] = volume, needed
+        return needed, free
+
+    def release(self, key):
+        with self._lock:
+            self._reserved.pop(key, None)
 
 
 @dataclass
@@ -83,6 +125,7 @@ class _Batch:
 
 class ExportQueue:
     def __init__(self):
+        self.space = ExportSpace()
         self.events = Queue()
         self.worker = Thread(target=self._dispatch, name="export-dispatch", daemon=True)
         self.worker.start()
@@ -90,6 +133,7 @@ class ExportQueue:
     def submit(self, dialog, start, end, jobs, overwrite):
         batch = _Batch(dialog, start, end, jobs, overwrite)
         dialog.download_events = self.events
+        dialog.space = self.space
         self.events.put(batch)
         return batch.future
 

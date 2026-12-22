@@ -120,10 +120,6 @@ class AudioPort:
             error = getattr(self.player, self.prefix + "GetLastError")(self.port)
             raise RuntimeError(f"{self.prefix}{name} 失败（{error}）")
 
-    def volume(self, value):
-        # Adjust decoded wave samples on this port, never the system mixer.
-        self._call("AdjustWaveAudio", max(0, min(100, int(value))) - 100)
-
     def sound(self, enabled):
         self._call("PlaySoundShare" if enabled else "StopSoundShare")
 

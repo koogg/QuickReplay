@@ -168,7 +168,8 @@ class CoreTests(unittest.TestCase):
                     if not path.exists():
                         path.write_bytes(b"output")
                     raise subprocess.TimeoutExpired("fake", .25)
-                proc.communicate.side_effect = advance
+                proc.stdout.read.return_value = proc.stderr.read.return_value = b""
+                proc.wait.side_effect = advance
                 now.side_effect = [0, 1, 500, 700, 1101]
                 result = _tools("fake",lambda:False)[0]([str(path)])
                 self.assertEqual(result.stderr,"封装超时")

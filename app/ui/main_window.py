@@ -38,10 +38,12 @@ from app.app_info import load_app_info
 from app.layouts import Layout
 from app.ui.layout_editor import grid_choices
 from app.ui.tree_state import TreeState
+from app.ui.window_state import WindowState
 from app.config import AUTO_STREAM, AppConfig, ConfigStore, DeviceConfig, WallChannel, WallLayout, resolve_walls, prune_grants
 from app.ui.live_views import ChannelTree, LiveViews
 from app.device_manager import DeviceManager
 from app.hcnetsdk import HikSDK
+from app import diagnostics
 from app.runtime_logs import RuntimeLogs
 from app.device_sdk import DeviceSDK
 from app.ui.patrol import Patrol
@@ -49,6 +51,7 @@ from app.ui.device_dialog import DeviceDialog, device_management_url
 from app.ui.device_time_dialog import DeviceTimeDialog
 from app.ui.theme import apply_theme, status_color
 from app.ui.video_grid import VideoGridWidget
+from app.ui.shutdown import close_session
 from app.ui.icons import app_icon, icon
 from app.ui.password_dialog import SecurityDialog, request_manage_password
 
@@ -87,11 +90,18 @@ class MainWindow(QMainWindow):
         self.resize(1380, 860)
 
         self._build_ui()
+        self._layout_state = WindowState(self.tree_state.settings)
+        self._layout_state.restore(self)
+        self._layout_timer = QTimer(self, singleShot=True, interval=600)
+        self._layout_timer.timeout.connect(self._save_layout)
+        self.main_split.splitterMoved.connect(self._schedule_layout_save)
+        self.device_manager.visible_devices = self._visible_devices
         self._previous_preferences = {}
         self._preference_timer = QTimer(self, singleShot=True, interval=750)
         self._preference_timer.timeout.connect(self._flush_preferences)
         self._tree_refresh = QTimer(self, singleShot=True, interval=120)
         self._dirty_devices = set()
+        self._recent_streams = {}
         self._tree_refresh.timeout.connect(self._refresh_tree_nodes)
         self.video_grid.reception_changed.connect(self._schedule_tree_refresh)
         self._wheel_delta = 0
@@ -104,6 +114,11 @@ class MainWindow(QMainWindow):
         if self.config.startup_connect_mode() != "none" and any(d.enabled for d in self.config.devices):
             QTimer.singleShot(0, self, self._connect_on_start)
 
+    def _visible_devices(self):
+        if self.workspace_stack.currentIndex() == 1 and self._playback_panel:
+            return {key for key, _ in self._playback_panel._playback_channels}
+        return self.video_grid.visible_devices() | {self._active_device_id}
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
@@ -114,12 +129,14 @@ class MainWindow(QMainWindow):
         self._playback_panel: PlaybackPanel | None = None
 
         # Center splitter: shared device tree on the left, workspace on the right
-        main_split = QSplitter(Qt.Orientation.Horizontal)
+        main_split = self.main_split = QSplitter(Qt.Orientation.Horizontal)
+        main_split.setHandleWidth(6)
+        main_split.setChildrenCollapsible(False)
 
         side_panel = self.side_panel = QFrame()
         side_panel.setObjectName("SidePanel")
         side_panel.setMinimumWidth(280)
-        side_panel.setMaximumWidth(380)
+        side_panel.setMaximumWidth(600)
         side_layout = QVBoxLayout(side_panel)
         side_layout.setContentsMargins(8, 8, 8, 8)
         side_layout.setSpacing(8)
@@ -244,11 +261,6 @@ class MainWindow(QMainWindow):
         self.preview_sound_btn = QPushButton(icon("audio-muted"), "开启声音")
         self.preview_sound_btn.clicked.connect(lambda: self.video_grid.toggle_selected_sound())
         lt_layout.addWidget(self.preview_sound_btn)
-        self.audio_options = QPushButton("音频…")
-        self.audio_options.setToolTip("调节选中画面的音量")
-        self.audio_options.clicked.connect(self._preview_audio_options)
-        lt_layout.addWidget(self.audio_options)
-        self._audio_dialog = None
 
         lt_layout.addStretch(1)
 
@@ -304,7 +316,7 @@ class MainWindow(QMainWindow):
         status.addWidget(self.status_label, 1)
         status.addPermanentWidget(self.log_label)
         self.download_button = QPushButton(icon("download"), "下载任务")
-        self.download_button.clicked.connect(lambda: self.playback_panel.exports.show())
+        self.download_button.clicked.connect(lambda: self.playback_panel.exports.show_tasks())
         status.addPermanentWidget(self.download_button)
 
         self.fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
@@ -319,6 +331,9 @@ class MainWindow(QMainWindow):
             panel = PlaybackPanel(self.sdk, self.device_manager, Path(self.config.export_dir),
                                   Path(self.config.capture_dir), self)
             self._playback_panel = panel
+            self._layout_state.restore_details(panel)
+            panel.details_splitter.splitterMoved.connect(self._schedule_layout_save)
+            panel.details_btn.pressed.connect(self._save_layout)
             panel.download_workers = self.config.download_workers
             panel.split_minutes = self.config.split_minutes
             panel.aspect_mode = self.config.aspect_mode
@@ -352,23 +367,12 @@ class MainWindow(QMainWindow):
         self.video_grid.sound_error.connect(self._show_preview_sound_error)
         self._update_preview_sound_button()
 
-    def _preview_audio_options(self):
-        from app.ui.audio_dialog import AudioDialog
-        def channels():
-            a = self.video_grid.selected_assignment()
-            return {a.real_handle: f"{a.device_name} · {a.channel_name}"} if a else {}
-        if self._audio_dialog is None:
-            self._audio_dialog = AudioDialog(self, self.sdk, channels, self.video_grid.log_emitted,
-                                             lambda _: self.video_grid.selected_sound_state()[1])
-        self._audio_dialog.present(None)
-
     def _show_preview_sound_error(self, message: str) -> None:
         button = self.preview_sound_btn
         QToolTip.showText(button.mapToGlobal(QPoint(0, button.height())), message, button)
 
     def _update_preview_sound_button(self) -> None:
         available, active = self.video_grid.selected_sound_state()
-        self.audio_options.setEnabled(available)
         button = self.preview_sound_btn
         button.setEnabled(available)
         if self.video_grid.sound_is_pending():
@@ -420,9 +424,23 @@ class MainWindow(QMainWindow):
                 return True
         return super().eventFilter(watched, event)
 
+    def _schedule_layout_save(self):
+        if not self._closing and not self.isFullScreen():
+            self._layout_timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_layout_timer"):
+            self._schedule_layout_save()
+
+    def _save_layout(self):
+        self._layout_timer.stop()
+        self._layout_state.save(self, self._playback_panel)
+
     def _toggle_fullscreen(self) -> None:
         fullscreen = not self.isFullScreen()
         if fullscreen:
+            self._save_layout()
             self._was_maximized = self.isMaximized()
         elif self._was_maximized:
             self.showMaximized()
@@ -508,7 +526,7 @@ class MainWindow(QMainWindow):
             self._playback_panel.filter_pane.setVisible(index == 1)
         self.hint_lbl.setVisible(index == 0)
         if index == 1 and self.config.suspend_live_on_playback:
-            self.video_grid.suspend_live_streams()
+            self._suspend_for_playback()
         else:
             self.video_grid.set_preview_active(index == 0)
         if self._playback_panel is not None:
@@ -810,10 +828,15 @@ class MainWindow(QMainWindow):
             if hidden and dev.id not in self._show_hidden:
                 continue
             channel_online = sess.status == "online" and ch.online
-            streaming = (dev.id, sess.user_id, ch.channel_no) in receiving
-            confirmed = ch.status_known or camera or streaming
+            key = (dev.id, sess.user_id, ch.channel_no)
+            streaming = key in receiving
+            if ch.status_known or not channel_online:
+                self._recent_streams.pop(key, None)
+            recent = key in self._recent_streams and self._recent_streams[key] > monotonic()
+            confirmed = ch.status_known or camera or streaming or recent
             ch_status = ("在线" if confirmed else "状态未知") if channel_online else "离线"
             label = dev.channel_label(ch)
+            color = status_color("#3fb950" if channel_online and confirmed else "#6e7681")
             if compact:
                 ch_item = dev_item
                 text = dev.channel_remarks.get(str(ch.channel_no), "").strip() or dev.display_name
@@ -821,8 +844,15 @@ class MainWindow(QMainWindow):
                 ch_item.setText(1, ch_status)
             else:
                 ch_item = self._channel_items.get((dev.id, number))
+                state = (sess.user_id, vendor, dev.host, dev.port, ch.name, label, ch.display_index,
+                         ch.ip_address, ch_status, ch.status_known, hidden, streaming, recent, camera, color)
+                if ch_item is not None and ch_item.render_state == state:
+                    if current and current[:3] == ("channel", dev.id, number):
+                        keep_selected = ch_item
+                    continue
                 if ch_item is None:
                     ch_item = QTreeWidgetItem(dev_item)
+                ch_item.render_state = state
                 ch_item.setText(0, label)
                 ch_item.setText(1, ch_status)
                 ch_item.setToolTip(1, "")
@@ -835,8 +865,12 @@ class MainWindow(QMainWindow):
             ch_item.setData(0, Qt.ItemDataRole.UserRole, ("channel", dev.id, ch.channel_no, label))
             if channel_online and not ch.status_known and not hidden:
                 hint = "已收到预览数据" if streaming else ("摄像头已登录" if camera else "录像机未返回通道状态")
+                if recent and not streaming:
+                    hint = "最近 60 秒内收到预览数据，录像机未确认状态"
                 ch_item.setToolTip(1, hint)
-            ch_item.setForeground(1, QColor(status_color("#3fb950" if channel_online and confirmed else "#6e7681")))
+                if streaming or recent:
+                    diagnostics.trace("通道在线", session=sess.user_id, channel=number, source="实时收流" if streaming else "近期收流")
+            ch_item.setForeground(1, QColor(color))
             self._channel_items[dev.id, ch.channel_no] = ch_item
             if current and current[:3] == ("channel", dev.id, ch.channel_no):
                 keep_selected = ch_item
@@ -845,6 +879,24 @@ class MainWindow(QMainWindow):
             dev_item.setForeground(0, QColor(status_color("#79c0ff")))
 
         return keep_selected
+
+    def _expire_streams(self):
+        for key, expiry in list(self._recent_streams.items()):
+            if expiry <= monotonic():
+                del self._recent_streams[key]
+                if key[0] in self._device_nodes:
+                    self._dirty_devices.add(key[0])
+        self._schedule_tree_refresh()
+
+    def _suspend_for_playback(self):
+        # Only intentional suspension can retain evidence. A dropped stream cannot.
+        for key in self.video_grid.receiving_channels():
+            dev = self._device_index.get(key[0])
+            if dev and dev.vendor == "dahua":
+                self._recent_streams[key] = monotonic() + 60
+        if self._recent_streams:
+            QTimer.singleShot(61000, self, self._expire_streams)
+        self.video_grid.suspend_live_streams()
 
     def _refresh_tree_nodes(self):
         dirty, self._dirty_devices = self._dirty_devices, set()
@@ -1078,13 +1130,14 @@ class MainWindow(QMainWindow):
                         self._refresh_preview()
                 self._update_grid_choice()
             if updated.suspend_live_on_playback and self.workspace_stack.currentIndex() == 1:
-                self.video_grid.suspend_live_streams()
+                self._suspend_for_playback()
             if "stream_type" in changes:
                 self._restore_stream_mode()
             elif "auto_stream_grid" in changes:
                 self._set_stream_mode(self.video_grid.default_stream)
             if self.logs is not None:
                 self.logs.set_retention(self.config.log_retention_days)
+                diagnostics.configure(self.logs, self.config.debug_mode)
             self._admin_authenticated = updated.wall_access_enabled
             self.switch_login_btn.setVisible(updated.wall_access_enabled)
             self._append_log("INFO", "软件设置已更新")
@@ -1806,6 +1859,7 @@ class MainWindow(QMainWindow):
         return dispatch
 
     def _hide_to_tray(self) -> None:
+        self._save_layout()
         self.patrol.stop()
         if self._tray_icon is None:
             tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -1825,6 +1879,8 @@ class MainWindow(QMainWindow):
             self.restore_from_tray()
 
     def restore_from_tray(self) -> None:
+        if self._closing:
+            return
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.show()
         self.raise_()
@@ -1881,6 +1937,9 @@ class MainWindow(QMainWindow):
         return action
 
     def closeEvent(self, event) -> None:
+        if self._closing:
+            event.ignore()
+            return
         asked = False
         if (
             self._minimize_to_tray and not self._exit_requested and not self.switch_login
@@ -1909,6 +1968,7 @@ class MainWindow(QMainWindow):
             return
         if self._preference_timer.isActive():
             self._flush_preferences()
+        self._save_layout()
         self._closing = True
         QApplication.instance().removeEventFilter(self)
         self.patrol.stop()
@@ -1917,10 +1977,5 @@ class MainWindow(QMainWindow):
         if self._tray_icon is not None:
             self._tray_icon.hide()
         self._fullscreen_toolbar_timer.stop()
-        if self._audio_dialog is not None:
-            self._audio_dialog.shutdown()
-        self.video_grid.shutdown()
-        if self._playback_panel is not None:
-            self._playback_panel.shutdown()
-        self.device_manager.shutdown()
+        close_session(self, self.video_grid, self.device_manager, self._playback_panel)
         super().closeEvent(event)

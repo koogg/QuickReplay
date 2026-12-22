@@ -422,6 +422,7 @@ class AppConfig:
     viewers: tuple[Viewer, ...] = ()
     wall_layouts: list[WallLayout] = field(default_factory=list)
     connect_all_on_start: bool = False
+    debug_mode: bool = False
     log_retention_days: int = DEFAULT_LOG_RETENTION_DAYS
     auto_stream_grid: int = DEFAULT_AUTO_GRID
     download_workers: int = 2
@@ -520,6 +521,26 @@ class AppConfig:
         self.connect_all_on_start = mode == "all"
 
 
+# Explicit allowlist shared by local and portable settings. Login and
+# authorization flags retain their separate migration and validation rules.
+_PREFERENCE_FLAGS = (
+    "auto_connect_on_start", "connect_all_on_start", "remember_grid", "suspend_live_on_playback",
+    "debug_mode", "auto_hd", "locate_auto_page", "locate_priority", "sync_channel_tree",
+    "expand_new_groups", "expand_new_recorders", "compact_cameras", "remember_selection",
+    "show_device_ip", "detect_streams", "remember_streams", "low_load_preview", "hide_motion_grid",
+)
+
+
+def _preference_flags(values):
+    result = {}
+    for name in _PREFERENCE_FLAGS:
+        value = values.get(name, getattr(AppConfig, name))
+        if type(value) is not bool:
+            raise ValueError(f"配置项 {name} 必须为布尔值")
+        result[name] = value
+    return result
+
+
 class ConfigStore:
     def __init__(self, data_dir: Path | None = None):
         base = Path(__file__).resolve().parent.parent
@@ -597,17 +618,13 @@ class ConfigStore:
         if len(library) != len(layouts) or len({item.name.casefold() for item in layouts}) != len(layouts):
             raise ValueError("自定义布局标识或名称重复")
         default_layout = raw.get("default_layout", "")
-        auto_hd, hd_limit = raw.get("auto_hd", True), raw.get("hd_limit", 4)
+        flags = _preference_flags(raw)
+        hd_limit = raw.get("hd_limit", AppConfig.hd_limit)
         if not isinstance(default_layout, str) or default_layout and default_layout not in library:
             raise ValueError("默认布局不存在")
-        if type(auto_hd) is not bool or type(hd_limit) is not int or not 1 <= hd_limit <= 64:
+        if type(hd_limit) is not int or not 1 <= hd_limit <= 64:
             raise ValueError("自动高清设置无效")
 
-        interaction = {key: raw.get(key, True) for key in ("locate_auto_page", "locate_priority", "sync_channel_tree")}
-        interaction.update({key: raw.get(key, default) for key, default in (
-            ("expand_new_groups", True), ("expand_new_recorders", False),
-            ("compact_cameras", True), ("remember_selection", True), ("show_device_ip", False)
-        )})
         tree_mode = raw.get("tree_mode", "remember")
         if tree_mode not in ("remember", "expand", "collapse"):
             raise ValueError("设备列表展开方式无效")
@@ -615,8 +632,7 @@ class ConfigStore:
         highlight = raw.get("highlight_seconds", 3)
         missing = raw.get("missing_channel", "empty")
         if (click not in ("locate", "zoom") or missing not in ("empty", "ask", "page")
-                or type(highlight) is not int or not 0 <= highlight <= 15
-                or any(type(v) is not bool for v in interaction.values())):
+                or type(highlight) is not int or not 0 <= highlight <= 15):
             raise ValueError("画面交互设置无效")
 
         def resolve(row):
@@ -651,9 +667,6 @@ class ConfigStore:
         passwords.extend(wall.password_hash for wall in wall_layouts)
         if any(value != "" and parse_hash(value) is None for value in passwords):
             raise ValueError("访问密码格式无效")
-        for key in ("auto_connect_on_start", "connect_all_on_start", "remember_grid", "suspend_live_on_playback"):
-            if key in raw and type(raw[key]) is not bool:
-                raise ValueError("启动或显示选项无效")
         devices = []
         seen = set()
         if not isinstance(raw.get("devices", []), list):
@@ -745,9 +758,7 @@ class ConfigStore:
         stall = raw.get("preview_stall_timeout", 20)
         if type(first) is not int or not 3 <= first <= 30 or type(stall) is not int or not 10 <= stall <= 120:
             raise ValueError("预览超时时间无效")
-        options = {key: raw.get(key, True) for key in ("detect_streams", "remember_streams", "low_load_preview", "hide_motion_grid")}
-        if (type(timeout) not in (int, float) or not 1 <= timeout <= 10 or round(timeout, 1) != timeout
-                or any(type(value) is not bool for value in options.values())):
+        if type(timeout) not in (int, float) or not 1 <= timeout <= 10 or round(timeout, 1) != timeout:
             raise ValueError("码流检测或低负载预览设置无效")
         if type(buffer) is not int or buffer not in (0, 1, 6, 15) or type(hardware) is not bool:
             raise ValueError("视频解码或预览缓冲设置无效")
@@ -775,9 +786,9 @@ class ConfigStore:
         return AppConfig(
             theme=theme,
             devices=devices,
-            remember_grid=raw.get("remember_grid", True), layouts=layouts, default_layout=default_layout, auto_hd=auto_hd, hd_limit=hd_limit,
+            layouts=layouts, default_layout=default_layout, hd_limit=hd_limit, **flags,
             tree_mode=tree_mode, first_frame_timeout=first, preview_stall_timeout=stall,
-            channel_double_click=click, highlight_seconds=highlight, missing_channel=missing, **interaction,
+            channel_double_click=click, highlight_seconds=highlight, missing_channel=missing,
             aspect_mode=aspect, views=views, favorites=favorites,
             patrol_seconds=seconds, patrol_targets=route,
             startup_view=startup if startup in [*targets, "last", "favorites"] else "",
@@ -785,11 +796,8 @@ class ConfigStore:
             groups=groups,
             default_group=default_group,
             grid_size=grid_size, auto_stream_grid=auto_grid, download_workers=workers, split_minutes=split, preview_mode=mode,
-            suspend_live_on_playback=raw.get("suspend_live_on_playback", False),
             stream_type=stream_type, close_action=close_action,
-            preview_buffer=buffer, hardware_decode=hardware, substream_timeout=timeout, **options,
-            auto_connect_on_start=bool(raw.get("auto_connect_on_start", True)),
-            connect_all_on_start=raw.get("connect_all_on_start") is True,
+            preview_buffer=buffer, hardware_decode=hardware, substream_timeout=timeout,
             log_retention_days=log_retention_days,
             export_dir=export_dir,
             capture_dir=capture_dir,
@@ -806,12 +814,11 @@ class ConfigStore:
             "grid_size": cfg.grid_size,
             "aspect_mode": cfg.aspect_mode,
             "layouts": [asdict(item) for item in cfg.layouts],
-            "default_layout": cfg.default_layout, "remember_grid": cfg.remember_grid,
+            "default_layout": cfg.default_layout, **_preference_flags(vars(cfg)),
             "theme": cfg.theme,
-            "auto_hd": cfg.auto_hd, "hd_limit": cfg.hd_limit,
+            "hd_limit": cfg.hd_limit,
             "channel_double_click": cfg.channel_double_click, "highlight_seconds": cfg.highlight_seconds,
-            "locate_auto_page": cfg.locate_auto_page, "locate_priority": cfg.locate_priority,
-            "sync_channel_tree": cfg.sync_channel_tree, "missing_channel": cfg.missing_channel,
+            "missing_channel": cfg.missing_channel,
             "views": [item.config_dict() for item in cfg.views],
             "favorites": [asdict(item) for item in cfg.favorites],
             "patrol_seconds": cfg.patrol_seconds, "patrol_targets": list(cfg.patrol_targets),
@@ -823,20 +830,11 @@ class ConfigStore:
             "preview_buffer": cfg.preview_buffer,
             "substream_timeout": cfg.substream_timeout,
             "first_frame_timeout": cfg.first_frame_timeout, "preview_stall_timeout": cfg.preview_stall_timeout,
-            "expand_new_groups": cfg.expand_new_groups, "expand_new_recorders": cfg.expand_new_recorders,
-            "tree_mode": cfg.tree_mode, "compact_cameras": cfg.compact_cameras,
-            "remember_selection": cfg.remember_selection, "show_device_ip": cfg.show_device_ip,
-            "detect_streams": cfg.detect_streams,
-            "remember_streams": cfg.remember_streams,
-            "low_load_preview": cfg.low_load_preview,
-            "hide_motion_grid": cfg.hide_motion_grid,
-            "suspend_live_on_playback": cfg.suspend_live_on_playback,
+            "tree_mode": cfg.tree_mode,
             "groups": cfg.group_names(),
             "default_group": cfg.default_group,
             "stream_type": cfg.stream_type,
             "close_action": cfg.close_action,
-            "auto_connect_on_start": cfg.auto_connect_on_start,
-            "connect_all_on_start": cfg.connect_all_on_start,
             "log_retention_days": cfg.log_retention_days,
             "open_password": cfg.open_password,
             "manage_password": cfg.manage_password,
@@ -855,7 +853,10 @@ class ConfigStore:
         self._save(cfg)
 
     def _save(self, cfg: AppConfig, *, create: bool = False) -> None:
-        encoded = self._encode_config(cfg, include_local_paths=True)
+        try:
+            encoded = self._encode_config(cfg, include_local_paths=True)
+        except (ValueError, TypeError) as exc:
+            raise OSError(f"配置校验失败，本次更改尚未保存。{exc}") from exc
         try:
             encrypted = _dpapi(hashlib.sha256(encoded).digest() + encoded, protect=True)
         except OSError as exc:

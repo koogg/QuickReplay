@@ -7,6 +7,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from app.export_queue import ExportQueue
+from app.export_checkpoint import archived_plan
 from app.ffmpeg_helper import remux_to_mp4
 
 from PySide6.QtCore import QUrl, Signal
@@ -29,11 +30,14 @@ class RecoveryDialog(ExportDialog):
         stem = re.sub(r"\.[a-f0-9]{8}$", "", folder.stem, flags=re.I)
         match = re.search(r"(\d{8}_\d{6})-(\d{8}_\d{6})(?:_\d+)?$", stem)
         self.expected = None
+        self.plan = archived_plan(folder)
         start = datetime.now()
         end = start + timedelta(seconds=1)
         if match:
             start, end = (datetime.strptime(s, "%Y%m%d_%H%M%S") for s in match.groups())
             self.expected = (end - start).total_seconds()
+        if self.plan:
+            self.expected = self.plan.expected
         self.interval = start, end
         super().__init__(None, -1, 0, "重新封装 · " + stem, start, end, folder.parent, center)
         self.center = center
@@ -68,12 +72,17 @@ class RecoveryDialog(ExportDialog):
 
         def log(message):
             self.log_emitted.emit("INFO", f"{self.archive.name} {message}")
-            self._progress.emit(0, 50, message)
+            self._progress.emit(0, max(50, self._percent.get(0, 0)), message)
 
         try:
+            size = sum(p.stat().st_size for p in (self.archive / "recording.mp4", *parts))
+            self.space.check(temp, path.parent, size, size, complete=True)
             ok, detail = remux_to_mp4(self.archive / "recording.mp4", temp, parts=parts,
                                       cancelled=self._cancel.is_set, log_cb=log,
-                                      verify_frame=True, expected_seconds=self.expected)
+                                      verify_frame=True, expected_seconds=self.expected, task=temp.stem[-12:],
+                                      requested_seconds=self.plan.requested if self.plan else self.expected,
+                                      slice_seconds=self.plan.lengths if self.plan else (),
+                                      progress=lambda pct, msg: self._progress.emit(0, pct, msg))
             if self._cancel.is_set():
                 return None, "已取消导出"
             if not ok:
@@ -88,6 +97,7 @@ class RecoveryDialog(ExportDialog):
                     index += 1
             return None, "已取消导出"
         finally:
+            self.space.release(temp)
             temp.unlink(missing_ok=True)
 
 
@@ -107,6 +117,7 @@ class ExportCenter(QDialog):
         self.export_directory = Path.cwd
         self._queue = ExportQueue()
         self._tasks: dict[ExportDialog, QTreeWidgetItem] = {}
+        self._minimized = None
         self._closing = False
         self.cancel_exit = QPushButton("已设置下载完成后退出 · 点击取消自动退出")
         self.cancel_exit.hide()
@@ -146,7 +157,7 @@ class ExportCenter(QDialog):
             return
         try:
             job = RecoveryDialog(folder, self)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "无法重新封装", str(exc))
             return
         job.log_emitted.connect(self.log_emitted)
@@ -164,13 +175,44 @@ class ExportCenter(QDialog):
 
     def _details(self):
         if job := self._current():
+            if job is self._minimized:
+                self._minimized = None
             job.showNormal()
             job.raise_()
             job.activateWindow()
 
+    def contains(self, job):
+        return job in self._tasks
+
+    def minimize_job(self, job):
+        if self._closing:
+            return
+        if job.future is None:
+            item = self._register(job)
+            start = job.start_edit.dateTime().toPython()
+            end = job.end_edit.dateTime().toPython()
+            item.setText(0, next(iter(job.channels.values())))
+            item.setText(1, f"{start:%m-%d %H:%M:%S} – {end:%m-%d %H:%M:%S}")
+            item.setText(2, "—")
+            item.setText(3, "待导出 · 双击继续编辑")
+        self._minimized = job
+        self.list.setCurrentItem(self._tasks[job])
+        job.hide()
+        self.hide()
+
+    def show_tasks(self):
+        if self._closing:
+            return
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self._minimized is not None:
+            self.list.setCurrentItem(self._tasks[self._minimized])
+            self._details()
+
     def _folder(self):
         if job := self._current():
-            directory = job.output_path.parent if job.output_path else job.destination
+            directory = job.destination
             if directory.is_dir():
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
@@ -180,11 +222,21 @@ class ExportCenter(QDialog):
 
     def _clear(self):
         for job, item in tuple(self._tasks.items()):
-            if not job._running and not job.isVisible():
-                del self._tasks[job]
-                self.list.takeTopLevelItem(self.list.indexOfTopLevelItem(item))
-                job.deleteLater()
+            if job.future is not None and not job._running and job.isHidden():
+                self._remove(job)
         self._buttons()
+
+    def _remove(self, job):
+        if self._minimized is job:
+            self._minimized = None
+        item = self._tasks.pop(job)
+        self.list.takeTopLevelItem(self.list.indexOfTopLevelItem(item))
+        job.deleteLater()
+
+    def _discard_draft(self):
+        job = self.sender()
+        if job in self._tasks and job.future is None:
+            self._remove(job)
 
     def _device_changed(self, device_id):
         session = self.manager.get_session(device_id)
@@ -200,12 +252,16 @@ class ExportCenter(QDialog):
     def set_limit(self, count):
         self._queue.set_limit(count)
 
-    def submit(self, job, start, end, jobs, overwrite):
+    def _register(self, job):
         if job not in self._tasks:
             self._tasks[job] = QTreeWidgetItem(self.list)
             job.changed.connect(self._update)
             job.completed.connect(self._completed)
-        item = self._tasks[job]
+            job.rejected.connect(self._discard_draft)
+        return self._tasks[job]
+
+    def submit(self, job, start, end, jobs, overwrite):
+        item = self._register(job)
         title = job.channels[next(iter(jobs))]
         item.setText(0, title if len(jobs) == 1 else f"{title} 等 {len(jobs)} 路")
         item.setToolTip(0, "\n".join(job.channels[ch] for ch in jobs))
@@ -234,7 +290,7 @@ class ExportCenter(QDialog):
 
     def _completed(self, job):
         if not self._closing and job.output_path:
-            self.saved.emit(job.output_path)
+            self.saved.emit(job.destination)
         self._update(job)
         if self._closing or self.cancel_exit.isHidden():
             return
@@ -249,10 +305,16 @@ class ExportCenter(QDialog):
     def has_active_tasks(self) -> bool:
         return any(task._running for task in self._tasks)
 
-    def shutdown(self):
+    def begin_shutdown(self):
         self._closing = True
         for job in self._tasks:
             job.cancel_task()
             job.hide()
-        self._queue.shutdown()
         self.hide()
+
+    def finish_shutdown(self):
+        self._queue.shutdown()
+
+    def shutdown(self):
+        self.begin_shutdown()
+        self.finish_shutdown()

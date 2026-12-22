@@ -18,6 +18,7 @@ from app.hcnetsdk import HikSDK
 from app.dahua_sdk import DahuaSDK
 from app.device_sdk import DeviceSDK
 from app.ffmpeg_helper import find_ffmpeg_executable
+from app import diagnostics
 from app.runtime_logs import RuntimeLogs
 from app.ui.icons import app_icon, icon
 from app.ui.main_window import MainWindow
@@ -184,6 +185,7 @@ def run_client(
         while config is not None:
             window_started = perf_counter()
             logs.set_retention(config.log_retention_days)
+            diagnostics.configure(logs, config.debug_mode)
             devices.configure_video(config.preview_buffer, config.hardware_decode)
             if wall is not None:
                 win = WallWindow(devices, config, wall, session_current=store.session_current)

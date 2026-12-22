@@ -82,6 +82,9 @@ def simulate_remux(source, destination, **kwargs):
 
 
 class SimulatedSDK:
+    def export_identity(self, user):
+        return "simulated-recorder"
+
     def __init__(self):
         self.live = {}
         self.logins = []
@@ -441,10 +444,13 @@ class TestSurveillanceClient(unittest.TestCase):
             cfg.grid_size = 4
             cfg.stream_type = AUTO_STREAM
             cfg.log_retention_days = 45
+            self.assertFalse(cfg.debug_mode)
+            cfg.debug_mode = True
             store.save(cfg)
             loaded = store.load()
             self.assertEqual(loaded.startup_connect_mode(), "all")
             self.assertEqual(loaded.log_retention_days, 45)
+            self.assertTrue(loaded.debug_mode)
             self.assertEqual(loaded.stream_type, AUTO_STREAM)
 
     def test_close_choice_and_layout_drafts(self):
@@ -884,6 +890,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 ):
                     cursor.pos.side_effect = lambda: win.mapToGlobal(QPoint(20, 1))
                     self._wait_until(win.live_toolbar.isVisible)
+                    cursor.pos.return_value = win.mapToGlobal(QPoint(20, 1))
                     cursor.pos.side_effect = None
                     QApplication.processEvents()
                     surface = win.video_grid.slots[0].surface
@@ -1103,6 +1110,32 @@ class TestSurveillanceClient(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_two_export_rows_fit_while_downloading(self):
+        start = datetime(2026, 12, 21, 8, 30)
+        name = "办公区 · 四楼办公区"
+        with tempfile.TemporaryDirectory() as tmp:
+            dialog = ExportDialog(SimulatedSDK(), 17, 33, name, start, start + timedelta(minutes=90),
+                                  Path(tmp), additional_channels=((34, name + "2"),))
+            dialog.setStyleSheet(DARK_QSS)
+            dialog.show()
+            try:
+                dialog._percent = {33: 0, 34: 0}
+                dialog._set_running(True)
+                dialog.progress.show()
+                for ch, pct in ((33, 42), (34, 38)):
+                    dialog.channel_bars[ch].show()
+                    dialog._show_progress(ch, pct, "下载 49% · 287.0 MiB · 24.4 MiB/s（平均 14.6） · 预计剩余 0 分 20 秒")
+                QApplication.processEvents()
+                scroll = dialog.findChild(QScrollArea, "ExportChannels")
+                self.assertEqual(scroll.verticalScrollBar().maximum(), 0)
+                self.assertEqual(dialog.channel_status[33].x(), dialog.channel_status[34].x())
+                self.assertLess(dialog.channel_bars[33].geometry().bottom(), dialog.channel_status[34].y())
+                self.assertEqual(dialog.channel_bars[34].value(), 38)
+                self.assertEqual(dialog.progress.value(), 40)
+            finally:
+                dialog._set_running(False)
+                dialog.close()
+
     def test_batch_export_runs_two_downloads_and_preserves_successful_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1206,7 +1239,10 @@ class TestSurveillanceClient(unittest.TestCase):
                 QTimer.singleShot(0, choose_nine)
                 panel.choose_channels_btn.click()
                 self.assertEqual(button_states, [True, True, True, False, True])
-                self._wait_until(lambda: len(sdk.playback_starts) == 10)
+                # The SDK records each start before Qt delivers the ready
+                # notification. This test seeks already opened streams.
+                self._wait_until(lambda: len(sdk.playback_starts) == 10 and len(panel._streams) == 9
+                                 and all(tile.handle >= 0 for tile in panel._streams))
                 self.assertCountEqual([channel for channel, *_ in sdk.playback_starts[1:]], chosen)
                 self.assertEqual(panel.video_grid_layout.count(), 9)
                 self.assertEqual(panel.video_grid_layout.getItemPosition(8), (2, 2, 1, 1))
@@ -3591,9 +3627,18 @@ class TestSurveillanceClient(unittest.TestCase):
                 grid._confirm_stream(req, SlotAssignment(device.id, "NVR", 7, 0, "IPC"))
                 self.assertTrue(win._tree_refresh.isActive())
                 self.assertEqual(status(), "在线")
+                with patch.object(grid, "suspend_live_streams", side_effect=lambda: grid.stop_slot(0)):
+                    win._suspend_for_playback()
+                self.assertEqual(status(), "在线")
+                self.assertIn("60 秒", win._channel_items[device.id, 0].toolTip(1))
                 session.user_id = 8
                 self.assertEqual(status(), "状态未知")
+                with patch("app.ui.main_window.monotonic", return_value=float("inf")):
+                    win._expire_streams()
                 session.user_id = 7
+                self.assertEqual(status(), "状态未知")
+                grid._preview_requests[0] = _PreviewStart((device.id, "NVR", 7, 0, "IPC"), 1, 0, 0, observed=True)
+                grid._confirm_stream(grid._preview_requests[0], SlotAssignment(device.id, "NVR", 7, 0, "IPC"))
                 channel.status_known, channel.online = True, False
                 self.assertEqual(status(), "离线")
                 grid.stop_slot(0)
@@ -4279,7 +4324,7 @@ class TestSurveillanceClient(unittest.TestCase):
         preview = WallWindow(sdk, cfg, wall, parent=win, admin_manager=win.device_manager)
         self.addCleanup(preview.close)
         preview.show()
-        self._wait_until(lambda: len(sdk.live) == 5)
+        self._wait_until(lambda: len(sdk.live) == 5 and preview.grid.slots[0].assignment is not None)
         self.assertEqual(sdk.logins, ["one"])
         self.assertEqual(preview.online_label.text(), "通道在线 5/5")
         self.assertEqual(preview.grid.slots[0].assignment.stream_type, 1)

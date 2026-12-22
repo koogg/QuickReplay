@@ -255,6 +255,16 @@ QWidget#ExportChannelList {
     background-color: @input@;
 }
 
+QWidget#ExportChannelList QProgressBar {
+    border: none;
+    border-radius: 2px;
+    background-color: @line@;
+}
+QWidget#ExportChannelList QProgressBar::chunk {
+    border-radius: 2px;
+    background-color: @focus@;
+}
+
 QWidget#ExportChannelList QCheckBox {
     padding: 5px 7px;
     spacing: 8px;
@@ -342,6 +352,9 @@ QDialog#RecordingExport QPushButton[accent="true"]:disabled {
 QSplitter::handle {
     background-color: @line@;
     width: 4px;
+}
+QSplitter::handle:hover, QSplitter::handle:pressed {
+    background-color: @blue@;
 }
 
 QMenu {

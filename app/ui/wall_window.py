@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMainWindow, QPushBut
 from app.config import AppConfig, WallLayout
 from app.device_manager import DeviceManager
 from app.ui.video_grid import VideoGridWidget
+from app.ui.shutdown import close_session
 
 
 class WallWindow(QMainWindow):
@@ -76,6 +77,7 @@ class WallWindow(QMainWindow):
         self.grid = VideoGridWidget(sdk, Path(config.capture_dir), self,
                                     authorize_preview=self._can_preview, grid_size=wall.layout or wall.page_size)
         root.addWidget(self.grid, 1)
+        self.device_manager.visible_devices = self.grid.visible_devices
         if callable(getattr(sdk, "log_preview", None)):
             self.grid.log_emitted.connect(sdk.log_preview)
             self.device_manager.log_emitted.connect(sdk.log_preview)
@@ -267,11 +269,13 @@ class WallWindow(QMainWindow):
         self.close()
 
     def closeEvent(self, event) -> None:
+        if self._closing:
+            event.ignore()
+            return
         self._watch.stop()
         self._login_timer.stop()
         self._closing = True
         self.rotation.stop()
         self._toolbar_timer.stop()
-        self.grid.shutdown()
-        self.device_manager.shutdown()
+        close_session(self, self.grid, self.device_manager)
         super().closeEvent(event)

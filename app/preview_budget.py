@@ -11,6 +11,9 @@ class PreviewBudget:
         self.quick = {}
 
     def counts(self, now):
+        for request in list(self.opening.values()):
+            if request.cancelled.is_set() and request.future.done():
+                self.release(request)
         for device, (_, expires) in list(self.quick.items()):
             if now >= expires or device in self.slow:
                 del self.quick[device]

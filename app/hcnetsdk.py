@@ -1121,6 +1121,10 @@ class HikSDK:
         if not self._dll.NET_DVR_Logout(int(user_id)):
             raise HikSDKError("注销设备失败", int(self._dll.NET_DVR_GetLastError()))
         self._login_hosts.pop(user_id, None)
+        with self._playback_lock:
+            for handle, (owner, _) in tuple(self._playback_sessions.items()):
+                if owner == user_id:
+                    self._playback_sessions.pop(handle)
         for stream, state in owned:
             self._monitor.release(stream, state)
 
@@ -1968,8 +1972,15 @@ class HikSDK:
         if play_handle < 0 or self._dll is None:
             return
         with self._playback_lock:
-            self._playback_sessions.pop(play_handle, None)
-        self._dll.NET_DVR_StopPlayBack(int(play_handle))
+            session = self._playback_sessions.pop(play_handle, None)
+        try:
+            if not self._dll.NET_DVR_StopPlayBack(int(play_handle)):
+                raise HikSDKError("停止回放失败", int(self._dll.NET_DVR_GetLastError()))
+        except Exception:
+            if session is not None:
+                with self._playback_lock:
+                    self._playback_sessions.setdefault(play_handle, session)
+            raise
 
     def start_download_by_time(
         self,
@@ -2015,4 +2026,5 @@ class HikSDK:
     def stop_download(self, dl_handle: int) -> None:
         if dl_handle < 0 or self._dll is None:
             return
-        self._dll.NET_DVR_StopGetFile(int(dl_handle))
+        if not self._dll.NET_DVR_StopGetFile(int(dl_handle)):
+            raise HikSDKError("停止录像下载失败", int(self._dll.NET_DVR_GetLastError()))

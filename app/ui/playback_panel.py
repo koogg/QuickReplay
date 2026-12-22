@@ -11,8 +11,9 @@ from pathlib import Path
 
 from app.ui.theme import is_light
 from PySide6.QtCore import QDate, QEvent, QPointF, QRectF, QSize, Qt, QTime, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QTextCharFormat
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QCalendarWidget,
     QDialog,
     QDialogButtonBox,
@@ -51,6 +52,7 @@ from app.hcnetsdk import (
     RecordSegment,
 )
 
+from app.ui.timeline import TimelineWidget
 from app.ui.export_dialog import ExportDialog
 from app.ui.export_center import ExportCenter
 from app.ui.icons import icon
@@ -149,174 +151,6 @@ def _merged_ranges(segments, start, end):
         else:
             ranges.append((first, last))
     return ranges
-
-
-class TimelineWidget(QWidget):
-    """24-hour recording segment timeline with click-to-seek support."""
-
-    seek_requested = Signal(datetime)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumHeight(56)
-        self.setMaximumHeight(64)
-        self._target_date: date = date.today()
-        self._segments: list[RecordSegment] = []
-        self._coverage = []
-        self._cursor_dt: datetime | None = None
-        self._scrub_target: datetime | None = None
-        self._hover_x: float | None = None
-        self._background: QPixmap | None = None
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def set_data(self, target_date: date, segments: list[RecordSegment], coverage=()) -> None:
-        self._target_date = target_date
-        self._coverage = coverage
-        self.setToolTip("深蓝：全部通道有录像　浅蓝：部分通道有录像或仍在查询" if coverage else "")
-        self._segments = segments
-        self._background = None
-        self.update()
-
-    def set_cursor_time(self, dt: datetime | None) -> None:
-        self._cursor_dt = dt
-        self.update()
-
-    def _seconds_of_day(self, dt: datetime) -> float:
-        day_start = datetime.combine(self._target_date, dt_time(0, 0, 0))
-        sec = (dt - day_start).total_seconds()
-        return max(0.0, min(86400.0, sec))
-
-    def resizeEvent(self, event) -> None:
-        self._background = None
-        super().resizeEvent(event)
-
-    def changeEvent(self, event) -> None:
-        if event.type() == QEvent.Type.FontChange:
-            self._background = None
-        super().changeEvent(event)
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.drawPixmap(0, 0, self._background_pixmap())
-
-        w = float(self.width())
-        bar_top = 20.0
-        bar_h = 9.0
-
-        # Playback cursor needle
-        cursor = self._scrub_target or self._cursor_dt
-        if cursor is not None:
-            cx = min(w - 4, max(4, self._seconds_of_day(cursor) * w / 86400.0))
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(QColor("#d4e8ff"), 1))
-            painter.setBrush(QColor("#388bfd"))
-            painter.drawEllipse(QPointF(cx, bar_top + bar_h / 2), 6, 6)
-
-        if self._hover_x is not None:
-            self._paint_hover_time(painter, w)
-
-    def _background_pixmap(self) -> QPixmap:
-        if self._background is not None:
-            return self._background
-        ratio = self.devicePixelRatioF()
-        pixmap = QPixmap(
-            max(1, round(self.width() * ratio)),
-            max(1, round(self.height() * ratio)),
-        )
-        pixmap.setDevicePixelRatio(ratio)
-        painter = QPainter(pixmap)
-        painter.scale(ratio, ratio)
-        self._paint_background(painter)
-        painter.end()
-        self._background = pixmap
-        return pixmap
-
-    def _paint_background(self, painter: QPainter) -> None:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        w = float(self.width())
-        h = float(self.height())
-        bar_top = 20.0
-        bar_h = 9.0
-
-        painter.fillRect(QRectF(0, 0, w, h), QColor("#0f141a"))
-        painter.fillRect(QRectF(0, bar_top, w, bar_h), QColor("#18202a"))
-
-        # Recorded intervals
-        intervals = self._coverage or ((s.start_time, s.stop_time, True) for s in self._segments)
-        for first, last, complete in intervals:
-            s0 = self._seconds_of_day(first)
-            s1 = self._seconds_of_day(last)
-            if s1 <= s0:
-                continue
-            x0 = (s0 / 86400.0) * w
-            x1 = max(x0 + 2.0, (s1 / 86400.0) * w)
-            painter.fillRect(QRectF(x0, bar_top + 1, x1 - x0, bar_h - 2), QColor("#2476ed" if complete else "#83bfff"))
-
-        # Hour ticks and labels
-        painter.setPen(QPen(QColor("#394556"), 1))
-        painter.setFont(self.font())
-        for hour in range(0, 25, 2):
-            x = (hour / 24.0) * w
-            painter.setPen(QPen(QColor("#394556"), 1))
-            painter.drawLine(int(x), int(bar_top + bar_h + 3), int(x), int(bar_top + bar_h + 8))
-            if hour < 24:
-                painter.setPen(QColor("#8b949e"))
-                painter.drawText(int(x) + 3, int(h) - 4, f"{hour:02d}:00")
-
-    def _paint_hover_time(self, painter: QPainter, width: float) -> None:
-        hover_dt = self._time_at_x(self._hover_x or 0.0)
-        hx = min(width - 1.0, max(0.0, self._hover_x or 0.0))
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(QColor("#58a6ff"), 1))
-        painter.drawLine(QPointF(hx, 19.0), QPointF(hx, 30.0))
-
-        text = hover_dt.strftime("%H:%M:%S")
-        font = painter.font()
-        font.setPointSizeF(8.0)
-        painter.setFont(font)
-        metrics = painter.fontMetrics()
-        tw = float(metrics.horizontalAdvance(text) + 10)
-        th = float(metrics.height() + 2)
-        bx = min(max(2.0, hx - tw / 2), max(2.0, width - tw - 2))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#1f6feb"))
-        painter.drawRoundedRect(QRectF(bx, 1.0, tw, th), 3, 3)
-        painter.setPen(QColor("#ffffff"))
-        painter.drawText(QRectF(bx, 1.0, tw, th), Qt.AlignmentFlag.AlignCenter, text)
-
-    def _time_at_x(self, x: float) -> datetime:
-        ratio = max(0.0, min(1.0, x / max(1, self.width())))
-        return datetime.combine(self._target_date, dt_time()) + timedelta(seconds=int(round(ratio * 86399)))
-
-    def _scrub(self, x: float) -> None:
-        self._scrub_target = self._time_at_x(x)
-        self.update()
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._hover_x = event.position().x()
-            self._scrub(self._hover_x)
-
-    def mouseMoveEvent(self, event) -> None:
-        self._hover_x = event.position().x()
-        if self._scrub_target is not None:
-            self._scrub(self._hover_x)
-        else:
-            self.update()
-
-    def leaveEvent(self, event) -> None:
-        self._hover_x = None
-        self.update()
-        super().leaveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._scrub_target is not None:
-            self._scrub(event.position().x())
-            target = self._scrub_target
-            self._scrub_target = None
-            self.update()
-            self.seek_requested.emit(target)
 
 
 @dataclass
@@ -457,6 +291,7 @@ class PlaybackPanel(QWidget):
         self._running_days = {}
         self._poll_generation = 0
         self._status_worker = ThreadPoolExecutor(1, thread_name_prefix="playback-status")
+        self._status_devices = ThreadPoolExecutor(4, thread_name_prefix="playback-recorder")
         self._search_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="recordings")
         self._closing = False
         self._month_cache = OrderedDict()
@@ -488,7 +323,6 @@ class PlaybackPanel(QWidget):
         self._audio_timer.setInterval(3000)
         self._audio_timer.timeout.connect(self._finish_audio_check)
         self._audio_pending = False
-        self._audio_dialog = None
 
         self._build_ui()
         self.exports = ExportCenter(device_manager, self.window())
@@ -526,7 +360,8 @@ class PlaybackPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter = self.details_splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
         splitter.setChildrenCollapsible(False)
 
         self.filter_pane = QFrame()
@@ -578,6 +413,7 @@ class PlaybackPanel(QWidget):
         left_layout.setSpacing(6)
 
         self.camera_title = QLabel("录像回放")
+        self.camera_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.camera_title.setStyleSheet("font-weight: 600; padding: 4px 6px;")
         camera_row = QHBoxLayout()
         self.back_live_btn = QPushButton(icon("video-camera"), "返回实时")
@@ -612,7 +448,42 @@ class PlaybackPanel(QWidget):
         left_layout.addWidget(video_area, 1)
 
         timeline_head = QHBoxLayout()
-        timeline_head.addWidget(QLabel("24 小时录像时间轴"))
+        self.timeline = TimelineWidget()
+        timeline_head.addWidget(QLabel("录像时间轴"))
+        timeline_head.setSpacing(4)
+
+        def control(text, hint, action):
+            button = QPushButton(text)
+            button.setFixedWidth(52 if text == "全天" else 30)
+            button.setStyleSheet("padding: 3px 2px; font-weight: 600;")
+            button.setToolTip(hint)
+            button.setAccessibleName(hint)
+            button.clicked.connect(action)
+            timeline_head.addWidget(button)
+            return button
+
+        earlier = control("‹", "向前平移半屏", lambda: self.timeline.pan(-1))
+        smaller = control("−", "缩小时间轴", lambda: self.timeline.zoom(-1))
+        span = QLabel()
+        span.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        span.setMinimumWidth(span.fontMetrics().horizontalAdvance("24 小时") + 8)
+        timeline_head.addWidget(span)
+        larger = control("＋", "放大时间轴", lambda: self.timeline.zoom(1))
+        later = control("›", "向后平移半屏", lambda: self.timeline.pan(1))
+        reset = control("全天", "恢复 24 小时时间轴", self.timeline.reset_view)
+
+        def show_range():
+            seconds = self.timeline.span
+            span.setText(f"{seconds//3600} 小时" if seconds >= 3600 else
+                         f"{seconds//60} 分钟" if seconds >= 60 else f"{seconds} 秒")
+            smaller.setEnabled(seconds < 86400)
+            reset.setEnabled(seconds < 86400)
+            larger.setEnabled(seconds > self.timeline.SPANS[-1])
+            earlier.setEnabled(self.timeline.offset > 0)
+            later.setEnabled(self.timeline.offset + seconds < 86400)
+
+        self.timeline.view_changed.connect(show_range)
+        show_range()
         timeline_head.addStretch()
         self.seek_time = QTimeEdit(QTime(0, 0))
         self.seek_time.setAccessibleName("回放定位时间")
@@ -623,14 +494,16 @@ class PlaybackPanel(QWidget):
         timeline_head.addWidget(self.seek_time)
         left_layout.addLayout(timeline_head)
 
-        self.timeline = TimelineWidget()
         self.timeline.seek_requested.connect(self._on_timeline_seek)
         left_layout.addWidget(self.timeline)
 
         ctrl_card = QFrame()
         ctrl_card.setObjectName("ToolbarCard")
-        c_layout = QHBoxLayout(ctrl_card)
-        c_layout.setContentsMargins(8, 5, 8, 5)
+        self.transport_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, ctrl_card)
+        self.transport_layout.setContentsMargins(8, 5, 8, 5)
+        self.transport_layout.setSpacing(4)
+        c_layout = QHBoxLayout()
+        self.transport_layout.addLayout(c_layout)
         c_layout.setSpacing(4)
 
         self.back_btn = QPushButton(icon("backward"), "−30 秒")
@@ -646,6 +519,9 @@ class PlaybackPanel(QWidget):
         for btn in (self.back_btn, self.pause_btn, self.stop_btn, self.forward_btn):
             c_layout.addWidget(btn)
 
+        speeds = QHBoxLayout()
+        speeds.setSpacing(4)
+        self.transport_layout.addLayout(speeds)
         self.speed_buttons = {}
         for speed in (0.5, 1, 2, 4, 8, 16, 32):
             button = QPushButton(f"{speed}×")
@@ -654,14 +530,14 @@ class PlaybackPanel(QWidget):
             button.setStyleSheet("padding-left: 7px; padding-right: 7px;")
             button.clicked.connect(lambda _=False, value=speed: self._set_speed(value))
             self.speed_buttons[speed] = button
-            c_layout.addWidget(button)
+            speeds.addWidget(button)
 
-        c_layout.addStretch()
-        c_layout.addWidget(self.cap_btn)
+        speeds.addStretch()
+        speeds.addWidget(self.cap_btn)
         self.play_fullscreen_btn = QPushButton(icon("fullscreen"), "全屏")
         self.play_fullscreen_btn.setToolTip("F11 全屏，Esc 退出")
         self.play_fullscreen_btn.clicked.connect(self.fullscreen_requested)
-        c_layout.addWidget(self.play_fullscreen_btn)
+        speeds.addWidget(self.play_fullscreen_btn)
         left_layout.addWidget(ctrl_card)
 
         status_row = QHBoxLayout()
@@ -672,10 +548,6 @@ class PlaybackPanel(QWidget):
         self.sound_btn.clicked.connect(self._toggle_sound)
         self.sound_btn.setEnabled(False)
         status_row.addWidget(self.sound_btn)
-        self.audio_options = QPushButton("音频…")
-        self.audio_options.setToolTip("选择监听通道、调节音量")
-        self.audio_options.clicked.connect(self._audio_options)
-        status_row.addWidget(self.audio_options)
         self.export_btn = QPushButton(icon("download", accent=True), "导出回放")
         self.export_btn.setProperty("accent", True)
         self.export_btn.setEnabled(False)
@@ -716,7 +588,8 @@ class PlaybackPanel(QWidget):
         r_layout.addWidget(self.seg_table, 1)
 
         splitter.addWidget(right_pane)
-        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
         right_pane.hide()
 
         root.addWidget(splitter, 1)
@@ -747,21 +620,28 @@ class PlaybackPanel(QWidget):
             self._schedule_search()
 
     def shutdown(self) -> None:
+        if not self._closing:
+            self.begin_shutdown()
+            self.finish_shutdown()
+
+    def begin_shutdown(self):
         self._zoom_release.stop()
         if self._closing:
             return
         self._closing = True
         self._cancel_audio_check()
-        if self._audio_dialog is not None:
-            self._audio_dialog.shutdown()
         self._active = False
         self._day_timer.stop()
         self._month_timer.stop()
         self.stop_playback()
         self._cancel_search("day")
         self._cancel_search("month")
-        self.exports.shutdown()
+        self.exports.begin_shutdown()
+
+    def finish_shutdown(self):
+        self.exports.finish_shutdown()
         self._status_worker.shutdown(wait=True, cancel_futures=True)
+        self._status_devices.shutdown(wait=True, cancel_futures=True)
         self._executor.shutdown(wait=True)
         self._open_pool.shutdown(wait=True)
         self._retire_pool.shutdown(wait=True)
@@ -777,18 +657,8 @@ class PlaybackPanel(QWidget):
         return {tile.handle: tile.caption.text() or f"通道 {tile.channel[1]}" for tile in tiles
                 if tile.handle >= 0 and tile.channel and tile in self._streams}
 
-    def _audio_options(self):
-        from app.ui.audio_dialog import AudioDialog
-        if self._audio_dialog is None:
-            self._audio_dialog = AudioDialog(self, self.sdk, self._audio_channels, self.log_emitted,
-                                             lambda handle: self._listening == handle, self._listen_to)
-        self._audio_dialog.present(self._wanted_audio)
-
     def _toggle_sound(self):
-        self._listen_to(None if self._wanted_audio is not None else next(iter(self._audio_channels()), None))
-
-    def _listen_to(self, handle):
-        self._wanted_audio = handle
+        self._wanted_audio = None if self._wanted_audio is not None else next(iter(self._audio_channels()), None)
         self._sync_audio()
 
     def _sound_hint(self, message):
@@ -837,7 +707,7 @@ class PlaybackPanel(QWidget):
         self.sound_btn.setEnabled(bool(channels))
         self.sound_btn.setText("关闭声音" if active else "开启声音")
         self.sound_btn.setIcon(icon("sound" if active else "audio-muted", accent=active))
-        self.sound_btn.setToolTip(channels.get(self._wanted_audio, "默认监听首个播放画面，可在音频中选择通道"))
+        self.sound_btn.setToolTip(channels.get(self._wanted_audio, "监听首个播放画面，双击放大其他画面后可开启该路声音"))
         blocked = (self._closing or self._is_paused or self._speed != 1 or self._seek_pending is not None
                    or self._control_pending is not None)
         target = None if blocked else self._wanted_audio
@@ -1387,6 +1257,21 @@ class PlaybackPanel(QWidget):
         if requests:
             self._sync_audio()
             self._submit_playback(retire)
+
+    def _read_device_statuses(self, action, streams):
+        groups = {}
+        for index, item in enumerate(streams):
+            groups.setdefault(item[1].camera[0], []).append(index)
+        if len(groups) == 1:
+            return [value for item in streams if (value := action(item)) is not None]
+        # Each recorder owns a serial lane for this poll. Deliver results in
+        # the original tile order, independent of which recorder replied first.
+        results = [None] * len(streams)
+        def read(indices):
+            for index in indices:
+                results[index] = action(streams[index])
+        list(self._status_devices.map(read, groups.values()))
+        return [value for value in results if value is not None]
 
     def _run_tiles(self, action, items):
         if len(items) < 2:
@@ -1976,6 +1861,8 @@ class PlaybackPanel(QWidget):
             self._fill_segment_table()
 
     def _on_details_toggled(self, checked: bool) -> None:
+        self.transport_layout.setDirection(
+            QBoxLayout.Direction.TopToBottom if checked else QBoxLayout.Direction.LeftToRight)
         self.details_pane.setVisible(checked)
         if checked and self._segments_dirty:
             self._fill_segment_table()
@@ -2032,6 +1919,8 @@ class PlaybackPanel(QWidget):
         # Each surface waits only for its own previous native handle.
         self._tile_start_time = start_dt
         self._start_secondary_tiles()
+        if self._group_playing and not self._streams and self._gap_tiles:
+            self._osd_timer.start()
         return True
 
     def _set_play_time(self, target: datetime) -> None:
@@ -2373,7 +2262,7 @@ class PlaybackPanel(QWidget):
         if callable(try_status):
             def background():
                 try:
-                    values = [value for item in streams if (value := read_status(item)) is not None]
+                    values = self._read_device_statuses(read_status, streams)
                 except Exception as exc:
                     self._playback_finished.emit(finished, None, exc)
                 else:
@@ -2399,6 +2288,22 @@ class PlaybackPanel(QWidget):
         if (self._active_play_start is not None and not self._streams and not self._export_holds
                 and not self._tile_timer.isActive()
                 and not any(tile.retry_due is not None for tile in (self._primary_tile, *self._secondary_tiles))):
+            if (self._group_playing and self._gap_tiles and self._current_time and self._active
+                    and not self._closing and not self._user_stopped and not self._seek_pending):
+                if any(k != "month" for k in self._inflight):
+                    return
+                target = min((first for tile in self._gap_tiles if self._key_for(tile.channel)
+                              for first, _ in self._channel_ranges.get(tile.channel, ())
+                              if self._current_time < first < self._active_play_end), default=None)
+                if target:
+                    skipped = target - self._current_time
+                    self._set_play_time(target)
+                    self._tile_start_time = target
+                    self._align_gaps(target)
+                    if self._streams:
+                        self.osd_label.setText(f"已跳过录像空档 · {target:%H:%M:%S}")
+                        self.log_emitted.emit("INFO", f"多路回放跳过录像空档 {skipped}，继续播放 {target:%H:%M:%S}")
+                        return
             self.stop_playback()
             self.osd_label.setText("回放已结束")
             self.video_placeholder.setText("回放已结束")
@@ -2508,8 +2413,8 @@ class PlaybackPanel(QWidget):
         return (self._combine_selected_date(self.query_start_time.time()),
                 self._combine_selected_date(self.query_end_time.time()))
 
-    def _remember_export(self, output: Path) -> None:
-        self.export_dir = output.parent
+    def _remember_export(self, directory: Path) -> None:
+        self.export_dir = directory
         self.export_btn.setToolTip(f"上次保存位置：{self.export_dir}")
 
     def _check_export_connection(self, device, user):
@@ -2593,5 +2498,5 @@ class PlaybackPanel(QWidget):
         if dialog.output_path is not None and not dialog._running:
             message = f"已导出 {dialog.output_count} 路录像" if additional_channels else f"已导出 {dialog.output_path.name}"
             self.osd_label.setText(message)
-        if dialog.future is None:
+        if dialog.future is None and not self.exports.contains(dialog):
             dialog.deleteLater()
