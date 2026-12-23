@@ -3932,6 +3932,69 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertFalse(grid._preview_requests)
             self.assertIsNone(grid.memory.preferred("A", 33))
 
+    def test_device_export_button_requires_permission(self):
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from app.device_import import read_devices
+
+        device = DeviceConfig(host="camera.local", vendor="dahua", port=37777)
+        cfg = AppConfig(devices=[device], auto_connect_on_start=False)
+        win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), cfg)
+        self.addCleanup(win.close)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                QFileDialog, "getSaveFileName") as choose, patch.object(
+                win, "_require_manage_password", side_effect=[False, True]), patch.object(
+                QMessageBox, "information") as success, patch.object(QMessageBox, "warning") as failure:
+            win.export_dev_btn.click()
+            choose.assert_not_called()
+            path = Path(tmp) / "list.xlsx"
+            choose.return_value = (str(path), "")
+            win.export_dev_btn.click()
+            failure.assert_not_called()
+            success.assert_called_once()
+            self.assertEqual(read_devices(path, (), "默认", "new")[0].device.endpoint, device.endpoint)
+
+    def test_device_export_round_trip_without_secrets(self):
+        from openpyxl import load_workbook
+        from app.device_import import HEADERS, read_devices, template_bytes
+        from zipfile import ZipFile
+
+        dev = DeviceConfig(name="=1+1", host="192.0.2.1", password="secret-987",
+                           stream_key="XYZ123", group="仓库", enabled=False, device_kind="camera",
+                           username="0012", remark="=SUM(A1:A2)", web_url="https://192.0.2.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "devices.xlsx"
+            path.write_bytes(template_bytes([dev]))
+            with ZipFile(path) as archive:
+                for entry in archive.namelist():
+                    content = archive.read(entry)
+                    self.assertNotIn(dev.password.encode(), content)
+                    self.assertNotIn(dev.stream_key.encode(), content)
+            book = load_workbook(path)
+            sheet = book["设备清单"]
+            self.assertEqual(tuple(c.value for c in sheet[1]), HEADERS)
+            self.assertIsNone(sheet["F2"].value)
+            self.assertIsNone(sheet["L2"].value)
+            book.close()
+            restored = read_devices(path, (), "默认", "new-password")[0].device
+            self.assertEqual(restored.password, "new-password")
+            self.assertFalse(restored.stream_key)
+            for key in ("name", "host", "username", "group", "enabled", "device_kind", "web_url", "remark"):
+                self.assertEqual(getattr(restored, key), getattr(dev, key))
+
+    def test_device_edit_never_prefills_password(self):
+        dev = DeviceConfig(host="192.0.2.1", password="secret-987")
+        dialog = DeviceDialog(Mock(), dev)
+        self.addCleanup(dialog.deleteLater)
+        self.assertTrue(dialog.toggle_pwd_btn.isHidden())
+        self.assertEqual(dialog.pwd_edit.text(), "")
+        self.assertTrue(dialog._validate()[0])
+        self.assertEqual(dialog.build_config().password, dev.password)
+        dialog.host_edit.setText("192.0.2.2")
+        self.assertFalse(dialog._validate()[0])
+        self.assertFalse(dialog.build_config().password)
+        dialog.pwd_edit.setText("new-password")
+        self.assertEqual(dialog.build_config().password, "new-password")
+
     def test_device_import_excel_template_and_row_validation(self):
         from openpyxl import load_workbook
         from app.device_import import HEADERS, ImportFormatError, read_devices, template_bytes

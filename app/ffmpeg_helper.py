@@ -404,6 +404,18 @@ def remux_to_mp4(
             if parts:
                 _sample_packets(run, parts[-1], task, "末分片", cancelled)
         source = ["-xerror", "-i", str(input_path)]
+        timing = []
+        if dahua_seconds is not None and not parts:
+            from .dahua_timing import continuous_dhav
+            profile = continuous_dhav(input_path, cancelled)
+            if profile:
+                offset, duration = profile
+                audio = ["pcm_alaw"]
+                source = ["-xerror", "-skip_initial_bytes", str(offset), "-f", "dhav", "-i", str(input_path)]
+                timing = ["-video_track_timescale", "1000", "-bsf:v",
+                          "setts=pts=N*40:dts=N*40:duration=40", "-af", "asetpts=N/SR/TB"]
+                if log_cb:
+                    log_cb(f"大华 DHAV 音视频序号连续，跳过前缀 {offset} 字节，按 25 fps 重建时间轴，时长 {duration:.2f} 秒")
         repaired = False
         if parts:
             if not duration or not any(kind == "Video" for kind, _ in signature):
@@ -463,7 +475,9 @@ def remux_to_mp4(
         args = ["-loglevel", "warning" if enabled() else "error", *source, "-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"]
         def encode(audio_codec):
             nonlocal repaired
-            result = run([*args, *audio_codec, str(tmp_out)], duration=duration)
+            result = run([*args, *timing, *audio_codec, str(tmp_out)], duration=duration)
+            if timing:
+                return result
             if not result.returncode or not getattr(result, "non_monotonic", "non-monotonic" in result.stderr.lower()):
                 return result
             if log_cb:

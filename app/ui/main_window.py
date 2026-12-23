@@ -170,7 +170,13 @@ class MainWindow(QMainWindow):
         self.import_dev_btn = QPushButton("导入设备")
         self.import_dev_btn.setToolTip("下载 Excel 模板，批量导入设备")
         self.import_dev_btn.clicked.connect(self._on_import_devices)
-        wall_row.addWidget(self.import_dev_btn, 1)
+        transfer_row = QHBoxLayout()
+        transfer_row.addWidget(self.import_dev_btn, 1)
+        self.export_dev_btn = QPushButton("导出设备")
+        self.export_dev_btn.setToolTip("导出全部设备到 Excel，不含密码和码流解密密钥")
+        self.export_dev_btn.clicked.connect(self._on_export_devices)
+        transfer_row.addWidget(self.export_dev_btn, 1)
+        side_layout.addLayout(transfer_row)
         wall_row.addWidget(walls_btn, 1)
         self.switch_login_btn = QPushButton("切换登录")
         self.switch_login_btn.setVisible(self.config.wall_access_enabled)
@@ -1304,6 +1310,33 @@ class MainWindow(QMainWindow):
                 break
             current = current.parent()
         return group
+
+    def _on_export_devices(self) -> None:
+        if not self._require_manage_password():
+            return
+        from PySide6.QtCore import QIODevice, QSaveFile
+        from PySide6.QtWidgets import QFileDialog
+        from app.device_import import template_bytes
+
+        devices = tuple(self.config.devices)
+        if not devices:
+            QMessageBox.information(self, "导出设备", "当前没有可导出的设备。")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出设备（不含密码和码流解密密钥）", "QuickReplay-Devices.xlsx", "Excel 工作簿 (*.xlsx)")
+        if not path:
+            return
+        try:
+            content = template_bytes(devices)
+            target = QSaveFile(path)
+            if (not target.open(QIODevice.OpenModeFlag.WriteOnly)
+                    or target.write(content) != len(content) or not target.commit()):
+                raise OSError(target.errorString())
+        except Exception:
+            QMessageBox.warning(self, "导出设备失败", "无法生成或保存 Excel，请检查设备资料、保存位置及文件占用情况。")
+            return
+        QMessageBox.information(self, "导出设备", f"已导出 {len(devices)} 台设备，不含密码和码流解密密钥。\n"
+                                "如需迁移密码和密钥，请使用配置导出和导入。")
 
     def _on_import_devices(self) -> None:
         if not self._require_manage_password():

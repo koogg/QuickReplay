@@ -55,7 +55,7 @@ def run(*command: str) -> None:
 
 
 def check_prerequisites() -> str:
-    for path in (SPEC, ROOT / "README.md", ROOT / "app" / "assets" / "quickreplay.ico",
+    for path in (SPEC, ROOT / "app" / "assets" / "quickreplay.ico",
                  ROOT / "sdk" / "hikvision-6.1.11.40" / "HCNetSDK.dll",
                  ROOT / "sdk" / "dahua" / "dhnetsdk.dll"):
         if not path.is_file():
@@ -114,17 +114,15 @@ def build() -> None:
     executable = APP_DIR / "QuickReplay.exe"
     if not executable.is_file() or not (APP_DIR / "_internal").is_dir():
         raise FileNotFoundError("构建完成但未找到 QuickReplay.exe 或 _internal 运行组件。")
-    (APP_DIR / "Data").mkdir(exist_ok=True)
-    readme = APP_DIR / "README.md"
-    shutil.copyfile(ROOT / "README.md", readme)
+    if {item.name for item in APP_DIR.iterdir()} != {executable.name, "_internal"}:
+        raise ValueError("构建目录只能包含 QuickReplay.exe 和 _internal")
 
     archive = DIST / f"QuickReplay-{version}-windows-x64.zip"
     with NamedTemporaryFile(dir=DIST, suffix=".zip", delete=False) as file:
         temporary = Path(file.name)
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as package:
-            package.mkdir("QuickReplay/Data/")
-            for path in (executable, readme, *sorted((APP_DIR / "_internal").rglob("*"))):
+            for path in (executable, *sorted((APP_DIR / "_internal").rglob("*"))):
                 if path.is_file():
                     package.write(path, path.relative_to(DIST))
         # Do not replace the last good archive until the extracted copy runs.
@@ -132,9 +130,8 @@ def build() -> None:
             with ZipFile(temporary) as package:
                 package.extractall(folder)
             extracted = Path(folder) / "QuickReplay"
-            data = extracted / "Data"
-            if not data.is_dir() or any(data.iterdir()):
-                raise ValueError("发布包必须包含空 Data 目录")
+            if {item.name for item in extracted.iterdir()} != {executable.name, "_internal"}:
+                raise ValueError("发布包只能包含 QuickReplay.exe 和 _internal")
             command = [str(extracted / executable.name), "--self-test"]
             print(f"[build] > {subprocess.list2cmdline(command)}", flush=True)
             try:

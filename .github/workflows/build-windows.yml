@@ -124,8 +124,9 @@ jobs:
             throw 'The EXE version does not match app_info.json.'
           }
           $data = Join-Path $directory 'Data'
-          if (!(Test-Path -LiteralPath $data -PathType Container) -or @(Get-ChildItem -LiteralPath $data -Force).Count) {
-            throw 'The package must include an empty Data directory.'
+          $entries = @(Get-ChildItem -LiteralPath $directory -Force)
+          if ($entries.Count -ne 2 -or !(Test-Path -LiteralPath (Join-Path $directory '_internal') -PathType Container)) {
+            throw 'The package must contain only QuickReplay.exe and _internal.'
           }
           $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WorkingDirectory $directory -WindowStyle Hidden -PassThru
           if (!$process.WaitForExit(90000)) {

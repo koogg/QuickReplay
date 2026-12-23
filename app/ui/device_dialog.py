@@ -99,12 +99,15 @@ class DeviceDialog(QDialog):
 
         pwd_row = QHBoxLayout()
         pwd_row.setContentsMargins(0, 0, 0, 0)
-        self.pwd_edit = QLineEdit(dev.password if dev else "")
+        self.pwd_edit = QLineEdit()
         self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.toggle_pwd_btn = QPushButton(icon("eye"), "显示")
         self.toggle_pwd_btn.setFixedWidth(56)
         self.toggle_pwd_btn.setCheckable(True)
         self.toggle_pwd_btn.toggled.connect(self._on_toggle_pwd)
+        if dev:
+            self.toggle_pwd_btn.hide()
+            self.pwd_edit.setPlaceholderText("留空保留原密码，修改连接地址或账号需重新填写")
         pwd_row.addWidget(self.pwd_edit, 1)
         pwd_row.addWidget(self.toggle_pwd_btn)
 
@@ -126,7 +129,7 @@ class DeviceDialog(QDialog):
         form.addRow("SDK 端口*:", self.port_spin)
         form.addRow("网页管理地址", self.web_url_edit)
         form.addRow("用户名*:", self.user_edit)
-        form.addRow("密码*:", pwd_row)
+        form.addRow("新密码:" if dev else "密码*:", pwd_row)
         self.key_edit = QLineEdit(dev.stream_key if dev else "")
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.key_edit.setPlaceholderText("可选，6 位验证码或 16 字节密钥")
@@ -174,12 +177,22 @@ class DeviceDialog(QDialog):
         self.toggle_pwd_btn.setText("隐藏" if checked else "显示")
         self.toggle_pwd_btn.setIcon(icon("eye-invisible" if checked else "eye"))
 
+    def _password(self) -> str:
+        entered = self.pwd_edit.text()
+        old = self._editing
+        if entered or not old:
+            return entered
+        if (self._vendor == old.vendor and self.host_edit.text().strip().lower() == old.host.lower()
+                and self.port_spin.value() == old.port and self.user_edit.text().strip() == old.username):
+            return old.password
+        return ""
+
     def _validate(self) -> tuple[bool, str]:
         if not self.host_edit.text().strip():
             return False, "请填写设备 IP 或域名。"
         if not self.user_edit.text().strip():
             return False, "请填写登录用户名。"
-        if not self.pwd_edit.text():
+        if not self._password():
             return False, "请填写登录密码。"
         try:
             stream_key_bytes(self._stream_key(), self._vendor)
@@ -199,7 +212,7 @@ class DeviceDialog(QDialog):
         host = self.host_edit.text().strip()
         port = self.port_spin.value()
         user = self.user_edit.text().strip()
-        pwd = self.pwd_edit.text()
+        pwd = self._password()
         vendor = self._vendor
         key = self._stream_key()
 
@@ -270,7 +283,7 @@ class DeviceDialog(QDialog):
             web_url=self.web_url_edit.text().strip(),
             port=self.port_spin.value(),
             username=self.user_edit.text().strip(),
-            password=self.pwd_edit.text(), stream_key=self._stream_key(),
+            password=self._password(), stream_key=self._stream_key(),
             group=self.group_combo.currentText().strip() or self.default_group,
             enabled=self.enabled_chk.isChecked(),
             remark=self.remark_edit.text().strip(),

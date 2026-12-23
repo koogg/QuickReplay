@@ -36,7 +36,7 @@ class ImportRow:
     duplicate: str = ""
 
 
-def template_bytes() -> bytes:
+def template_bytes(devices=()) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.worksheet.datavalidation import DataValidation
@@ -83,6 +83,19 @@ def template_bytes() -> bytes:
         cell.fill = PatternFill("solid", fgColor="E6F4F1" if i == 5 else "F3F6FA")
         cell.alignment = Alignment(indent=1, vertical="center")
         guide.row_dimensions[i].height = 32
+    for row, device in enumerate(devices, 2):
+        # Explicit allowlist. Never populate the password or stream key columns.
+        values = (
+            device.name, {"hikvision": "海康威视", "dahua": "大华"}[device.vendor],
+            device.host, str(device.port), device.username, None, device.group,
+            {"auto": "自动识别", "recorder": "录像机", "camera": "摄像头"}[device.device_kind],
+            "是" if device.enabled else "否", device.web_url, device.remark, None,
+        )
+        for column, value in enumerate(values, 1):
+            cell = data.cell(row, column, value)
+            # Names and remarks beginning with '=' must stay literal text.
+            cell.data_type = "s"
+            cell.number_format = "@"
     stream = BytesIO()
     book.save(stream)
     return stream.getvalue()
