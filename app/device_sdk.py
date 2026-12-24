@@ -222,7 +222,16 @@ class DeviceSDK:
         with self._session_lock(handle, -4):
             backend, native = self._target(handle)
             refresh = getattr(backend, "refresh_channels", None)
-            return refresh(native, login) if refresh is not None else login.channels
+            if refresh is None:
+                return login.channels
+            if backend is not self._backends["dahua"]:
+                return refresh(native, login)
+            trace("大华通道刷新开始", session=handle, native=native, channels=login.ip_chan_num)
+            try:
+                return refresh(native, login)
+            except Exception as exc:
+                trace("大华通道刷新异常", session=handle, native=native, error=type(exc).__name__)
+                raise
 
     def query_substreams(self, handle, channels):
         with self._session_lock(handle, -4):

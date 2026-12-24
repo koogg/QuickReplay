@@ -316,8 +316,9 @@ class VideoSlotWidget(QFrame):
             grid.favorite_menu.emit(menu, WallChannel(a.device_id, a.channel_no, a.channel_name))
             menu.addSeparator()
             toggle_text = "切换为主码流（高清）" if self.assignment.stream_type == 1 else "切换为子码流（流畅）"
-            act_sound = menu.addAction(icon("audio-muted" if self._sound_active else "sound"),
-                                       "关闭预览声音" if self._sound_active else "开启预览声音")
+            listening = idx == grid.selected_slot and grid.selected_sound_state()[1]
+            act_sound = menu.addAction(icon("audio-muted" if listening else "sound"),
+                                       "关闭预览声音" if listening else "开启预览声音")
             act_stream = menu.addAction(icon("swap"), toggle_text)
             act_cap = menu.addAction(icon("camera"), "抓图保存")
             act_pb = menu.addAction(icon("play-circle"), "前往该通道录像回放")
@@ -390,6 +391,7 @@ class VideoGridWidget(QWidget):
         self._highlight_seconds = 3
         self._locate_priority = True
         self._zoom3d_slot: int | None = None
+        self._sound_devices: set[str] = set()
         self._sound_slot: int | None = None
         self._sound_request: tuple[int, int, int] | None = None
         # Both vendors expose global sound switches. Only this worker owns the native audio state.
@@ -544,13 +546,16 @@ class VideoGridWidget(QWidget):
                     self._budget.release(request)
                 elif not request.observed and callable(getattr(self.sdk, "preview_last_data", None)):
                     self._budget.start(request)
+        resumed = active and not self._preview_active
         self._preview_active = active
+        if resumed:
+            self._follow_sound()
         if not active:
             self.stats.finish("暂停预览", monotonic())
             self._stats_timer.stop()
             self._preview_timer.stop()
             self._health_timer.stop()
-            self.mute_preview()
+            self.mute_preview(remember=True)
         else:
             if self._pending and self.stats.key is None:
                 start = self._current_page * self._grid_size
@@ -797,6 +802,7 @@ class VideoGridWidget(QWidget):
         self.slots[self._selected_slot].set_selected(False)
         self._selected_slot = idx
         self.slots[idx].set_selected(True)
+        self._follow_sound()
         self.sound_state_changed.emit()
 
     @property
@@ -841,7 +847,19 @@ class VideoGridWidget(QWidget):
 
     def selected_sound_state(self) -> tuple[bool, bool]:
         selected = self.slots[self._selected_slot].assignment
-        return selected is not None, self._sound_slot == self._selected_slot
+        return selected is not None, bool(selected and selected.device_id in self._sound_devices)
+
+    def _follow_sound(self):
+        idx = self._selected_slot
+        current = self._sound_request[0] if self._sound_request else self._sound_slot
+        if current == idx or not self._preview_active or self._closing:
+            return
+        if current is not None:
+            self.mute_preview(remember=True)
+        assignment = self.slots[idx].assignment
+        if assignment and assignment.device_id in self._sound_devices:
+            self._sound_request = (idx, assignment.real_handle, 0)
+            self._try_open_sound()
 
     def toggle_selected_sound(self) -> None:
         self.toggle_sound(self._selected_slot)
@@ -852,12 +870,16 @@ class VideoGridWidget(QWidget):
         slot = self.slots[idx]
         if slot.assignment is None:
             return
-        previous = self._sound_request[0] if self._sound_request else self._sound_slot
-        self.mute_preview()
-        if previous != idx:
-            self._sound_request = (idx, slot.assignment.real_handle, 0)
-            self.select_slot(idx)
-            self._try_open_sound()
+        device = slot.assignment.device_id
+        if idx == self._selected_slot and device in self._sound_devices:
+            self.mute_preview()
+        else:
+            self._sound_devices.add(device)
+            if idx != self._selected_slot:
+                self.select_slot(idx)
+            else:
+                self._follow_sound()
+        self.sound_state_changed.emit()
 
     def sound_is_pending(self) -> bool:
         return self._sound_request is not None and self._sound_request[0] == self._selected_slot
@@ -938,6 +960,9 @@ class VideoGridWidget(QWidget):
                 self._check_sound_config(idx, slot.assignment)
                 return
             self._cancel_sound_request()
+            if stream.audio_flags and stream.audio_flags[stream.stream_type] is False:
+                self.log_emitted.emit("INFO", "当前码流仅含视频，跳过本路声音")
+                return
             self._report_sound_error(str(exc))
             return
         self._cancel_sound_request()
@@ -980,13 +1005,19 @@ class VideoGridWidget(QWidget):
             hint = f"播放库未能开启{name}声音（502），无法读取设备的音频配置。"
         self._report_sound_error(f"{assignment.channel_name}：{hint}")
 
-    def mute_preview(self) -> bool:
+    def mute_preview(self, *, remember=False) -> bool:
+        if not remember:
+            assignment = self.selected_assignment()
+            if assignment:
+                self._sound_devices.discard(assignment.device_id)
         idx = self._sound_request[0] if self._sound_request else self._sound_slot
         self._cancel_sound_request()
         self._clear_sound_slot()
         if idx is not None:
             stream = self._preview_requests[idx]
             stream.audio_future = self._audio_worker.submit(self._set_audio, stream, None)
+        if not remember:
+            self.sound_state_changed.emit()
         return True
 
     def _clear_sound_slot(self) -> None:
@@ -1065,8 +1096,9 @@ class VideoGridWidget(QWidget):
         if previous == idx:
             self.exit_zoom()
             return
-        if self._sound_slot != idx and (self._sound_slot is not None or self._sound_request is not None):
-            self.mute_preview()
+        audible = self._sound_request[0] if self._sound_request else self._sound_slot
+        if audible not in (None, idx):
+            self.mute_preview(remember=True)
         self._zoomed_slot = idx
         self.select_slot(idx)
         self._relayout()
@@ -1328,6 +1360,7 @@ class VideoGridWidget(QWidget):
         policy = ("主码流", "子码流", "自动码流")[self._default_stream]
         slot.title_label.setToolTip(f"{device_name} · {channel_name}\n策略 {policy} · 实际 {actual} · {reason}")
         if slot_idx == self._selected_slot:
+            self._follow_sound()
             self.sound_state_changed.emit()
         self._fit_slot(slot)
         self._update_load(slot_idx)
@@ -1786,7 +1819,7 @@ class VideoGridWidget(QWidget):
                 a.channel_name = name
                 slot.set_playing(a)
 
-    def set_playlist_and_play(self, items: list[PreviewItem], *, reset_page: bool = True) -> None:
+    def set_playlist_and_play(self, items: list[PreviewItem], *, reset_page: bool = True, last_page=False) -> None:
         if not reset_page and items == self._playlist:
             return
         position = self._current_page * self._grid_size + self._selected_slot
@@ -1797,6 +1830,8 @@ class VideoGridWidget(QWidget):
         if reset_page:
             self._manual_stops.clear()
         self._current_page = 0 if reset_page else min(self._current_page, self.total_pages() - 1)
+        if last_page:
+            self._current_page = self.total_pages() - 1
         self.apply_current_page()
 
     @property
@@ -1970,6 +2005,11 @@ class VideoGridWidget(QWidget):
             item = page_items[idx]
             if item[2] >= 0 and item[3] >= 0 and (item[0], item[3]) not in self._manual_stops:
                 self._pending.append((idx, item))
+        if self._sound_devices and not self.is_zoomed:
+            playable = [i for i, item in enumerate(page_items) if item and item[2] >= 0 and item[3] >= 0
+                        and (item[0], item[3]) not in self._manual_stops]
+            if playable and self._selected_slot not in playable:
+                self.select_slot(playable[0])
         if self._preview_active and self._pending:
             self._preview_timer.start(1)
         self._update_health_timer()

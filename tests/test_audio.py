@@ -65,7 +65,7 @@ class AudioTests(unittest.TestCase):
             sdk.begin_audio_probe(handle, probe)
         sdk.logout(user)
 
-    def test_playback_missing_audio_warns_but_silent_packets_and_unsupported_do_not(self):
+    def test_playback_missing_audio_only_updates_tooltip(self):
         sdk = SimulatedSDK()
         sdk.set_playback_sound = Mock()
         sdk.begin_audio_probe = Mock()
@@ -104,6 +104,31 @@ class AudioTests(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_playback_sound_follows_recorder_not_handle(self):
+        sdk = SimulatedSDK()
+        sdk.set_playback_sound = Mock()
+        a, b = DeviceConfig(host="a"), DeviceConfig(host="b")
+        cfg = AppConfig(devices=[a, b], auto_connect_on_start=False)
+        win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
+        self.addCleanup(win.close)
+        win.show()
+        win.device_manager.connect_all(cfg.devices)
+        self.wait(lambda: all(win.device_manager.get_session(d.id).status == "online" for d in (a, b)))
+        win._switch_tab(1, camera=(a.id, 35))
+        panel = win.playback_panel
+        self.wait(lambda: bool(panel._audio_channels()))
+        panel.sound_btn.click()
+        self.wait(lambda: panel._listening is not None)
+        for dev, channel in ((a, 33), (b, 35), (a, 35)):
+            old = panel._play_handle
+            panel.select_channels(dev.id, (channel,))
+            self.wait(lambda: panel._play_handle != old and panel._play_handle >= 0
+                      and not panel._audio_pending)
+            self.assertEqual(panel._listening, panel._play_handle if dev is a else None)
+        panel.sound_btn.click()
+        self.wait(lambda: panel._listening is None)
+        self.assertFalse(panel._sound_devices)
+
     def test_playback_listening_is_single_and_follows_controls(self):
         sdk = SimulatedSDK()
         sdk.set_playback_sound = Mock()
@@ -126,8 +151,6 @@ class AudioTests(unittest.TestCase):
                 self.wait(lambda: panel._listening == first)
                 self.assertFalse(any(b.text() == "音频…" for b in win.findChildren(QPushButton)))
                 panel._focus_tile(next(tile for tile in panel._secondary_tiles if tile.handle == second))
-                self.wait(lambda: panel._listening is None)
-                panel.sound_btn.click()
                 self.wait(lambda: panel._listening == second)
                 self.assertEqual(sdk.set_playback_sound.call_args_list,
                                  [call(first, True), call(first, False), call(second, True)])

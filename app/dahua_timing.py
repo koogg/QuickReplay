@@ -1,18 +1,15 @@
-"""Recognize the continuous 25 fps H.264 + 8 kHz A-law DHAV export profile."""
+"""Verify continuous 25 fps H.264 DHAV with optional 8 kHz A-law."""
 
 from struct import unpack_from
 
 
 def continuous_dhav(path, cancelled=None):
-    """Return (start offset, seconds) only for two independently verified clocks."""
+    """Return (start offset, seconds, has_audio) for verified tracks."""
     with path.open("rb") as stream:
         # A stale partial SDK block can precede the first complete GOP.
-        prefix = stream.read(32768 + 5)
-        if prefix.startswith(b"DHAV\xfd"):
-            offset = 0
-        elif prefix[32768:] == b"DHAV\xfd" and b"DHAV\xfd" not in prefix[:32768]:
-            offset = 32768
-        else:
+        prefix = stream.read(256 * 1024 + 5)
+        offset = prefix.find(b"DHAV\xfd")
+        if offset < 0 or (offset and prefix.startswith(b"DHAV")):
             return None
         stream.seek(offset)
         counts = [0, 0]
@@ -28,14 +25,17 @@ def continuous_dhav(path, cancelled=None):
             if size < 32 + ext + 6 or size > 16 * 1024 * 1024:
                 return None
             data = stream.read(ext + 6)
+            if len(data) != ext + 6:
+                return None
             if kind == 0xFD:
-                if ext != 16 or data[:4] != b"\x81\x32\x08\x19" or data[ext:ext+5] != b"\0\0\0\1g":
+                if ext < 4 or data[:4] != b"\x81\x32\x08\x19" or data[ext:ext+5] != b"\0\0\0\1g":
                     return None
             elif kind == 0xFC:
-                # Only accept P slices (first_mb_in_slice=0, slice_type=0).
-                if ext != 8 or data[ext:ext+5] != b"\0\0\0\1a" or data[-1] & 0xC0 != 0xC0:
+                # H.264 first_mb_in_slice=0 and P slice_type=0 or 5 (Exp-Golomb).
+                if (data[ext:ext+4] != b"\0\0\0\1" or data[-2] not in (0x41, 0x61)
+                        or not (data[-1] & 0xC0 == 0xC0 or data[-1] & 0xFC == 0x98)):
                     return None
-            elif kind != 0xF0 or ext != 12 or size != 364 or data[:4] != b"\x83\x01\x0e\x02":
+            elif kind != 0xF0 or ext < 4 or size != 352 + ext or data[:4] != b"\x83\x01\x0e\x02":
                 return None
             stream.seek(size - 32 - len(data), 1)
             if stream.read(8) != b"dhav" + size.to_bytes(4, "little"):
@@ -49,9 +49,10 @@ def continuous_dhav(path, cancelled=None):
             # The 16-bit millisecond counter wraps. Allow camera jitter but
             # never stretch sparse recordings to fit the requested duration.
             drift = (tick - origin - counts[track] * 40 + 32768) % 65536 - 32768
-            if abs(drift) > 60:
+            # A 33 ms backwards step at 25 fps is 73 ms behind schedule.
+            if abs(drift) > 100:
                 return None
             counts[track] += 1
-        if min(counts) >= 25 and abs(counts[0] - counts[1]) <= 1:
-            return offset, counts[0] / 25
+        if counts[0] >= 25 and (not counts[1] or abs(counts[0] - counts[1]) <= 1):
+            return offset, counts[0] / 25, bool(counts[1])
     return None

@@ -409,13 +409,17 @@ def remux_to_mp4(
             from .dahua_timing import continuous_dhav
             profile = continuous_dhav(input_path, cancelled)
             if profile:
-                offset, duration = profile
-                audio = ["pcm_alaw"]
+                offset, duration, has_audio = profile
+                if audio and not has_audio:
+                    raise ValueError("大华录像音轨与数据包不一致，停止自动修复")
+                audio = ["pcm_alaw"] if has_audio else []
                 source = ["-xerror", "-skip_initial_bytes", str(offset), "-f", "dhav", "-i", str(input_path)]
                 timing = ["-video_track_timescale", "1000", "-bsf:v",
-                          "setts=pts=N*40:dts=N*40:duration=40", "-af", "asetpts=N/SR/TB"]
+                          "setts=pts=N*40:dts=N*40:duration=40"]
+                if has_audio:
+                    timing.extend(["-af", "asetpts=N/SR/TB"])
                 if log_cb:
-                    log_cb(f"大华 DHAV 音视频序号连续，跳过前缀 {offset} 字节，按 25 fps 重建时间轴，时长 {duration:.2f} 秒")
+                    log_cb(f"大华 DHAV 数据包序号连续，跳过前缀 {offset} 字节，按 25 fps 重建时间轴，时长 {duration:.2f} 秒")
         repaired = False
         if parts:
             if not duration or not any(kind == "Video" for kind, _ in signature):
@@ -486,6 +490,9 @@ def remux_to_mp4(
             check = run(["-loglevel", "error", *source, "-map", "0:v:0", "-c:v", "copy",
                          "-f", "framehash", str(report)])
             if check.returncode:
+                if (dahua_seconds is not None and "non-monotonic" in check.stderr.lower()
+                        and not (cancelled and cancelled())):
+                    raise ValueError("大华录像时间戳回退，无法确认帧顺序，已停止自动封装。请保留 RAW 文件用于分析。")
                 return check
             try:
                 duplicates = _duplicate_packets(report, cancelled)

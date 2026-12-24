@@ -208,11 +208,12 @@ class MainWindow(QMainWindow):
         self.tree_state = TreeState(self.device_tree, self.store, self.config)
         self.device_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
         self.device_tree.currentItemChanged.connect(self._select_idle_recorder)
+        self.device_tree.devices_dropped.connect(self._move_devices_to_group, Qt.ConnectionType.QueuedConnection)
         side_layout.addWidget(self.device_tree, 1)
         self.tree_search.textChanged.connect(self._filter_tree)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
 
-        self.hint_lbl = QLabel("双击通道查看，双击视频放大或还原。右键通道可定位、回放或添加到收藏组。")
+        self.hint_lbl = QLabel("按住 Ctrl 单击多选设备，拖到分组名称即可移组。双击通道查看，双击视频放大或还原。")
         self.hint_lbl.setProperty("muted", True)
         self.hint_lbl.setWordWrap(True)
         side_layout.addWidget(self.hint_lbl)
@@ -297,8 +298,8 @@ class MainWindow(QMainWindow):
         self.device_manager.stream_info.connect(self.video_grid.accept_stream_info)
         self.video_grid.set_preview_mode(self.config.preview_mode)
         self.video_grid.set_default_stream(self.config.stream_type, self.config.auto_stream_grid)
-        self.prev_page_btn.clicked.connect(self.video_grid.prev_page)
-        self.next_page_btn.clicked.connect(self.video_grid.next_page)
+        self.prev_page_btn.clicked.connect(lambda: self._turn_preview_page(-1))
+        self.next_page_btn.clicked.connect(lambda: self._turn_preview_page(1))
         live_layout.addWidget(self.video_grid, 1)
 
         self._update_grid_choice()
@@ -386,10 +387,40 @@ class MainWindow(QMainWindow):
         else:
             button.setText("关闭声音" if active else "开启声音")
         button.setIcon(icon("sound" if active else "audio-muted", accent=active))
-        button.setToolTip("控制选中画面的声音，一次播放一路")
+        button.setToolTip("本次登录按设备记住预览声音，跟随选中画面，一次监听一路。仅视频通道保持静音。")
         button.setProperty("accent", active)
         button.style().unpolish(button)
         button.style().polish(button)
+
+    def _neighbor_device(self, step):
+        if self.views.current or not self._auto_preview or not self._active_device_id:
+            return None
+        groups = {name: i for i, name in enumerate(self.config.group_names())}
+        devices = sorted(self.config.devices, key=lambda d: groups.get(d.group.strip() or self.config.default_group, 0))
+        index = next((i for i, d in enumerate(devices) if d.id == self._active_device_id), None)
+        if index is None:
+            return None
+        for distance in range(1, len(devices)):
+            dev = devices[(index + step * distance) % len(devices)]
+            if not dev.enabled:
+                continue
+            session = self.device_manager.get_session(dev.id)
+            if session.status == "online" and any(
+                    ch.online and ch.channel_no not in dev.hidden_channels for ch in session.channels):
+                return dev
+
+    def _turn_preview_page(self, step):
+        grid = self.video_grid
+        if not 0 <= grid.current_page + step < grid.total_pages():
+            neighbor = self._neighbor_device(step)
+            if neighbor:
+                self._activate_device(neighbor, last_page=step < 0)
+                self._focus_device_item(neighbor.id)
+                return
+        if step > 0:
+            grid.next_page()
+        else:
+            grid.prev_page()
 
     def _update_paging(self) -> None:
         # The device tree can also navigate directly to another page.
@@ -398,7 +429,7 @@ class MainWindow(QMainWindow):
                 self._rotation.start()
             self._preview_page = self.video_grid.current_page
             self._restore_stream_mode()
-        has_pages = self.video_grid.total_pages() > 1
+        has_pages = self.video_grid.total_pages() > 1 or self._neighbor_device(1) is not None
         self.prev_page_btn.setEnabled(has_pages)
         self.next_page_btn.setEnabled(has_pages)
 
@@ -408,16 +439,16 @@ class MainWindow(QMainWindow):
                 and isinstance(watched, QWidget) and self.isFullScreen()
                 and self.workspace_stack.currentIndex() == 0 and not self.video_grid.is_zoomed
                 and (watched is self.video_grid or self.video_grid.isAncestorOf(watched))
-                and (self.video_grid.total_pages() > 1 or (kind != QEvent.Type.Wheel and self.patrol.mode))
+                and (self.next_page_btn.isEnabled() or (kind != QEvent.Type.Wheel and self.patrol.mode))
                 and not QApplication.activePopupWidget()
                 and not QApplication.activeModalWidget()):
             if kind == QEvent.Type.Wheel:
                 self._wheel_delta += event.angleDelta().y()
                 if abs(self._wheel_delta) >= 120:
                     if self._wheel_delta > 0:
-                        self.video_grid.prev_page()
+                        self._turn_preview_page(-1)
                     else:
-                        self.video_grid.next_page()
+                        self._turn_preview_page(1)
                     self._wheel_delta = 0
                     if self._rotation.isActive():
                         self._rotation.start()
@@ -575,6 +606,8 @@ class MainWindow(QMainWindow):
             self.device_tree.scrollToItem(item)
 
     def _select_idle_recorder(self, item, previous=None):
+        if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier:
+            return
         if self.workspace_stack.currentIndex() != 1 or self.playback_panel._playback_channels:
             return
         camera = self._playback_camera_from_item(item)
@@ -881,10 +914,34 @@ class MainWindow(QMainWindow):
             if current and current[:3] == ("channel", dev.id, ch.channel_no):
                 keep_selected = ch_item
 
+        if dev.vendor == "dahua" and diagnostics.enabled():
+            self._trace_dahua_tree(dev, sess, dev_item)
         if dev.id == self._active_device_id:
             dev_item.setForeground(0, QColor(status_color("#79c0ff")))
 
         return keep_selected
+
+    def _trace_dahua_tree(self, dev, sess, node):
+        if sess.status != "online":
+            return
+        unknown, inferred = [], []
+        hidden = 0
+        for channel in sess.channels:
+            item = self._channel_items.get((dev.id, channel.channel_no))
+            if item is None or item.text(1) == "已隐藏":
+                hidden += 1
+            elif item.text(1) == "状态未知":
+                unknown.append(channel.channel_no + 1)
+            elif item.text(1) == "在线" and not channel.status_known:
+                inferred.append(channel.channel_no + 1)
+        snapshot = (sess.user_id, len(sess.channels), hidden, unknown, inferred)
+        if getattr(node, "_debug_snapshot", None) != snapshot:
+            node._debug_snapshot = snapshot
+            diagnostics.trace("大华设备树状态", session=sess.user_id, recorder="在线",
+                              total=len(sess.channels), hidden=hidden, numbering="界面从1开始",
+                              unknown=unknown, inferred_online=inferred)
+        if node.data(0, Qt.ItemDataRole.UserRole)[0] == "device":
+            node.setToolTip(1, f"调试会话 {sess.user_id} · 状态未知 {len(unknown)} 路")
 
     def _expire_streams(self):
         for key, expiry in list(self._recent_streams.items()):
@@ -990,6 +1047,8 @@ class MainWindow(QMainWindow):
         # Coalesce login bursts without delaying stream teardown or preview changes.
         self._dirty_devices.add(device_id)
         self._schedule_tree_refresh()
+        if self.video_grid.total_pages() == 1:
+            self._update_paging()
         if self.device_manager.get_session(device_id).status != "online":
             self.video_grid.stop_device_streams(device_id)
         if self._auto_preview:
@@ -1144,6 +1203,15 @@ class MainWindow(QMainWindow):
             if self.logs is not None:
                 self.logs.set_retention(self.config.log_retention_days)
                 diagnostics.configure(self.logs, self.config.debug_mode)
+                if "debug_mode" in changes:
+                    for dev in self.config.devices:
+                        node = self._device_nodes.get(dev.id)
+                        if dev.vendor == "dahua" and node is not None:
+                            node._debug_snapshot = None
+                            if diagnostics.enabled():
+                                self._trace_dahua_tree(dev, self.device_manager.get_session(dev.id), node)
+                            elif node.toolTip(1).startswith("调试会话"):
+                                node.setToolTip(1, "")
             self._admin_authenticated = updated.wall_access_enabled
             self.switch_login_btn.setVisible(updated.wall_access_enabled)
             self._append_log("INFO", "软件设置已更新")
@@ -1310,6 +1378,35 @@ class MainWindow(QMainWindow):
                 break
             current = current.parent()
         return group
+
+    def _move_devices_to_group(self, ids, group):
+        selected = set(ids)
+        groups = self.config.group_names()
+        if group not in groups or not any(
+                d.id in selected and (d.group.strip() or self.config.default_group) != group
+                for d in self.config.devices):
+            return
+        if not self._require_manage_password():
+            return
+        devices = [replace(d, group=group) if d.id in selected else d for d in self.config.devices]
+        if not self._save_group_config(replace(self.config, devices=devices, groups=groups)):
+            return
+        self.config.groups = groups
+        for device in self.config.devices:
+            if device.id in selected:
+                device.group = group
+        self._rebuild_device_tree()
+        tree = self.device_tree
+        with QSignalBlocker(tree):
+            tree.clearSelection()
+            for key in ids:
+                node = self._device_nodes.get(key)
+                if node is not None:
+                    node.setSelected(True)
+        first = self._device_nodes.get(ids[0])
+        if first is not None:
+            first.parent().setExpanded(True)
+            tree.scrollToItem(first)
 
     def _on_export_devices(self) -> None:
         if not self._require_manage_password():
@@ -1545,7 +1642,7 @@ class MainWindow(QMainWindow):
             if device:
                 self._activate_device(device)
 
-    def _activate_device(self, device: DeviceConfig, *, location=None) -> None:
+    def _activate_device(self, device: DeviceConfig, *, location=None, last_page=False) -> None:
         if not device.enabled:
             self._append_log("WARN", f"设备「{device.name}」已禁用。")
             return
@@ -1563,7 +1660,7 @@ class MainWindow(QMainWindow):
             self._append_log("INFO", f"正在切换录像机：{device.name}")
         self._pending_location = location
         self.device_manager.connect_device(device)
-        self._refresh_preview(reset_page=changed and location is None)
+        self._refresh_preview(reset_page=changed and location is None, last_page=last_page)
         if device.id not in self._device_nodes:
             self._rebuild_device_tree()
         else:
@@ -1613,7 +1710,7 @@ class MainWindow(QMainWindow):
             for ch in dev.ordered_channels(sess.channels) if ch.channel_no not in dev.hidden_channels
         ]
 
-    def _refresh_preview(self, *, reset_page: bool = False) -> None:
+    def _refresh_preview(self, *, reset_page: bool = False, last_page=False) -> None:
         playlist = self._build_playlist()
         if self._pending_location and not self.views.current:
             ref, zoom = self._pending_location
@@ -1627,7 +1724,7 @@ class MainWindow(QMainWindow):
                     return
                 self.statusBar().showMessage(f"录像机中未找到通道 · {ref.label}", 4000)
             self._pending_location = None
-        self.video_grid.set_playlist_and_play(playlist, reset_page=reset_page)
+        self.video_grid.set_playlist_and_play(playlist, reset_page=reset_page, last_page=last_page)
 
     def _on_preview_all(self) -> None:
         if self.views.current:

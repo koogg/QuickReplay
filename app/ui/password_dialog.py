@@ -469,6 +469,7 @@ class SecurityDialog(QDialog):
         startup_form.addRow("界面主题", self.theme_choice)
         self.debug_mode = QCheckBox("启用调试模式（保存后生效，保留 7 天，最多 500 MiB）")
         self.debug_mode.setChecked(config.debug_mode)
+        self.debug_mode.setToolTip("记录大华通道查询、补查、缓存过期和列表显示结果。保存后可在「系统维护」导出调试日志。")
         startup_form.addRow("日志与诊断", self.debug_mode)
         self.remember_grid = QCheckBox("记住上次普通预览分屏（取消后使用固定默认分屏）")
         self.remember_grid.setChecked(config.remember_grid)

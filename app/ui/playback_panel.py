@@ -314,6 +314,7 @@ class PlaybackPanel(QWidget):
         self._poll_pending = False
         self._seek_pending: threading.Event | None = None
         self._control_pending = None
+        self._sound_devices: set[str] = set()
         self._wanted_audio = None
         self._listening = None  # Only the serialized playback executor changes this.
         self._audio_revision = 0
@@ -654,12 +655,14 @@ class PlaybackPanel(QWidget):
 
     def _audio_channels(self):
         tiles = [self._zoom_aux or self._primary_tile] if self._single_view else [self._primary_tile, *self._secondary_tiles]
-        return {tile.handle: tile.caption.text() or f"通道 {tile.channel[1]}" for tile in tiles
+        return {tile.handle: self._streams[tile].camera[0] for tile in tiles
                 if tile.handle >= 0 and tile.channel and tile in self._streams}
 
     def _toggle_sound(self):
-        self._wanted_audio = None if self._wanted_audio is not None else next(iter(self._audio_channels()), None)
-        self._sync_audio()
+        device = next(iter(self._audio_channels().values()), None)
+        if device is not None:
+            self._sound_devices.symmetric_difference_update({device})
+            self._sync_audio()
 
     def _sound_hint(self, message):
         button = self.sound_btn
@@ -697,17 +700,17 @@ class PlaybackPanel(QWidget):
         self._cancel_audio_check()
         if (not probe.received and handle == self._wanted_audio == self._listening
                 and handle in self._audio_channels() and self._active and not self._closing):
-            self._sound_hint("当前录像暂未检测到音频数据，请检查录像音频配置。视频回放不受影响。")
+            self.sound_btn.setToolTip("当前录像暂未检测到音频，切换到有声通道后自动监听。")
 
     def _sync_audio(self):
         channels = self._audio_channels()
-        if self._wanted_audio not in channels:
-            self._wanted_audio = None
+        handle, device = next(iter(channels.items()), (None, None))
+        self._wanted_audio = handle if device in self._sound_devices else None
         active = self._wanted_audio is not None
         self.sound_btn.setEnabled(bool(channels))
         self.sound_btn.setText("关闭声音" if active else "开启声音")
         self.sound_btn.setIcon(icon("sound" if active else "audio-muted", accent=active))
-        self.sound_btn.setToolTip(channels.get(self._wanted_audio, "监听首个播放画面，双击放大其他画面后可开启该路声音"))
+        self.sound_btn.setToolTip("本次登录按设备记住回放声音，监听首个播放画面或当前放大画面。")
         blocked = (self._closing or self._is_paused or self._speed != 1 or self._seek_pending is not None
                    or self._control_pending is not None)
         target = None if blocked else self._wanted_audio

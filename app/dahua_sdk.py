@@ -338,16 +338,22 @@ class DahuaSDK:
                 if item.state >= 2 or item.channel not in states:
                     states[item.channel] = item.state
         if enabled():
+            rows = [(row.channel, row.state) for row in items[:max(0, min(count, result.count))]]
+            valid = [n for n, state in rows if 0 <= n < count and 0 <= state <= 5]
             trace("大华通道查询", native=handle, requested=mode, count=result.count, capacity=count,
                   ms=int((monotonic()-began)*1000), sizes=(query.size, result.size, c.sizeof(_CameraState)),
-                  raw=[(row.channel, row.state) for row in items[:max(0, min(count, result.count))]])
+                  invalid=len(rows)-len(valid), duplicates=len(valid)-len(states),
+                  invalid_count=not 0 <= result.count <= count, raw=rows)
         return states, f"返回 {result.count} 项", None
 
     def _channel_states(self, handle: int, count: int) -> dict[int, int]:
         if not count:
+            trace("大华跳过通道查询", native=handle, reason="登录返回零通道")
             return {}
         failures, retry_at = self._state_backoff.get(handle, (0, 0))
-        if retry_at and monotonic() < retry_at:
+        if retry_at and (remaining := retry_at - monotonic()) > 0:
+            trace("大华跳过通道查询", native=handle, reason="退避中", failures=failures,
+                  remaining_seconds=round(remaining, 1))
             return {}
         states, reason, error = self._read_states(handle, count)
         fallback_error = None
@@ -371,6 +377,14 @@ class DahuaSDK:
         else:
             self._state_backoff.pop(handle, None)
         unresolved = [n + 1 for n in missing if states.get(n, 0) < 2]
+        if enabled():
+            # Raw SDK rows are zero-based. These lists use the operator's channel numbers.
+            trace("大华通道补查汇总", native=handle, numbering="界面从1开始", total=count,
+                  retried=len(missing), resolved=len(missing)-len(unresolved),
+                  missing=[n for n in unresolved if n-1 not in states],
+                  unknown=[n for n in unresolved if states.get(n-1) == 0],
+                  connecting=[n for n in unresolved if states.get(n-1) == 1],
+                  excluded=[n+1 for n, state in states.items() if state == 4])
         if not unresolved:
             self._state_errors.pop(handle, None)
             return states
@@ -418,6 +432,7 @@ class DahuaSDK:
         clock = _TimeEx()
         if not self._dll.CLIENT_QueryDeviceTimeEx(handle, c.byref(clock), 2000):
             error = self._error("录像机连接检查失败")
+            trace("大华设备时间检查失败", native=handle, code=error.error_code)
             if error.error_code in (2, 4, 29, 102, 107, 108):
                 raise error
         states = self._channel_states(handle, login.ip_chan_num)
@@ -437,16 +452,18 @@ class DahuaSDK:
             else:
                 confirmed.pop(number, None)
         # Missing rows may keep a recent observation, never renew its age.
+        expired = []
         for number, channel in known.items():
             if number not in states and channel.status_known and now - confirmed.setdefault(number, now) >= self.STATE_TTL:
                 states[number] = 0
                 confirmed.pop(number)
+                expired.append(number + 1)
         names = {}
         if missing_names and (now >= login.name_refresh_due or missing_names.difference(known)):
             names = self._channel_names(handle)
             login.names_pending = False
             login.name_refresh_due = now + 60
-        return [
+        refreshed = [
             ChannelInfo(
                 n, names.get(n, f"通道{n + 1}") if n in missing_names else known[n].name,
                 states[n] not in (3, 5) if n in states else known[n].online, display_index=n + 1,
@@ -454,6 +471,13 @@ class DahuaSDK:
             )
             for n in channels
         ]
+        if enabled():
+            trace("大华通道刷新结果", native=handle, numbering="界面从1开始", ttl_seconds=self.STATE_TTL,
+                  cached=[ch.display_index for ch in refreshed if ch.status_known and ch.channel_no not in states],
+                  expired=expired, online=sum(ch.status_known and ch.online for ch in refreshed),
+                  offline=sum(ch.status_known and not ch.online for ch in refreshed),
+                  unconfirmed=[ch.display_index for ch in refreshed if not ch.status_known])
+        return refreshed
 
     def _on_preview_data(self, handle: int, data_type: int, _data, size: int, _param, _user) -> None:
         if data_type == 0 and size:

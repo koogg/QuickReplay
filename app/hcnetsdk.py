@@ -801,6 +801,7 @@ class HikSDK:
         self._preview_callback = callback_type(self._on_preview_data)
         self._playback_lock = threading.Lock()
         self._playback_sessions: dict[int, tuple[int, bool]] = {}
+        self._overlay_retries: dict[int, int] = {}
         self._exception_callback = _EXCEPTION_CALLBACK(self._on_exception)
 
     @property
@@ -1125,6 +1126,7 @@ class HikSDK:
             for handle, (owner, _) in tuple(self._playback_sessions.items()):
                 if owner == user_id:
                     self._playback_sessions.pop(handle)
+                    self._overlay_retries.pop(handle, None)
         for stream, state in owned:
             self._monitor.release(stream, state)
 
@@ -1635,6 +1637,9 @@ class HikSDK:
         if dll.NET_DVR_RenderPrivateData(handle, 0x02, int(visible)):
             return True
         port = int(dll.NET_DVR_GetRealPlayerIndex(handle))
+        return self._render_motion_port(port, visible)
+
+    def _render_motion_port(self, port, visible):
         if port < 0:
             return None
         player = ctypes.WinDLL(str(self.sdk_lib_dir / "PlayCtrl.dll"))
@@ -1899,7 +1904,21 @@ class HikSDK:
             err = int(dll.NET_DVR_GetLastError())
             self.stop_playback(play_handle)
             raise HikSDKError("启动录像回放失败", err)
+        self._hide_playback_motion(play_handle, 4)
         return play_handle
+
+    def _hide_playback_motion(self, handle, attempts):
+        # The decoder port may only become available after the first frames.
+        try:
+            port = int(self._dll.NET_DVR_GetPlayBackPlayerIndex(handle))
+            if self._render_motion_port(port, False):
+                return
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+        if attempts > 1:
+            with self._playback_lock:
+                if handle in self._playback_sessions:
+                    self._overlay_retries[handle] = attempts - 1
 
     def playback_control(self, play_handle: int, cmd: int) -> None:
         dll = self._require_dll()
@@ -1944,6 +1963,9 @@ class HikSDK:
             session = self._playback_sessions.get(play_handle)
             if session is not None and session[1]:
                 return 200
+            attempts = self._overlay_retries.pop(play_handle, 0)
+        if attempts:
+            self._hide_playback_motion(play_handle, attempts)
         return int(self._dll.NET_DVR_GetPlayBackPos(int(play_handle)))
 
     def _on_exception(self, kind: int, user_id: int, handle: int, _data) -> None:
@@ -1973,6 +1995,7 @@ class HikSDK:
             return
         with self._playback_lock:
             session = self._playback_sessions.pop(play_handle, None)
+            self._overlay_retries.pop(play_handle, None)
         try:
             if not self._dll.NET_DVR_StopPlayBack(int(play_handle)):
                 raise HikSDKError("停止回放失败", int(self._dll.NET_DVR_GetLastError()))

@@ -592,6 +592,21 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertTrue(win.close())
                 self.assertEqual(cfg.close_action, "exit")
 
+    def test_hik_playback_overlay_waits_for_decoder(self):
+        from app.hcnetsdk import HikSDK
+        sdk = HikSDK()
+        sdk._dll = Mock()
+        sdk._dll.NET_DVR_GetPlayBackPlayerIndex.side_effect = [-1, 9]
+        sdk._dll.NET_DVR_GetPlayBackPos.return_value = 20
+        sdk._playback_sessions[42] = (1, False)
+        with patch.object(sdk, "_render_motion_port", side_effect=[None, True]) as render:
+            sdk._hide_playback_motion(42, 4)
+            sdk.playback_progress(42)
+            sdk.playback_progress(42)
+            render.assert_called_with(9, False)
+            self.assertEqual(render.call_count, 2)
+            sdk._dll.NET_DVR_GetRealPlayerIndex.assert_not_called()
+
     def test_substream_zoom_switches_only_selected_slot(self):
         sdk = SimulatedSDK()
         grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()))
@@ -603,10 +618,14 @@ class TestSurveillanceClient(unittest.TestCase):
             return [s.assignment.stream_type if s.assignment else None for s in grid.slots[:2]]
         self._wait_until(lambda: modes() == [1, 1])
         other = grid.slots[1].assignment.real_handle
+        grid.toggle_sound(0)
+        self._wait_until(lambda: sdk.sounding == {grid.slots[0].assignment.real_handle})
         QTest.mouseDClick(grid.slots[0].surface, Qt.MouseButton.LeftButton)
         self._wait_until(lambda: modes() == [0, 1])
+        self._wait_until(lambda: sdk.sounding == {grid.slots[0].assignment.real_handle})
         QTest.mouseDClick(grid.slots[0].surface, Qt.MouseButton.LeftButton)
         self._wait_until(lambda: modes() == [1, 1])
+        self._wait_until(lambda: sdk.sounding == {grid.slots[0].assignment.real_handle})
         self.assertEqual(grid.slots[1].assignment.real_handle, other)
         grid.toggle_zoom(1)
         self._wait_until(lambda: modes() == [1, 0])
@@ -950,8 +969,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 grid.next_page()
                 self._wait_until(lambda: not sdk.sounding)
                 self._wait_until(lambda: grid.slots[0].assignment is not None)
-                grid.toggle_sound(0)
-                self._wait_until(lambda: bool(sdk.sounding))
+                self._wait_until(lambda: sdk.sounding == {grid.slots[0].assignment.real_handle})
                 win._switch_tab(1)
                 self._wait_until(lambda: not sdk.sounding)
             finally:
@@ -1087,6 +1105,77 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual(dialog.output_path, dest)
             self.assertEqual(dest.read_bytes(), b"example video")
             self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def test_channel_drag_preserves_preview_and_favorites(self):
+        from app.ui.live_views import ChannelTree, ROLE, QTreeWidgetItem
+        tree = ChannelTree()
+        self.addCleanup(tree.deleteLater)
+        def row(parent, meta):
+            node = QTreeWidgetItem(parent)
+            node.setData(0, ROLE, meta)
+            return node
+        group = row(tree, ("group", "A"))
+        camera = row(group, ("channel", "cam", 1, "IPC"))
+        recorder = row(group, ("device", "nvr"))
+        channel = row(recorder, ("channel", "nvr", 2, "CH2"))
+        saved = row(tree, ("saved", "nvr", 2, "CH2", "fav", 0))
+        tree.expandAll()
+        for item, ids, ordering in ((camera, ("cam",), ()), (channel, (), ()), (saved, (), ("fav", 0))):
+            tree.setCurrentItem(item)
+            seen = []
+            with patch("app.ui.live_views.QDrag") as drag:
+                drag.return_value.exec.side_effect = lambda action: seen.append(
+                    (tree.drag_devices, tree.drag_group, tree.drag_ref is not None))
+                tree.startDrag(Qt.DropAction.CopyAction)
+            self.assertEqual(seen, [(ids, ordering, True)])
+            self.assertIsNone(tree.drag_ref)
+
+    def test_ctrl_drag_devices_to_group(self):
+        devices = [DeviceConfig(host=f"cam{i}.local", group=g) for i, g in enumerate(("A", "B", "B"))]
+        cfg = AppConfig(devices=devices, groups=["A", "B", "C"], auto_connect_on_start=False)
+        store = Mock(spec=ConfigStore)
+        win = MainWindow(SimulatedSDK(), store, cfg)
+        self.addCleanup(win.close)
+        win.show()
+        tree = win.device_tree
+        tree.expandAll()
+        self.qapp.processEvents()
+        a, b, c = [win._device_nodes[d.id] for d in devices]
+        def click(node, modifier=Qt.KeyboardModifier.NoModifier):
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, modifier,
+                             tree.visualItemRect(node).center())
+        click(a)
+        click(b, Qt.KeyboardModifier.ControlModifier)
+        click(c, Qt.KeyboardModifier.ControlModifier)
+        click(c, Qt.KeyboardModifier.ControlModifier)
+        ids = tuple(d.id for d in devices[:2])
+        self.assertCountEqual(tree.selected_devices(), ids)
+        target = next(tree.topLevelItem(i) for i in range(tree.topLevelItemCount())
+                      if tree.topLevelItem(i).text(0) == "C")
+        event = Mock()
+        event.source.return_value = tree
+        event.position.return_value.toPoint.return_value = tree.visualItemRect(target).center()
+        QTest.mousePress(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         tree.visualItemRect(a).center())
+        self.assertCountEqual(tree.selected_devices(), ids)
+        with patch("app.ui.live_views.QDrag") as drag:
+            drag.return_value.exec.side_effect = lambda action: tree.dropEvent(event)
+            tree.startDrag(Qt.DropAction.CopyAction)
+        QTest.mouseRelease(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                           tree.visualItemRect(target).center())
+        self.qapp.processEvents()
+        event.acceptProposedAction.assert_called_once()
+        store.save.assert_called_once()
+        self.assertEqual([d.group for d in cfg.devices], ["C", "C", "B"])
+        self.assertCountEqual(tree.selected_devices(), ids)
+        win._move_devices_to_group(ids, "C")
+        with patch.object(win, "_require_manage_password", return_value=False):
+            win._move_devices_to_group(ids, "A")
+        store.save.assert_called_once()
+        store.save.side_effect = OSError("disk")
+        with patch("app.ui.main_window.QMessageBox.warning"):
+            win._move_devices_to_group(ids, "A")
+        self.assertEqual([d.group for d in cfg.devices], ["C", "C", "B"])
 
     def test_group_reorder_and_rename_persist_device_membership(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3409,13 +3498,18 @@ class TestSurveillanceClient(unittest.TestCase):
                     self.assertEqual(turn_on.call_args.args, (handle, True))
                     self.assertTrue(win.video_grid.mute_preview())
                     self._wait_until(lambda: turn_on.call_count == 3)
-                with patch.object(sdk, "set_preview_sound", side_effect=HikSDKError("未就绪", 502)) as turn_on:
+                with patch.object(sdk, "set_preview_sound", side_effect=[HikSDKError("未就绪", 502), None, None]) as turn_on:
                     win.preview_sound_btn.click()
                     self._wait_until(lambda: turn_on.call_count == 1)
                     win.video_grid.next_page()
+                    self._wait_until(lambda: win.video_grid._sound_slot == 0)
+                    replacement = win.video_grid.selected_assignment().real_handle
+                    self.assertNotEqual(replacement, handle)
                     QTest.qWait(450)
-                    self.assertEqual(turn_on.call_count, 1)
+                    self.assertEqual([c.args for c in turn_on.call_args_list], [(handle, True), (replacement, True)])
                     self.assertFalse(win.video_grid.sound_is_pending())
+                    win.video_grid.mute_preview()
+                    self._wait_until(lambda: turn_on.call_count == 3)
             finally:
                 win.close()
 
@@ -3619,7 +3713,16 @@ class TestSurveillanceClient(unittest.TestCase):
 
                 self.assertEqual(status(), "在线")
                 device.device_kind = "recorder"
-                self.assertEqual(status(), "状态未知")
+                with patch("app.diagnostics._sink", Mock()) as sink:
+                    self.assertEqual(status(), "状态未知")
+                    node = win._device_nodes[device.id]
+                    self.assertIn("调试会话 7", node.toolTip(1))
+                    win._trace_dahua_tree(device, session, node)
+                    entries = [call.args[1] for call in sink.write.call_args_list
+                               if call.args[1].startswith("大华设备树状态")]
+                    self.assertEqual(len(entries), 1)
+                    self.assertIn("unknown=[1]", entries[0])
+                    self.assertNotIn(device.host, entries[0])
                 grid = win.video_grid
                 req = _PreviewStart((device.id, "NVR", 7, 0, "IPC"), 1, 0, 0, observed=True)
                 grid._preview_requests[0] = req
@@ -3676,8 +3779,9 @@ class TestSurveillanceClient(unittest.TestCase):
         sdk.preview_audio_config.assert_not_called()
         handle = grid.slots[0].assignment.real_handle
         grid.toggle_sound(0)
-        self._wait_until(lambda: bool(errors))
-        self.assertIn("仅视频", errors[0])
+        self._wait_until(lambda: not grid.sound_is_pending())
+        self.assertFalse(errors)
+        self.assertTrue(grid.selected_sound_state()[1])
         self.assertIn(handle, sdk.live)
         self.assertFalse(sdk.sounding)
 
@@ -5878,6 +5982,48 @@ class TestSurveillanceClient(unittest.TestCase):
         self._wait_until(lambda: all(slot.assignment for slot in grid.slots) and (first.id, 33) in win._channel_items)
         return win, grid, first, second
 
+    def test_navigation_single_page_recorders_skip_unavailable_devices(self):
+        win, grid, first, second = self._navigation_window()
+        win.device_manager.get_session(first.id).channels = win.device_manager.get_session(first.id).channels[:2]
+        win._refresh_preview(reset_page=True)
+        self.assertFalse(win.next_page_btn.isEnabled())
+        win.device_manager.connect_device(second)
+        self._wait_until(lambda: win.next_page_btn.isEnabled())
+        other = win.device_manager.get_session(second.id)
+        other.channels = other.channels[:2]
+        second.hidden_channels = tuple(ch.channel_no for ch in other.channels)
+        self.assertIsNone(win._neighbor_device(1))
+        second.hidden_channels = ()
+        win.next_page_btn.click()
+        self.assertEqual(win._active_device_id, second.id)
+        self.assertEqual(grid.total_pages(), 1)
+        win.next_page_btn.click()
+        self.assertEqual(win._active_device_id, first.id)
+        win.device_manager.disconnect_device(second.id)
+        self._wait_until(lambda: not win.next_page_btn.isEnabled())
+
+    def test_navigation_between_connected_recorders(self):
+        win, grid, first, second = self._navigation_window()
+        win.device_manager.connect_device(second)
+        self._wait_until(lambda: win.device_manager.get_session(second.id).status == "online")
+        win.preview_sound_btn.click()
+        self._wait_until(lambda: grid._sound_slot == 0)
+        last = grid.total_pages() - 1
+        for page in range(1, last + 1):
+            win.next_page_btn.click()
+            self.assertEqual(grid.current_page, page)
+            self.assertEqual(win._active_device_id, first.id)
+        win.next_page_btn.click()
+        self.assertEqual(win._active_device_id, second.id)
+        self.assertEqual(grid.current_page, 0)
+        self._wait_until(lambda: grid.selected_assignment() and not win.sdk.sounding)
+        self.assertFalse(grid.selected_sound_state()[1])
+        win.prev_page_btn.click()
+        self.assertEqual(win._active_device_id, first.id)
+        self.assertEqual(grid.current_page, last)
+        self._wait_until(lambda: grid._sound_slot == 0)
+        self.assertEqual(win.sdk.logins, ["a", "b"])
+
     def test_navigation_same_page_keeps_sound_and_handles(self):
         win, grid, first, _ = self._navigation_window(highlight_seconds=1)
         sdk = win.sdk
@@ -5894,7 +6040,8 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual(grid.selected_slot, 2)
         self.assertTrue(grid.slots[2].located)
         self.assertFalse(grid.is_zoomed)
-        self.assertEqual(grid._sound_slot, 0)
+        self._wait_until(lambda: grid._sound_slot == 2)
+        self.assertEqual(sdk.sounding, {grid.slots[2].assignment.real_handle})
         self.assertEqual(before, sdk.live)
         self.assertEqual(sdk.logins, ["a"])
         self._wait_until(lambda: not grid.slots[2].located)

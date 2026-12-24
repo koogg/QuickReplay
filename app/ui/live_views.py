@@ -18,43 +18,86 @@ ROLE = Qt.ItemDataRole.UserRole
 
 class ChannelTree(QTreeWidget):
     reordered = Signal(str, int, int)
+    devices_dropped = Signal(tuple, str)
 
     def __init__(self):
         super().__init__()
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.setDropIndicatorShown(True)
         self.drag_ref = None
+        self.drag_group = ()
+        self.drag_devices = ()
+
+    @staticmethod
+    def device_id(item):
+        # A compact camera is a channel directly under the group.
+        parent = item.parent() if item else None
+        group = parent.data(0, ROLE) if parent else None
+        meta = item.data(0, ROLE) if item else None
+        if group and group[0] == "group" and meta and meta[0] in ("device", "channel"):
+            return meta[1]
+
+    def selected_devices(self):
+        return tuple(key for row in self.selectedItems() if (key := self.device_id(row)))
 
     def startDrag(self, actions):
         item = self.currentItem()
         meta = item.data(0, ROLE) if item else None
-        if not meta or meta[0] not in ("channel", "saved"):
+        if not meta:
             return
-        self.drag_ref = WallChannel(*meta[1:4])
-        self.drag_group = meta[4:] if meta[0] == "saved" else ()
+        if self.device_id(item) and item.isSelected():
+            self.drag_devices = self.selected_devices()
+        if meta[0] in ("channel", "saved") and len(self.drag_devices) <= 1:
+            self.drag_ref = WallChannel(*meta[1:4])
+            self.drag_group = meta[4:] if meta[0] == "saved" else ()
+        if not self.drag_devices and not self.drag_ref:
+            return
         drag = QDrag(self)
         data = QMimeData()
-        data.setData("application/x-quickreplay-channel", b"1")
+        if self.drag_devices:
+            data.setData("application/x-quickreplay-devices", b"1")
+        if self.drag_ref:
+            data.setData("application/x-quickreplay-channel", b"1")
         drag.setMimeData(data)
-        drag.exec(Qt.DropAction.CopyAction)
-        self.drag_ref = None
-        drag.deleteLater()
+        try:
+            drag.exec(Qt.DropAction.CopyAction)
+        finally:
+            self.drag_ref = None
+            self.drag_group = self.drag_devices = ()
+            drag.deleteLater()
 
     def dragEnterEvent(self, event):
-        if event.source() is self and self.drag_group:
+        if event.source() is self and (self.drag_devices or self.drag_group):
             event.acceptProposedAction()
 
-    def dragMoveEvent(self, event):
-        if event.source() is self and self.drag_group:
-            event.acceptProposedAction()
-
-    def dropEvent(self, event):
+    def _drop_target(self, event):
+        if event.source() is not self:
+            return None
         target = self.itemAt(event.position().toPoint())
         meta = target.data(0, ROLE) if target else None
-        if event.source() is self and self.drag_group and meta and meta[0] == "saved" and meta[4] == self.drag_group[0]:
-            self.reordered.emit(meta[4], self.drag_group[1], meta[5])
+        if meta and self.drag_devices and meta[0] == "group":
+            return meta
+        if meta and self.drag_group and meta[0] == "saved" and meta[4] == self.drag_group[0]:
+            return meta
+
+    def dragMoveEvent(self, event):
+        if self._drop_target(event):
             event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        meta = self._drop_target(event)
+        if not meta:
+            event.ignore()
+            return
+        if meta[0] == "group":
+            self.devices_dropped.emit(self.drag_devices, meta[1])
+        else:
+            self.reordered.emit(meta[4], self.drag_group[1], meta[5])
+        event.acceptProposedAction()
 
 
 class LiveViews:
@@ -160,7 +203,7 @@ class LiveViews:
         self.current = item
         self.dirty = False
         win._switch_tab(0)
-        self.grid.mute_preview()
+        self.grid.mute_preview(remember=True)
         self.grid.set_grid_size(item.layout or (item.page_size if item in self.cfg.views else item.grid_size or self.cfg.default_grid))
         win._update_grid_choice()
         win._restore_stream_mode()

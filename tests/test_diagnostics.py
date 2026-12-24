@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import os
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from app import diagnostics
@@ -14,6 +14,39 @@ from app.runtime_logs import RuntimeLogs
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_dahua_status_diagnostics(self):
+        from app.dahua_sdk import DahuaSDK
+        from app.hcnetsdk import ChannelInfo, LoginResult
+
+        sdk = DahuaSDK()
+        sdk._dll = Mock()
+        sdk._channel_names = Mock(return_value={})
+        def query(handle, kind, request, output, unused, timeout):
+            result = output._obj
+            rows = [(0, 2), (1, 1), (2, 0), (3, 99), (0, 2)] if request._obj.all else []
+            result.count = len(rows)
+            for item, (number, state) in zip(result.items[:len(rows)], rows):
+                item.channel, item.state = number, state
+            return True
+
+        sdk._dll.CLIENT_QueryDevInfo.side_effect = query
+        login = LoginResult(7, "private-serial", 0, 0, 5, 0, [
+            ChannelInfo(n, "private-label", True, display_index=n+1, status_known=True)
+            for n in range(5)])
+        sdk._confirmed_at[7] = {3: 10, 4: 90}
+        with patch.object(diagnostics, "_sink", Mock()) as sink, patch("app.dahua_sdk.monotonic", return_value=100):
+            sdk.refresh_channels(7, login)
+            sdk._dll.CLIENT_QueryDevInfo.side_effect = None
+            sdk._dll.CLIENT_QueryDevInfo.return_value = False
+            sdk._dll.CLIENT_GetLastError.return_value = 0x8000004F
+            for _ in range(3):
+                sdk._channel_states(7, 5)
+            logs = "\n".join(call.args[1] for call in sink.write.call_args_list)
+            for field in ("invalid=1", "duplicates=1", "missing=[4, 5]", "unknown=[3]",
+                          "connecting=[2]", "expired=[4]", "cached=[5]", "code=0x8000004F", "退避中"):
+                self.assertIn(field, logs)
+            self.assertNotIn("private", logs)
+
     def test_opt_in_archive_and_retention(self):
         with TemporaryDirectory() as temp, patch.object(diagnostics, "_sink", None), patch.object(diagnostics, "directory", None):
             logs = RuntimeLogs(Path(temp))
