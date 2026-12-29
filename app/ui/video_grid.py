@@ -34,6 +34,7 @@ from app.preview_budget import PreviewBudget
 from app.preview_stats import PageStats
 from app.preview_errors import BANDWIDTH, LINK_FAILED, NO_SUB
 from app.layouts import Layout, grid_cells
+from app.permissions import Level
 from app.ui.icons import icon
 from app.ui.video_surface import VideoSurface
 
@@ -112,7 +113,7 @@ class VideoSlotWidget(QFrame):
     playback_requested = Signal(int)
     ptz_requested = Signal(int)
 
-    def __init__(self, slot_index: int, parent=None, *, view_only: bool = False):
+    def __init__(self, slot_index: int, parent=None):
         super().__init__(parent)
         self.slot_index = slot_index
         self.assignment: SlotAssignment | None = None
@@ -121,9 +122,9 @@ class VideoSlotWidget(QFrame):
         self._compact = False
         self._idle_error = ""
         self._sound_active = False
-        self._view_only = view_only
+        self.allow_capture = True
         self._drag_origin = None
-        self.setAcceptDrops(not view_only)
+        self.setAcceptDrops(True)
         self.setMinimumSize(0, 0)
 
         self.setFrameShape(QFrame.Shape.Box)
@@ -199,9 +200,8 @@ class VideoSlotWidget(QFrame):
         self.surface.installEventFilter(self)
 
         self.title_label.installEventFilter(self)
-        if not view_only:
-            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            self.customContextMenuRequested.connect(self._show_context_menu)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
 
     def _apply_border(self) -> None:
         border = "3px solid #ffcd38" if self.located else "2px solid #388bfd" if self._is_selected else None
@@ -232,11 +232,11 @@ class VideoSlotWidget(QFrame):
     def set_compact(self, compact: bool) -> None:
         self._compact = compact
         self.header.setFixedHeight(21 if compact else 26)
-        show_actions = self.assignment is not None and not compact and not self._view_only
+        show_actions = self.assignment is not None and not compact
         for button in (self.stream_btn, self.cap_btn, self.close_btn):
-            button.setVisible(show_actions)
+            button.setVisible(show_actions and (button is not self.cap_btn or self.allow_capture))
         if self.assignment is None:
-            hint = "" if compact or self._view_only else "双击添加通道，或从左侧拖入"
+            hint = "" if compact else "双击添加通道，或从左侧拖入"
             self.placeholder.setText(self._idle_error or hint)
 
     def set_idle(self, error_hint: str = "") -> None:
@@ -253,19 +253,19 @@ class VideoSlotWidget(QFrame):
             self.placeholder.setProperty("error", bool(error_hint))
             self.placeholder.style().unpolish(self.placeholder)
             self.placeholder.style().polish(self.placeholder)
-        hint = "" if self._compact or self._view_only else "双击添加通道，或从左侧拖入"
+        hint = "" if self._compact else "双击添加通道，或从左侧拖入"
         self.placeholder.setText(error_hint or hint)
         self.stage_stack.setCurrentWidget(self.placeholder)
 
     def dragEnterEvent(self, event):
         source = event.source()
-        if not self._view_only and source and source.window() is self.window() and (
+        if source and source.window() is self.window() and (
                 isinstance(source, VideoSlotWidget) or getattr(source, "drag_ref", None)):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
         source = event.source()
-        if self._view_only or not source or source.window() is not self.window():
+        if not source or source.window() is not self.window():
             return
         if isinstance(source, VideoSlotWidget):
             self.parentWidget().view_action.emit(self.slot_index, "swap", source.slot_index)
@@ -281,7 +281,7 @@ class VideoSlotWidget(QFrame):
             self._drag_origin = event.globalPosition().toPoint()
         elif etype == QEvent.Type.MouseButtonRelease:
             self._drag_origin = None
-        elif (etype == QEvent.Type.MouseMove and not self._view_only and self.assignment and
+        elif (etype == QEvent.Type.MouseMove and self.assignment and
               self._drag_origin is not None and event.buttons() & Qt.MouseButton.LeftButton
               and (event.globalPosition().toPoint() - self._drag_origin).manhattanLength() >= QApplication.startDragDistance()):
             self._drag_origin = None
@@ -323,6 +323,9 @@ class VideoSlotWidget(QFrame):
             act_cap = menu.addAction(icon("camera"), "抓图保存")
             act_pb = menu.addAction(icon("play-circle"), "前往该通道录像回放")
             act_ptz = menu.addAction(icon("control"), "云台控制")
+            act_cap.setVisible(grid.level >= Level.EXPORT)
+            act_pb.setVisible(grid.level >= Level.PLAYBACK)
+            act_ptz.setVisible(grid.level >= Level.ADMIN)
             menu.addSeparator()
             act_close = menu.addAction(icon("close"), "关闭当前预览")
 
@@ -350,6 +353,7 @@ class VideoGridWidget(QWidget):
     view_action = Signal(int, str, object)
     favorite_menu = Signal(object, object)
     reception_changed = Signal()
+    stream_stopped = Signal(object, bool)
     page_state_changed = Signal(str)
     sound_state_changed = Signal()
     sound_error = Signal(str)
@@ -370,12 +374,13 @@ class VideoGridWidget(QWidget):
     # receive failures, missing substream, over-bandwidth or channel errors.
     STREAM_FALLBACK_CODES = frozenset({9, 10, 23, 28, 91, 404, 800})
 
-    def __init__(self, sdk: HikSDK, capture_dir: Path, parent=None, *, authorize_preview=None, grid_size: int | Layout = DEFAULT_GRID_SIZE):
+    def __init__(self, sdk: HikSDK, capture_dir: Path, parent=None, *, grid_size: int | Layout = DEFAULT_GRID_SIZE):
         super().__init__(parent)
         self.sdk = sdk
         self.capture_dir = capture_dir
-        self._authorize_preview = authorize_preview
-        self.stats = PageStats("大屏" if authorize_preview else "主窗口", self.log_emitted.emit)
+        self.level = Level.ADMIN
+        self.channel_guard = None
+        self.stats = PageStats("主窗口", self.log_emitted.emit)
         self._stats_timer = QTimer(self, interval=15050, singleShot=True)
         self._stats_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._stats_timer.timeout.connect(self._update_stats)
@@ -497,7 +502,8 @@ class VideoGridWidget(QWidget):
     def _ensure_slots(self, count: int) -> None:
         # Keep previously used HWNDs alive until queued SDK stops have completed.
         for idx in range(len(self.slots), count):
-            slot = VideoSlotWidget(idx, self, view_only=self._authorize_preview is not None)
+            slot = VideoSlotWidget(idx, self)
+            slot.allow_capture = self.level >= Level.EXPORT
             slot.selected.connect(self._select_from_video)
             slot.double_clicked.connect(self._double_click)
             slot.close_requested.connect(self._close_slot)
@@ -538,6 +544,12 @@ class VideoGridWidget(QWidget):
             self.stop_slot(idx, "回放暂停预览")
         # Rebuild the queue without starting streams while the grid is hidden.
         self.apply_current_page()
+
+    def set_access(self, level):
+        self.level = level
+        for slot in self.slots:
+            slot.allow_capture = level >= Level.EXPORT
+            slot.set_compact(slot._compact)
 
     def set_preview_active(self, active: bool) -> None:
         if self._preview_active != active:
@@ -611,18 +623,21 @@ class VideoGridWidget(QWidget):
         return {(r.item[0], r.item[2], r.item[3]) for r in self._preview_requests.values()
                 if r.ready and not r.cancelled.is_set()}
 
-    def _fit_slot(self, slot):
-        a = slot.assignment
-        ratio = None
-        if a and self._manager:
-            user, sizes = self._manager.ratios.get(a.device_id, (None, {}))
-            if user == a.user_id:
-                ratio = sizes.get((a.channel_no, a.stream_type))
-        slot.surface.fit_video(self._aspect, ratio)
+    def _fit_slot(self, slot, target=None):
+        if target is None:
+            request = self._preview_requests.get(slot.slot_index)
+            if request and not request.ready:
+                target = (request.item[0], request.item[2], request.item[3], request.stream_type)
+            elif (a := slot.assignment):
+                target = (a.device_id, a.user_id, a.channel_no, a.stream_type)
+        aspect = self._manager.video_aspect(*target) if target and self._manager else None
+        slot.surface.fit_video(self._aspect, aspect=aspect)
 
     def accept_stream_info(self, device, user, flags):
         for slot in self.slots:
-            if slot.assignment and slot.assignment.device_id == device:
+            request = self._preview_requests.get(slot.slot_index)
+            if ((slot.assignment and slot.assignment.device_id == device)
+                    or (request and request.item[0] == device)):
                 self._fit_slot(slot)
         if not self._detect or self._closing:
             return
@@ -780,8 +795,6 @@ class VideoGridWidget(QWidget):
 
     def _select_from_video(self, idx):
         self.select_slot(idx)
-        if self._authorize_preview is not None:
-            return
         a = self.slots[idx].assignment
         pos = self._current_page * self._grid_size + idx
         if a:
@@ -865,8 +878,6 @@ class VideoGridWidget(QWidget):
         self.toggle_sound(self._selected_slot)
 
     def toggle_sound(self, idx: int) -> None:
-        if self._authorize_preview is not None:
-            return
         slot = self.slots[idx]
         if slot.assignment is None:
             return
@@ -1083,7 +1094,7 @@ class VideoGridWidget(QWidget):
         self._sync_streams(i for i in changes if i < self._grid_size)
 
     def _double_click(self, idx):
-        if self._authorize_preview is None and not self.slots[idx].assignment and idx not in self._preview_requests:
+        if not self.slots[idx].assignment and idx not in self._preview_requests:
             self.view_action.emit(idx, "pick", None)
         else:
             self.toggle_zoom(idx)
@@ -1190,7 +1201,7 @@ class VideoGridWidget(QWidget):
     ) -> bool:
         if self._closing or not (0 <= slot_idx < self._grid_size):
             return False
-        if self._authorize_preview is not None and not self._authorize_preview(device_id, user_id, channel_no):
+        if self.channel_guard and not self.channel_guard(device_id, user_id, channel_no):
             return False
         if slot_idx >= len(self.slots):
             self._extend_grid(slot_idx)
@@ -1208,7 +1219,7 @@ class VideoGridWidget(QWidget):
             return True
         slot = self.slots[slot_idx]
         slot.title_label.setText(f"{channel_name} · 连接中")
-        slot.surface.fit_video(self._aspect)
+        self._fit_slot(slot, (device_id, user_id, channel_no, stype))
         slot.stage_stack.setCurrentWidget(slot.surface)
         request = _PreviewStart(item, stype, retry_attempt, slot.surface.decoder_hwnd())
         request.software_only = software_only
@@ -1237,6 +1248,8 @@ class VideoGridWidget(QWidget):
                 if request.cancelled.is_set():
                     return
             options = {"software_only": True} if request.software_only and hasattr(self.sdk, "configure_video") else {}
+            if self.channel_guard and not self.channel_guard(request.item[0], user_id, channel_no):
+                raise PermissionError("通道未授权或登录已失效")
             request.pull_started = monotonic()
             request.handle = self.sdk.start_realplay(user_id, channel_no, request.hwnd,
                                                      stream_type=request.stream_type, **options)
@@ -1276,7 +1289,7 @@ class VideoGridWidget(QWidget):
         if self._closing or self._preview_requests.get(slot_idx) is not request:
             return
         device_id, device_name, user_id, channel_no, channel_name = request.item
-        if self._authorize_preview is not None and not self._authorize_preview(device_id, user_id, channel_no):
+        if self.channel_guard and not self.channel_guard(device_id, user_id, channel_no):
             self.stop_slot(slot_idx)
             return
         slot = self.slots[slot_idx]
@@ -1699,8 +1712,12 @@ class VideoGridWidget(QWidget):
             self._clear_sound_slot()
         request = self._preview_requests.pop(slot_idx, None)
         if request is not None:
-            if request.ready and not self._closing:
-                self.reception_changed.emit()
+            if not self._closing:
+                intentional = reason in ("翻页或通道变更", "切换画面", "回放暂停预览", "手动关闭")
+                self.stream_stopped.emit((request.item[0], request.item[2], request.item[3]),
+                                         request.ready and intentional)
+                if request.ready:
+                    self.reception_changed.emit()
             request.stop_reason = "退出" if self._closing else reason
             request.cancelled.set()
             if request.opened or request.future is None or not request.future.running():
@@ -1908,7 +1925,7 @@ class VideoGridWidget(QWidget):
             item = items[dst]
             if item[2] < 0 or item[3] < 0 or (item[0], item[3]) in self._manual_stops:
                 continue
-            if self._authorize_preview and not self._authorize_preview(item[0], item[2], item[3]):
+            if self.channel_guard and not self.channel_guard(item[0], item[2], item[3]):
                 continue
             src = next((i for i in sources if eligible[i] and identity(eligible[i].item) == identity(item)
                         and eligible[i].stream_type == self._stream_for(dst, item)), None)
@@ -1944,8 +1961,7 @@ class VideoGridWidget(QWidget):
     def _show_waiting(self, slot, item):
         if item[3] < 0:
             slot.title_label.setText("预留空位")
-            if self._authorize_preview is None:
-                slot.placeholder.setText("双击添加通道")
+            slot.placeholder.setText("双击添加通道")
             return
         if item[2] < 0:
             slot.set_idle("离线")
@@ -1972,8 +1988,8 @@ class VideoGridWidget(QWidget):
             if item and (item[0], item[3]) in self._manual_stops:
                 self.stop_slot(idx)
                 continue
-            if (item and item[2] >= 0 and self._authorize_preview
-                    and not self._authorize_preview(item[0], item[2], item[3])):
+            if (item and item[2] >= 0 and self.channel_guard
+                    and not self.channel_guard(item[0], item[2], item[3])):
                 self.stop_slot(idx, "授权已变更")
                 continue
             a = slot.assignment
@@ -2022,7 +2038,7 @@ class VideoGridWidget(QWidget):
         active = self._starting_counts()
         budget = self._available_starts()
         priority = self._zoomed_slot if self.is_zoomed else self._selected_slot
-        if not self._locate_priority and self._authorize_preview is None and not self.is_zoomed:
+        if not self._locate_priority and not self.is_zoomed:
             # Keep the first visible channel first even while its old HWND drains.
             priority = self._pending[0][0] if self._pending else None
         def order(entry):
@@ -2072,7 +2088,7 @@ class VideoGridWidget(QWidget):
         )
 
     def capture_slot(self, slot_idx: int) -> Future | None:
-        if self._closing or self._authorize_preview is not None:
+        if self.level < Level.EXPORT or self._closing:
             return None
         a = self.slots[slot_idx].assignment
         if a is None or a.real_handle < 0:
@@ -2080,10 +2096,14 @@ class VideoGridWidget(QWidget):
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in f"{a.device_name}_{a.channel_name}")
         out_path = self.capture_dir / f"{safe_name}_{ts}.bmp"
+        if self.channel_guard and not self.channel_guard(a.device_id, a.user_id, a.channel_no):
+            return None
         return self._submit_slot(slot_idx, self._capture_preview, a.real_handle, out_path)
 
     def _capture_preview(self, handle: int, out_path: Path) -> Path | None:
         try:
+            if self.level < Level.EXPORT:
+                return None
             self.sdk.capture_realplay_bmp(handle, out_path)
             self.log_emitted.emit("INFO", f"抓图已保存：{out_path}")
             return out_path
@@ -2092,11 +2112,15 @@ class VideoGridWidget(QWidget):
             return None
 
     def _on_ptz_requested(self, slot_idx: int) -> None:
+        if self.level < Level.ADMIN:
+            return
         assignment = self.slots[slot_idx].assignment
         if assignment is not None:
             self.ptz_requested.emit(assignment.device_id, assignment.channel_no)
 
     def _on_playback_requested(self, slot_idx: int) -> None:
+        if self.level < Level.PLAYBACK:
+            return
         a = self.slots[slot_idx].assignment
         if a is not None:
             self.playback_jump_requested.emit(a.device_id, a.channel_no)

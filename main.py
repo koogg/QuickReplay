@@ -3,7 +3,6 @@ from __future__ import annotations
 import subprocess
 import sys
 import traceback
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -13,7 +12,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt, QLibraryInfo, QTranslat
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.app_info import load_app_info
-from app.config import AppConfig, ConfigStore, DEFAULT_LOG_RETENTION_DAYS, WallLayout
+from app.config import Viewer, client_config, AppConfig, ConfigStore, DEFAULT_LOG_RETENTION_DAYS
 from app.hcnetsdk import HikSDK
 from app.dahua_sdk import DahuaSDK
 from app.device_sdk import DeviceSDK
@@ -26,7 +25,6 @@ from app.ui.password_dialog import request_session
 from app.ui.single_instance import SingleInstance
 from app.stream_memory import StreamMemory
 from app.ui.theme import apply_theme
-from app.ui.wall_window import WallWindow
 
 
 def data_directory() -> Path:
@@ -66,30 +64,26 @@ def check_runtime(dahua: DahuaSDK, log: Callable[[str], None]) -> None:
         raise RuntimeError(f"FFmpeg 自检失败（退出码 {result.returncode}）：{ffmpeg}：{detail}")
 
 
-def load_session(store: ConfigStore) -> tuple[AppConfig | None, WallLayout | None, int]:
+def load_session(store: ConfigStore) -> tuple[AppConfig | None | Viewer | None, int]:
     try:
         config = store.load()
     except (OSError, ValueError) as exc:
         QMessageBox.critical(None, "配置加载失败", f"无法读取配置。\n{store.data_dir}\n{exc}")
         return None, None, 1
     apply_theme(config.theme)
-    if config.account_mode:
+    if config.manage_password:
         audit = RuntimeLogs(store.data_dir)
-        authenticated, wall = request_session(None, config, audit=audit.write)
+        authenticated, viewer = request_session(None, config, audit=audit.write)
         if authenticated and not store.session_current():
             QMessageBox.warning(None, "登录已失效", "登录期间配置发生变化，请重新启动。")
             return None, None, 1
     else:
-        authenticated, wall = request_session(None, config)
+        authenticated, viewer = request_session(None, config)
     if not authenticated:
         return None, None, 0
-    if wall is not None:
-        device_ids = {channel.device_id for channel in wall.channels}
-        config = replace(
-            config, devices=[device for device in config.devices if device.id in device_ids],
-            viewers=(), patrol_targets=(), open_password="", manage_password="", layouts=[], default_layout="", wall_layouts=[], views=[], favorites=[], startup_view="", last_view="",
-        )
-    return config, wall, 0
+    if isinstance(viewer, Viewer):
+        return client_config(config, viewer), viewer, 0
+    return config, viewer, 0
 
 
 def record_startup_failure(data_dir: Path) -> None:
@@ -155,7 +149,7 @@ def run_client(
 ) -> int:
     config = None
     if not self_test:
-        config, wall, exit_code = load_session(store)
+        config, viewer, exit_code = load_session(store)
         if config is None:
             return exit_code
 
@@ -187,12 +181,13 @@ def run_client(
             logs.set_retention(config.log_retention_days)
             diagnostics.configure(logs, config.debug_mode)
             devices.configure_video(config.preview_buffer, config.hardware_decode)
-            if wall is not None:
-                win = WallWindow(devices, config, wall, session_current=store.session_current)
+            if isinstance(viewer, Viewer):
+                win = MainWindow(devices, store, config, logs, viewer=viewer, minimize_to_tray=True,
+                                 admin_authenticated=viewer.level == 3)
             else:
                 win = MainWindow(
                     devices, store, config, logs,
-                    admin_authenticated=config.wall_access_enabled, minimize_to_tray=True,
+                    admin_authenticated=bool(config.manage_password), minimize_to_tray=True,
                 )
             if instance is not None:
                 instance.window = win
@@ -208,7 +203,7 @@ def run_client(
             del win
             if not switch_login:
                 return exit_code
-            config, wall, exit_code = load_session(store)
+            config, viewer, exit_code = load_session(store)
         return exit_code
     finally:
         try:

@@ -115,6 +115,8 @@ class ExportCenter(QDialog):
         self.resize(820, 390)
         self.manager = manager
         self.export_directory = Path.cwd
+        self.allowed = True
+        self.channel_guard = None
         self._queue = ExportQueue()
         self._tasks: dict[ExportDialog, QTreeWidgetItem] = {}
         self._minimized = None
@@ -135,7 +137,8 @@ class ExportCenter(QDialog):
         self.details = QPushButton("详情 / 重试")
         self.cancel = QPushButton("取消任务")
         self.folder = QPushButton("打开目录")
-        for button, action in ((QPushButton("重新封装分片…"), self._recover),
+        self.recover_button = QPushButton("重新封装分片…")
+        for button, action in ((self.recover_button, self._recover),
                                (self.details, self._details), (self.cancel, self._cancel),
                                (self.folder, self._folder), (QPushButton("清除已结束"), self._clear),
                                (QPushButton("关闭"), self.hide)):
@@ -147,7 +150,16 @@ class ExportCenter(QDialog):
         self.manager.device_updated.connect(self._device_changed)
         self._buttons()
 
+    def set_allowed(self, allowed):
+        self.allowed = allowed
+        if not allowed:
+            self.hide()
+            for job in self._tasks:
+                job.hide()
+
     def _recover(self):
+        if self.channel_guard or not self.allowed:
+            return
         selected = QFileDialog.getExistingDirectory(self, "选择保留的 .parts 目录", str(self.export_directory()))
         if not selected:
             return
@@ -174,6 +186,8 @@ class ExportCenter(QDialog):
         self.folder.setEnabled(job is not None)
 
     def _details(self):
+        if not self.allowed:
+            return
         if job := self._current():
             if job is self._minimized:
                 self._minimized = None
@@ -201,6 +215,8 @@ class ExportCenter(QDialog):
         self.hide()
 
     def show_tasks(self):
+        if not self.allowed:
+            return
         if self._closing:
             return
         self.showNormal()
@@ -211,16 +227,22 @@ class ExportCenter(QDialog):
             self._details()
 
     def _folder(self):
+        if not self.allowed:
+            return
         if job := self._current():
             directory = job.destination
             if directory.is_dir():
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
     def _cancel(self):
+        if not self.allowed:
+            return
         if job := self._current():
             job.cancel_task()
 
     def _clear(self):
+        if not self.allowed:
+            return
         for job, item in tuple(self._tasks.items()):
             if job.future is not None and not job._running and job.isHidden():
                 self._remove(job)
@@ -261,6 +283,15 @@ class ExportCenter(QDialog):
         return self._tasks[job]
 
     def submit(self, job, start, end, jobs, overwrite):
+        if not self.allowed:
+            return
+        if self.channel_guard:
+            for key in jobs:
+                source = job.sources[key][:3] if job.sources else (job.device_id, job.user_id, key)
+                if not self.channel_guard(*source):
+                    job._set_running(False)
+                    job._show_status("通道未授权，已停止导出")
+                    return
         item = self._register(job)
         title = job.channels[next(iter(jobs))]
         item.setText(0, title if len(jobs) == 1 else f"{title} 等 {len(jobs)} 路")
@@ -269,6 +300,7 @@ class ExportCenter(QDialog):
         item.setText(1, "本地分片" if local else f"{start:%m-%d %H:%M:%S} – {end:%m-%d %H:%M:%S}")
         self.list.setCurrentItem(item)
         job._show_status("等待重新封装" if local else "等待下载")
+        self.log_emitted.emit("INFO", f"提交{item.text(3)}任务 · {len(jobs)} 路 · {item.text(1)}")
         job.future = self._queue.submit(job, start, end, jobs, overwrite)
         self._update(job)
 
@@ -283,6 +315,8 @@ class ExportCenter(QDialog):
         self._buttons()
 
     def request_exit(self):
+        if not self.allowed:
+            return
         if self.has_active_tasks():
             self.cancel_exit.show()
         else:
@@ -296,8 +330,9 @@ class ExportCenter(QDialog):
             return
         if not job.completed_ok:
             self.cancel_exit.hide()
-            self.showNormal()
-            self.raise_()
+            if self.allowed:
+                self.showNormal()
+                self.raise_()
         elif not self.has_active_tasks():
             self.cancel_exit.hide()
             self.exit_ready.emit()

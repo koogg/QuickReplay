@@ -109,6 +109,7 @@ class DahuaSDK:
     """Win64 NetSDK adapter for direct TCP connections."""
 
     STATE_TTL = 60
+    STREAM_TTL = 15
 
     def __init__(self, directory: Path | None = None):
         self.directory = directory or Path(__file__).resolve().parent.parent / "sdk" / "dahua"
@@ -173,6 +174,8 @@ class DahuaSDK:
             ),
             "StopDownload": (Int, Handle), "DHPTZControlEx2": (Int, Handle, Int, Dword, Int, Int, Int, Int, Ptr),
         }
+        if hasattr(dll, "CLIENT_SetNewDevConfig"):
+            forms["SetNewDevConfig"] = (Int, Handle, c.c_char_p, Int, Ptr, Dword, Ptr, Ptr, Int)
         if hasattr(dll, "CLIENT_SeekPlayBack"):
             forms["SeekPlayBack"] = (Int, Handle, Dword, Dword)
         if hasattr(dll, "CLIENT_SetPlayerBufNumber"):
@@ -286,13 +289,48 @@ class DahuaSDK:
                     video = formats[0].get("Video")
                     if isinstance(video, dict):
                         result.dimensions(index, stream, video.get("Width"), video.get("Height"),
-                                          video.get("Compression"), video.get("FPS"))
+                                          video.get("Compression"), video.get("FPS"),
+                                          display=video.get("DisplayAspectRatio"))
             extra = table[index].get("ExtraFormat")
             if isinstance(extra, list) and extra and isinstance(extra[0], dict):
                 flag = extra[0].get("VideoEnable")
                 if type(flag) is bool:
                     result[index] = flag
         return result
+
+    def _read_channel_title(self, handle, number):
+        output, status = c.create_string_buffer(128 * 1024), Int()
+        if not self._dll.CLIENT_GetNewDevConfig(
+            handle, b"ChannelTitle", number, output, len(output), c.byref(status), 3000,
+        ):
+            raise self._error("读取单通道名称失败，请确认设备支持该功能")
+        try:
+            data = json.loads(_decode_device_text(output.value))
+        except ValueError as exc:
+            raise DahuaSDKError("无法解析设备返回的通道名称。") from exc
+        params = data.get("params", data) if isinstance(data, dict) else None
+        table = params.get("table") if isinstance(params, dict) else None
+        # Never write a full table when firmware ignores the channel selector.
+        if not isinstance(table, dict) or not isinstance(table.get("Name"), str):
+            raise DahuaSDKError("设备未返回单通道名称配置，已停止修改。")
+        return table
+
+    def set_channel_name(self, handle: int, channel_no: int, name: str) -> None:
+        if channel_no < 0 or not name.strip() or is_suspicious_channel_name(name):
+            raise ValueError("通道号或名称无效。")
+        if not hasattr(self._dll, "CLIENT_SetNewDevConfig"):
+            raise DahuaSDKError("当前大华 SDK 不支持写入通道名称。")
+        table = self._read_channel_title(handle, channel_no)
+        table["Name"] = name
+        payload = c.create_string_buffer(json.dumps({"table": table}, ensure_ascii=True).encode("ascii"))
+        status, restart = Int(), Int()
+        if not self._dll.CLIENT_SetNewDevConfig(
+            handle, b"ChannelTitle", channel_no, payload, len(payload), c.byref(status), c.byref(restart), 3000,
+        ):
+            raise self._error(f"写入通道名称失败（配置状态 {status.value}）")
+        if self._read_channel_title(handle, channel_no)["Name"] != name:
+            hint = "，设备提示需要重启" if restart.value else ""
+            raise DahuaSDKError(f"设备回读的通道名称不一致{hint}，请检查设备设置。")
 
     def _channel_names(self, handle: int) -> dict[int, str]:
         output, status = c.create_string_buffer(128 * 1024), Int()
@@ -428,7 +466,10 @@ class DahuaSDK:
         if not self._dll.CLIENT_SetupDeviceTime(handle, c.byref(clock)):
             raise self._error("设置设备时间失败")
 
-    def refresh_channels(self, handle: int, login: LoginResult) -> list[ChannelInfo]:
+    def refresh_channels(self, handle: int, login: LoginResult, *, force=False) -> list[ChannelInfo]:
+        if force:
+            self._state_backoff.pop(handle, None)
+            trace("大华手动重查通道", native=handle)
         clock = _TimeEx()
         if not self._dll.CLIENT_QueryDeviceTimeEx(handle, c.byref(clock), 2000):
             error = self._error("录像机连接检查失败")
@@ -451,6 +492,14 @@ class DahuaSDK:
                 confirmed[number] = now
             else:
                 confirmed.pop(number, None)
+        # Live packets are independent of the status API. Never feed an
+        # inferred state back into the recorder's authoritative TTL cache.
+        receiving = {activity.channel for _, activity in self._monitor.owned(handle)
+                     if activity.channel is not None and (last := activity.last)
+                     and 0 <= monotonic() - last < self.STREAM_TTL}
+        for number, channel in known.items():
+            if channel.stream_confirmed:
+                states.setdefault(number, 0)
         # Missing rows may keep a recent observation, never renew its age.
         expired = []
         for number, channel in known.items():
@@ -458,6 +507,8 @@ class DahuaSDK:
                 states[number] = 0
                 confirmed.pop(number)
                 expired.append(number + 1)
+        inferred = {n for n in channels if n in receiving and
+                    (states[n] in (0, 1) if n in states else not known[n].status_known)}
         names = {}
         if missing_names and (now >= login.name_refresh_due or missing_names.difference(known)):
             names = self._channel_names(handle)
@@ -467,13 +518,16 @@ class DahuaSDK:
             ChannelInfo(
                 n, names.get(n, f"通道{n + 1}") if n in missing_names else known[n].name,
                 states[n] not in (3, 5) if n in states else known[n].online, display_index=n + 1,
-                status_known=states[n] in (2, 3, 5) if n in states else known[n].status_known,
+                status_known=n in inferred or (states[n] in (2, 3, 5) if n in states else known[n].status_known),
+                stream_confirmed=n in inferred,
             )
             for n in channels
         ]
         if enabled():
             trace("大华通道刷新结果", native=handle, numbering="界面从1开始", ttl_seconds=self.STATE_TTL,
-                  cached=[ch.display_index for ch in refreshed if ch.status_known and ch.channel_no not in states],
+                  streaming=[n+1 for n in sorted(inferred)],
+                  cached=[ch.display_index for ch in refreshed if ch.status_known and not ch.stream_confirmed
+                          and ch.channel_no not in states],
                   expired=expired, online=sum(ch.status_known and ch.online for ch in refreshed),
                   offline=sum(ch.status_known and not ch.online for ch in refreshed),
                   unconfirmed=[ch.display_index for ch in refreshed if not ch.status_known])
@@ -502,7 +556,7 @@ class DahuaSDK:
                 accepted = False
             if not accepted and self.video_log:
                 self.video_log("WARN", f"大华通道 {channel} 未接受 {frames} 帧预览缓冲，保留 SDK 默认值")
-        state = PreviewActivity(handle)
+        state = PreviewActivity(handle, channel=channel)
         self._monitor.register(real, state)
         if not self._dll.CLIENT_SetRealDataCallBackEx2(real, self._preview_callback, state.token, 0x01):
             state.last = None

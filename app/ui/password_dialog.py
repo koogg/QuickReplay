@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QDate, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QIODevice, QSaveFile, Qt, QDate, QUrl
+from PySide6.QtGui import QActionGroup, QDesktopServices
 from app import diagnostics
+from app.config import Viewer
+from app.permissions import TIMEOUTS
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -42,8 +45,8 @@ from app.config import (
     PORTABLE_PASSWORD_MIN_LENGTH,
     WallLayout,
 )
-from app.security import MIN_PASSWORD_LENGTH, hash_password, verify_password, wall_password_error
-from app.config import prune_grants, resolve_walls
+from app.security import MIN_PASSWORD_LENGTH, hash_password, verify_password
+from app.config import prune_grants
 from app.ui.accounts import AccountLogin, ViewerManager
 
 class _PasswordPrompt(QDialog):
@@ -57,13 +60,10 @@ class _PasswordPrompt(QDialog):
         prompt: str,
         accept_text: str,
         reject_text: str,
-        choices: list[tuple[str, WallLayout | None]] | None = None,
         parent=None,
     ):
         super().__init__(parent)
         self._stored = stored
-        self.wall: WallLayout | None = None
-        self.login_combo = None
         self.setWindowTitle(title)
         self.setModal(True)
         self.setMinimumWidth(360)
@@ -74,14 +74,6 @@ class _PasswordPrompt(QDialog):
         prompt_label = QLabel(prompt)
         prompt_label.setWordWrap(True)
         layout.addWidget(prompt_label)
-
-        if choices is not None:
-            self.login_combo = QComboBox()
-            for label, wall in choices:
-                self.login_combo.addItem(label, wall)
-            self.login_combo.setPlaceholderText("选择登录身份")
-            self.login_combo.setCurrentIndex(-1)
-            layout.addWidget(self.login_combo)
 
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -105,86 +97,44 @@ class _PasswordPrompt(QDialog):
     def _submit(self) -> None:
         if not self.accept_button.isEnabled():
             return
-        if self.login_combo is not None and self.login_combo.currentIndex() < 0:
-            self.error_label.setText("请选择管理员或监控大屏。")
-            self.error_label.show()
-            return
-        wall = self.login_combo.currentData() if self.login_combo is not None else None
-        expected = wall.password_hash if wall is not None else self._stored
-        if verify_password(self.password_edit.text(), expected):
+        if verify_password(self.password_edit.text(), self._stored):
             self.password_edit.clear()
-            self.wall = wall
             self.accept()
             return
         self.error_label.setText("密码不正确，请重试。")
         self.error_label.show()
         self.password_edit.clear()
         self.password_edit.setFocus()
-        if self.login_combo is not None:
-            self.accept_button.setEnabled(False)
-            QTimer.singleShot(1000, self, lambda: self.accept_button.setEnabled(True))
 
 
-def request_open_password(parent, config: AppConfig) -> bool:
-    """Startup gate; returns True when no open password is configured."""
-    if not config.open_password:
-        return True
-    dialog = _PasswordPrompt(
-        config.open_password,
-        title="打开 QuickReplay",
-        prompt="软件已设置打开密码，请输入密码后查看实时监控和录像回放。",
-        accept_text="打开",
-        reject_text="退出",
-        parent=parent,
-    )
-    return dialog.exec() == QDialog.DialogCode.Accepted
-
-
-def request_manage_password(parent, stored: str, *, using_open_password: bool = False) -> bool:
-    """Gate configuration changes; returns True when no manage password is configured."""
+def request_manage_password(parent, stored: str) -> bool:
     if not stored:
         return True
-    dialog = _PasswordPrompt(
-        stored,
-        title="验证打开密码" if using_open_password else "验证管理密码",
-        prompt="请输入当前打开密码，解锁软件设置。" if using_open_password else "请输入当前管理密码。",
-        accept_text="确定",
-        reject_text="取消",
-        parent=parent,
-    )
+    dialog = _PasswordPrompt(stored, title="解锁管理员", prompt="请输入当前管理员账号的密码。",
+                             accept_text="解锁", reject_text="取消", parent=parent)
     return dialog.exec() == QDialog.DialogCode.Accepted
 
 
-def request_session(parent, config: AppConfig, *, audit=None) -> tuple[bool, WallLayout | None]:
-    if config.account_mode:
-        dialog = AccountLogin(config, parent, audit=audit)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        return accepted and bool(dialog.identity) and (dialog.identity == "admin" or dialog.wall is not None), dialog.wall
-    if not config.wall_access_enabled:
-        return request_open_password(parent, config), None
-    dialog = _PasswordPrompt(
-        config.manage_password,
-        title="登录 QuickReplay",
-        prompt="请选择管理员或要观看的监控大屏，并输入对应密码。",
-        accept_text="登录",
-        reject_text="退出",
-        choices=[("管理员", None), *((wall.name, wall) for wall in config.wall_layouts)],
-        parent=parent,
-    )
-    return dialog.exec() == QDialog.DialogCode.Accepted, dialog.wall
+def request_session(parent, config: AppConfig, *, audit=None) -> tuple[bool, Viewer | None]:
+    if not config.manage_password:
+        return not (config.viewers or config.account_mode), None
+    dialog = AccountLogin(config, parent, audit=audit)
+    if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.identity:
+        return False, None
+    if dialog.client is not None:
+        return True, dialog.client
+    return dialog.identity == "admin", None
 
 
 class SecurityDialog(QDialog):
-    """Edit login credentials and stage wall password resets for a single save."""
+    """Stage settings and permissions for one save."""
 
     def __init__(self, config: AppConfig, parent=None, *, store: ConfigStore | None = None):
         super().__init__(parent)
         self.config = config
         self._store = store
         self.config_imported = False
-        self._wall_layouts = list(config.wall_layouts)
         self._remove_manage_password = False
-        self._restore_wall_access = False
         self.setWindowTitle("软件设置")
         self.setObjectName("SecuritySettings")
         self.setModal(True)
@@ -211,7 +161,7 @@ class SecurityDialog(QDialog):
         admin_layout.addWidget(self.admin_hint)
 
         self.manage_group, self.manage_edit, self.manage_confirm, self.manage_status = self._build_group(
-            "管理密码", bool(config.manage_password), admin_layout
+            "管理员密码（admin）", bool(config.manage_password), admin_layout
         )
         self.remove_manage_button = QPushButton("移除管理密码")
         self.remove_manage_button.setObjectName("RemoveManagePassword")
@@ -219,23 +169,16 @@ class SecurityDialog(QDialog):
         self.remove_manage_button.clicked.connect(self._toggle_manage_removal)
         self.manage_group.layout().addWidget(self.remove_manage_button, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        self.open_group, self.open_edit, self.open_confirm, _ = self._build_group(
-            "打开密码", bool(config.open_password), admin_layout
-        )
-        self.open_off = QCheckBox("不启用打开密码")
-        self.open_off.setChecked(not config.open_password)
-        self.open_group.layout().addWidget(self.open_off)
-        self.open_off.toggled.connect(self.open_edit.setDisabled)
-        self.open_off.toggled.connect(self.open_confirm.setDisabled)
-        self.open_edit.setDisabled(self.open_off.isChecked())
-        self.open_confirm.setDisabled(self.open_off.isChecked())
-        self.account_mode = QCheckBox("启用独立账号登录（管理员账号 admin）")
-        self.account_mode.setChecked(config.account_mode)
-        self.account_mode.setEnabled(not config.account_mode)
+        self.timeout_box = QComboBox()
+        for minutes in TIMEOUTS:
+            self.timeout_box.addItem(f"闲置 {minutes} 分钟" if minutes else "本次运行有效", minutes)
+        self.timeout_box.setCurrentIndex(self.timeout_box.findData(config.lock_minutes))
+        options = QFormLayout()
+        options.addRow("管理员自动锁定", self.timeout_box)
+        admin_layout.addLayout(options)
         self.viewers = config.viewers
-        self.user_button = QPushButton("查看账号与通道授权…")
+        self.user_button = QPushButton("账号与通道授权…")
         self.user_button.clicked.connect(self._users)
-        admin_layout.addWidget(self.account_mode)
         admin_layout.addWidget(self.user_button)
         admin_layout.addStretch(1)
 
@@ -251,47 +194,6 @@ class SecurityDialog(QDialog):
         self.picture_tabs.addTab(self.layout_page, "分屏模板")
         self._refresh_collections(config.startup_connect_mode())
 
-        self.wall_page = wall_page = QWidget()
-        wall_page.setObjectName("WallSecurityPage")
-        wall_layout = QVBoxLayout(wall_page)
-        wall_layout.setContentsMargins(14, 14, 14, 14)
-        wall_layout.setSpacing(12)
-        wall_page.setParent(self)
-        wall_page.hide()
-        self.wall_access = QCheckBox("启用大屏密码登录")
-        self.wall_access.setChecked(config.wall_access_enabled)
-        self.wall_access.setVisible(config.wall_access_enabled or bool(self._wall_layouts))
-        self.wall_access.toggled.connect(self._update_login_settings)
-        wall_layout.addWidget(self.wall_access)
-        self.layout_button = QPushButton("管理大屏布局…")
-        self.layout_button.clicked.connect(self._manage_layouts)
-        self.layout_button.setVisible(hasattr(parent, "device_manager"))
-        wall_layout.addWidget(self.layout_button)
-        wall_hint = QLabel("可新建、编辑、预览或导入布局。启用大屏密码登录后，观看人员使用对应大屏的查看密码登录。"
-                           "布局和密码修改均在下方点击“保存”后生效。")
-        wall_hint.setWordWrap(True)
-        wall_hint.setProperty("muted", True)
-        wall_layout.addWidget(wall_hint)
-        self.wall_hint = wall_hint
-        self.wall_users = QPushButton("分配查看账号与通道…")
-        self.wall_users.clicked.connect(self._users)
-        wall_layout.addWidget(self.wall_users)
-        row = QHBoxLayout()
-        self.wall_choice = QComboBox()
-        for wall in self._wall_layouts:
-            self.wall_choice.addItem(wall.name, wall.id)
-        self.wall_choice.setVisible(bool(self._wall_layouts))
-        row.addWidget(self.wall_choice, 1)
-        self.reset_wall_button = QPushButton("重设查看密码")
-        self.reset_wall_button.setVisible(bool(self._wall_layouts))
-        self.reset_wall_button.clicked.connect(self._reset_wall_password)
-        row.addWidget(self.reset_wall_button)
-        wall_layout.addLayout(row)
-        self.wall_status = QLabel()
-        self.wall_status.setTextFormat(Qt.TextFormat.PlainText)
-        self.wall_status.setWordWrap(True)
-        wall_layout.addWidget(self.wall_status)
-        wall_layout.addStretch(1)
         if self._store is not None:
             self._add_migration_tab(tabs)
 
@@ -303,20 +205,9 @@ class SecurityDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self.account_mode.toggled.connect(self._account_controls)
+        self.manage_edit.textChanged.connect(self._account_controls)
         self._account_controls()
         tabs.setFocus()
-
-    def show_wall_settings(self):
-        self.picture_tabs.hide()
-        self.tabs.show()
-        self.setWindowTitle("大屏管理")
-        if self.tabs.indexOf(self.wall_page) < 0:
-            self.tabs.addTab(self.wall_page, "大屏管理")
-        for i in range(self.tabs.count()):
-            self.tabs.setTabVisible(i, self.tabs.widget(i) in (self.admin_page, self.wall_page))
-        self.tabs.setCurrentWidget(self.wall_page)
-        self.wall_page.show()
 
     def _add_startup_tab(self, tabs: QTabWidget, config: AppConfig) -> None:
         page = QWidget()
@@ -391,11 +282,26 @@ class SecurityDialog(QDialog):
         self.hardware_decode.setChecked(config.hardware_decode)
         self.hardware_decode.setToolTip("仅本机有效。若显卡或驱动不兼容，请关闭此项并重新打开画面。")
         form.addRow("视频解码", self.hardware_decode)
-        self.aspect_choice = QComboBox()
-        for label, key in (("保持原始比例（未知时按 16:9）", "original"), ("拉伸填充", "stretch"),
-                           ("固定 16:9", "16:9"), ("固定 4:3", "4:3")):
-            self.aspect_choice.addItem(label, key)
-        self.aspect_choice.setCurrentIndex(self.aspect_choice.findData(config.aspect_mode))
+        self.aspect_choice = QPushButton()
+        self.aspect_choice.setToolTip("智能适配会在切换主、子码流时尽量保持比例。拉伸填充可能使画面变形。")
+        menu = QMenu(self.aspect_choice)
+        self.aspect_choice.setMenu(menu)
+        self.aspect_modes = QActionGroup(menu)
+        manual = QMenu("手动指定", menu)
+        for parent, label, key in (
+            (menu, "智能适配（推荐）", "original"), (menu, "拉伸填充", "stretch"),
+            (manual, "按编码分辨率", "encoded"), (manual, "固定 16:9", "16:9"), (manual, "固定 4:3", "4:3"),
+        ):
+            action = parent.addAction(label)
+            action.setData(key)
+            action.setCheckable(True)
+            self.aspect_modes.addAction(action)
+            if key == config.aspect_mode:
+                action.setChecked(True)
+                self.aspect_choice.setText(label)
+        menu.addSeparator()
+        menu.addMenu(manual)
+        self.aspect_modes.triggered.connect(lambda action: self.aspect_choice.setText(action.text()))
         self.startup_choice = QComboBox()
         for value, label in (
             ("first", "只打开第一台启用的录像机"),
@@ -428,7 +334,7 @@ class SecurityDialog(QDialog):
         self.close_choice.setCurrentIndex(max(0, self.close_choice.findData(config.close_action)))
         startup_form.addRow("关闭主窗口时", self.close_choice)
 
-        self.suspend_live = QCheckBox("回放时暂停主窗口预览，独立大屏和下载继续")
+        self.suspend_live = QCheckBox("回放时暂停主窗口预览，下载继续")
         self.suspend_live.setChecked(config.suspend_live_on_playback)
         preview_form.addRow("录像回放", self.suspend_live)
         self.channel_action = QComboBox()
@@ -475,7 +381,7 @@ class SecurityDialog(QDialog):
         self.remember_grid.setChecked(config.remember_grid)
         preview_form.addRow("分屏策略", self.remember_grid)
         preview_form.addRow("默认分屏", self.grid_choice)
-        self.grid_choice.setToolTip("仅用于普通预览，画面方案和大屏独立保存。")
+        self.grid_choice.setToolTip("仅用于普通预览，画面方案独立保存。")
         preview_form.insertRow(0, "默认码流", self.stream_choice)
         preview_form.addRow("高清优先", self.auto_hd)
         preview_form.addRow("高清格位上限", self.hd_limit)
@@ -531,7 +437,7 @@ class SecurityDialog(QDialog):
         self.advanced.toggled.connect(panel.setVisible)
         performance_layout.addWidget(QLabel("解码与缓冲设置在下次打开视频流时生效。"))
         performance_layout.addStretch()
-        preview_form.addRow(QLabel("分屏门槛和高清优先适用于所有使用自动码流的方案及大屏。"))
+        preview_form.addRow(QLabel("分屏门槛和高清优先适用于所有使用自动码流的方案。"))
         hint = QLabel(
             "普通预览按分屏策略恢复。双击放大使用主码流，返回后恢复。解码设置在下次开流时生效。"
         )
@@ -611,7 +517,7 @@ class SecurityDialog(QDialog):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(12)
         description = QLabel(
-            "将已保存的设备、大屏和访问密码迁移到另一台电脑。导出的备份使用独立的迁移密码加密。"
+            "将已保存的设备、画面方案和访问密码迁移到另一台电脑。导出的备份使用独立的迁移密码加密。"
             "导入会替换当前配置并重新登录，抓图和录像导出使用目标电脑的默认目录。"
         )
         description.setWordWrap(True)
@@ -707,16 +613,15 @@ class SecurityDialog(QDialog):
             QMessageBox.warning(self, "导入配置失败", str(exc))
             return
         enabled_ids = {dev.id for dev in imported.devices if dev.enabled}
-        missing = sum(ref.device_id not in enabled_ids for wall in imported.wall_layouts for ref in wall.channels)
-        warning = f"其中 {missing} 个大屏位置关联了已停用或缺失的设备。\n" if missing else ""
-        if self.config.account_mode and not imported.account_mode:
-            QMessageBox.warning(self, "禁止降级", "该备份没有启用独立账号登录，无法覆盖当前账号权限。")
+        missing = sum(ref.device_id not in enabled_ids for view in imported.views for ref in view.channels)
+        warning = f"其中 {missing} 个画面位置关联了已停用或缺失的设备。\n" if missing else ""
+        if self.config.manage_password and not imported.manage_password:
+            QMessageBox.warning(self, "禁止降级", "该备份未设置管理密码，不能覆盖当前受保护的配置。")
             return
-        mode = ("独立账号登录" if imported.account_mode else "管理员及大屏密码" if imported.wall_access_enabled
-                else "打开密码" if imported.open_password else "无需打开密码")
+        mode = "独立账号登录" if imported.manage_password else "本机免密管理"
         answer = QMessageBox.question(
             self, "替换当前配置",
-            f"备份包含 {len(imported.devices)} 台设备、{len(imported.wall_layouts)} 个大屏、{len(imported.viewers)} 个查看账号。\n"
+            f"备份包含 {len(imported.devices)} 台设备、{len(imported.views)} 个画面方案、{len(imported.viewers)} 个其他账号。\n"
             f"导入后登录方式为{mode}。\n{warning}"
             "导入将替换当前配置及访问密码，关闭当前会话，并按导入的密码设置重新登录。是否继续？",
             defaultButton=QMessageBox.StandardButton.No,
@@ -735,54 +640,42 @@ class SecurityDialog(QDialog):
         self.accept()
 
     def _account_controls(self):
-        active = self.account_mode.isChecked()
-        self.user_button.setText(f"查看账号与通道授权（{len(self.viewers)}）…")
-        self.user_button.setEnabled(active)
-        self.wall_users.setVisible(active)
-        self.remove_manage_button.setEnabled(not active)
-        self.wall_access.setVisible(not active and (bool(self._wall_layouts) or self.config.wall_access_enabled))
-        self.wall_choice.setVisible(not active and bool(self._wall_layouts))
-        self.reset_wall_button.setVisible(not active and bool(self._wall_layouts))
-        self.wall_hint.setText("独立账号模式下，新建大屏或添加通道后需明确授权。所有修改在下方保存后生效。"
-                               if active else "布局和查看密码在下方保存后生效。创建大屏不会自动启用登录。")
-        self._update_login_settings()
+        count = len(self.viewers)
+        self.user_button.setText(f"账号与通道授权（{count}）…")
+        available = not self._remove_manage_password and bool(self.config.manage_password or self.manage_edit.text())
+        for button in (self.user_button, self.timeout_box):
+            button.setEnabled(available)
+        self.remove_manage_button.setEnabled(not count)
+        reason = "移除管理密码前请先删除所有其他账号，包括已停用的账号。" if count else ""
+        self.remove_manage_button.setToolTip(reason)
+        if self._remove_manage_password:
+            hint = "保存后将免密进入本机管理界面。已配置的设备及画面方案会保留。"
+        elif count:
+            hint = f"管理员账号为 admin，已配置 {count} 个其他账号。" + reason
+        elif available:
+            hint = "管理员账号为 admin。可添加账号并分配权限，点击下方保存后生效。"
+        else:
+            hint = "当前本机免密管理。设置 admin 密码即可启用账号登录，并为其他人员分配权限。"
+        self.admin_hint.setText(hint)
 
     def _users(self):
-        cfg = replace(self.config, wall_layouts=self._wall_layouts, viewers=self.viewers,
-                      account_mode=True, wall_access_enabled=True)
+        cfg = replace(self.config, views=self._collections["views"], viewers=self.viewers,
+                      account_mode=True)
         dialog = ViewerManager(cfg, self)
         if dialog.exec():
             self.viewers = tuple(dialog.users)
             self._account_controls()
-            self.wall_status.setText(f"已编辑 {len(self.viewers)} 个查看账号，请点击保存。")
         dialog.deleteLater()
 
-    def _update_login_settings(self):
-        self.open_group.setVisible(not self.wall_access.isChecked() and not self.account_mode.isChecked())
-        if self.account_mode.isChecked():
-            text = "admin 使用管理密码。查看者仅能查看授权通道。启用后关闭共享密码和免密入口，不能直接取消账号模式。"
-        elif self._remove_manage_password:
-            text = "保存后将移除管理密码。已启用的大屏密码登录会暂停，大屏布局和查看密码会保留。"
-        elif self.wall_access.isChecked():
-            text = "管理密码用于登录管理员。留空可保留现有密码。"
-        else:
-            text = "打开密码用于启动软件，管理密码用于验证设备管理和软件设置等操作。"
-        self.admin_hint.setText(text)
-
     def _toggle_manage_removal(self) -> None:
+        if self.viewers:
+            return
         self._remove_manage_password = not self._remove_manage_password
-        if self._remove_manage_password:
-            self._restore_wall_access = self.wall_access.isChecked()
-            self.wall_access.setChecked(False)
-        else:
-            self.wall_access.setChecked(self._restore_wall_access)
-        self.account_mode.setDisabled(self._remove_manage_password or self.config.account_mode)
-        self.wall_access.setDisabled(self._remove_manage_password)
         self.manage_edit.setDisabled(self._remove_manage_password)
         self.manage_confirm.setDisabled(self._remove_manage_password)
         self.manage_status.setText("保存后移除" if self._remove_manage_password else "已设置")
         self.remove_manage_button.setText("撤销移除" if self._remove_manage_password else "移除管理密码")
-        self._update_login_settings()
+        self._account_controls()
 
     def _collection_page(self, kind, name):
         page = QWidget()
@@ -801,8 +694,14 @@ class SecurityDialog(QDialog):
             layout.addLayout(order)
         row = QHBoxLayout()
         layout.addLayout(row)
-        labels = [("新建", "new"), ("编辑", "edit"), ("复制", "copy"), ("删除", "delete"),
-                  ("创建关联大屏" if kind == "views" else "保存为画面方案", "convert")]
+        labels = [("新建", "new"), ("编辑", "edit"), ("复制", "copy"), ("删除", "delete")]
+        if kind == "favorites":
+            labels.append(("保存为画面方案", "convert"))
+        else:
+            for text, callback in (("导入模板", self._import_template), ("导出模板", self._export_template)):
+                button = QPushButton(text)
+                button.clicked.connect(callback)
+                row.addWidget(button)
         box.itemDoubleClicked.connect(lambda *_: self._edit_collection(kind, "edit"))
         for label, action in labels:
             button = QPushButton(label)
@@ -830,27 +729,29 @@ class SecurityDialog(QDialog):
                 self.startup_choice.addItem(f"{prefix} · {item.name}", item.id)
                 count = f"{len(item.channels)} 路"
                 if kind == "views":
-                    count += f" · {item.page_size} 画面 · {len(item.empty_slots)} 空位"
+                    count += f" · {item.page_size} 画面 · {item.page_count} 页 · {len(item.empty_slots)} 空位"
+                    if item.start_fullscreen:
+                        count += " · 全屏"
+                    if item.rotation_seconds:
+                        count += f" · {item.rotation_seconds} 秒轮巡"
                 box.addItem(f"{item.name}    {count}")
             if box.count():
                 box.setCurrentRow(min(max(0, selection), box.count()-1))
         index = self.startup_choice.findData(startup)
         self.startup_choice.setCurrentIndex(index if index >= 0 else self.startup_choice.findData("none"))
 
-    def _edit_collection(self, kind, action):
-        from app.ui.wall_dialog import WallEditor
+    def _edit_collection(self, kind, action, template=None):
+        from app.ui.view_dialog import ViewEditor
 
         row = self._lists[kind].currentRow()
         items = self._collections[kind]
-        if row < 0 and action != "new":
+        if row < 0 and action not in ("new", "import"):
             return
         current = items[row] if row >= 0 else None
         if action == "delete":
-            linked = [wall.name for wall in self._wall_layouts if wall.source_view == current.id]
-            if linked:
-                QMessageBox.warning(self, "方案正在使用", "请先将下列大屏改为独立配置或更换关联方案。\n" + "、".join(linked))
-                return
             refs = []
+            if any(u.startup_view == current.id for u in self.viewers):
+                refs.append("使用此方案的账号将跟随软件启动设置")
             if self.startup_choice.currentData() == current.id:
                 refs.append("启动目标将改为手动连接")
             if current.id == self.config.last_view:
@@ -865,108 +766,49 @@ class SecurityDialog(QDialog):
             manager = getattr(self.parentWidget(), "device_manager", None)
             if not manager:
                 return
-            target = kind
-            if action == "convert":
-                target = "views" if kind == "favorites" else "wall"
-            if target == "wall" and (not self.config.manage_password or self._remove_manage_password):
-                QMessageBox.information(self, "复制为大屏", "请先设置并保存管理密码。")
-                return
-            draft = replace(self.config, layouts=self.layout_page.items, account_mode=self.account_mode.isChecked(),
-                            wall_layouts=self._wall_layouts, **self._collections)
-            editor = WallEditor(draft, manager, current if action == "edit" else None, self,
-                                template=current if action in ("copy", "convert") else None, kind=target)
+            target = "views" if action == "convert" else kind
+            draft = replace(self.config, layouts=self.layout_page.items, **self._collections)
+            editor = ViewEditor(draft, manager, current if action == "edit" else None, self,
+                                template=current if action in ("copy", "convert") else template, kind=target)
             accepted = editor.exec()
             result = editor.result_layout
             editor.deleteLater()
             if not accepted or result is None:
                 return
-            if target == "wall":
-                self._wall_layouts.append(result)
-                self.wall_choice.addItem(result.name, result.id)
-                self.wall_choice.show()
-                self.wall_access.show()
-                self.reset_wall_button.show()
-                self._account_controls()
-                self.show_wall_settings()
-                self.wall_status.setText("已创建大屏。请确认登录选项后保存。")
-            elif action == "edit":
+            if action == "edit":
                 items[row] = result
-                self._wall_layouts = resolve_walls(self._wall_layouts, self._collections["views"])
             else:
                 self._collections[target].append(result)
         self._refresh_collections(self.startup_choice.currentData())
 
-    def _manage_layouts(self) -> None:
-        from app.ui.wall_dialog import WallManagerDialog
-
-        if not self._wall_layouts and (self._remove_manage_password or not self.config.manage_password):
-            QMessageBox.information(self, "大屏管理", "创建首个大屏前，请在“账号与安全”中设置并保存管理密码。")
-            self.tabs.setCurrentWidget(self.admin_page)
+    def _export_template(self) -> None:
+        row = self._lists["views"].currentRow()
+        if row < 0:
             return
-        draft = replace(self.config, layouts=self.layout_page.items, wall_layouts=list(self._wall_layouts),
-                        views=self._collections["views"],
-                        viewers=self.viewers, account_mode=self.account_mode.isChecked(),
-                        wall_access_enabled=self.wall_access.isChecked())
-        dialog = WallManagerDialog(draft, None, self.parentWidget().device_manager, self)
-        dialog.exec()
-        dialog.deleteLater()
-        if draft.wall_layouts == self._wall_layouts and draft.viewers == self.viewers:
+        picker = QFileDialog(self, "导出明文画面方案模板", "layout.qrwall", "画面方案模板 (*.qrwall)")
+        picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        picker.setDefaultSuffix("qrwall")
+        if not picker.exec():
             return
-        selected = self.wall_choice.currentData()
-        self._wall_layouts = draft.wall_layouts
-        self.wall_choice.clear()
-        for wall in self._wall_layouts:
-            self.wall_choice.addItem(wall.name, wall.id)
-        self.wall_choice.setCurrentIndex(max(0, self.wall_choice.findData(selected)))
-        self.wall_choice.setVisible(bool(self._wall_layouts))
-        self.reset_wall_button.setVisible(bool(self._wall_layouts))
-        self.wall_access.setVisible(bool(self._wall_layouts) or self.config.wall_access_enabled)
-        self.wall_access.setChecked(draft.wall_access_enabled and not self._remove_manage_password)
-        self.viewers = draft.viewers
-        self._account_controls()
-        old = {(w.id, ch.device_id, ch.channel_no) for w in self.config.wall_layouts for ch in w.channels}
-        new = {(w.id, ch.device_id, ch.channel_no) for w in self._wall_layouts for ch in w.channels}
-        affected = [u.name for u in self.config.viewers if set(u.grants) & (old - new)]
-        message = f"相对已保存配置新增 {len(new-old)} 路，移除 {len(old-new)} 路。"
-        if affected:
-            message += "保存后将撤销相关通道授权：" + "、".join(affected)
-        self.wall_status.setText(message + " 点击下方“保存”后生效。")
-
-    def _reset_wall_password(self) -> None:
-        index = self.wall_choice.currentIndex()
-        if index < 0:
+        path = picker.selectedFiles()[0]
+        if Path(path).suffix.lower() != ".qrwall":
+            QMessageBox.warning(self, "导出模板", "请使用 .qrwall 扩展名。")
             return
-        wall = self._wall_layouts[index]
-        dialog = QDialog(self)
-        dialog.setWindowTitle(f"重设查看密码 · {wall.name}")
-        dialog.setMinimumWidth(380)
-        form = QFormLayout(dialog)
-        password, confirm = QLineEdit(), QLineEdit()
-        for field in (password, confirm):
-            field.setEchoMode(QLineEdit.EchoMode.Password)
-        form.addRow("新密码", password)
-        form.addRow("确认密码", confirm)
-        buttons = QDialogButtonBox()
-        buttons.addButton("确定", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
-        form.addRow(buttons)
+        output = QSaveFile(path)
+        data = self._collections["views"][row].template_bytes()
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly) or output.write(data) != len(data) or not output.commit():
+            QMessageBox.warning(self, "导出模板失败", output.errorString())
 
-        def submit() -> None:
-            error = wall_password_error(
-                password.text(), confirm.text(),
-                [self.config.manage_password, *(item.password_hash for item in self._wall_layouts if item.id != wall.id)],
-            )
-            if error:
-                QMessageBox.warning(dialog, "重设查看密码", error)
-                return
-            self._wall_layouts[index] = replace(wall, password_hash=hash_password(password.text()))
-            dialog.accept()
-
-        buttons.accepted.connect(submit)
-        buttons.rejected.connect(dialog.reject)
-        if dialog.exec():
-            self.wall_status.setText("已修改查看密码。点击下方“保存”后生效。")
-        dialog.deleteLater()
+    def _import_template(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "导入画面方案模板", "", "画面方案模板 (*.qrwall)")
+        if not path:
+            return
+        try:
+            draft = WallLayout.read_template(Path(path), {dev.id for dev in self.config.devices if dev.enabled})
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "导入模板失败", str(exc))
+            return
+        self._edit_collection("views", "import", draft)
 
     def _build_group(
         self, title: str, configured: bool, parent_layout: QVBoxLayout
@@ -1015,73 +857,32 @@ class SecurityDialog(QDialog):
         return hash_password(value)
 
     def _save(self) -> None:
-        account = self.account_mode.isChecked()
-        if not account and (self.config.account_mode or self.viewers or any(not w.password_hash for w in self._wall_layouts)):
-            QMessageBox.warning(self, "账号管理", "存在独立账号或仅支持账号授权的大屏，请启用独立账号登录，或取消本次修改。")
-            return
-        wall_access_enabled = account or self.wall_access.isChecked()
-        open_password = self.config.open_password
-        if not wall_access_enabled:
-            open_password = "" if self.open_off.isChecked() else self._resolve(
-                self.open_edit, self.open_confirm, self.config.open_password,
-            )
-        if open_password is None:
-            return
         manage_password = ""
         editing_manage = bool(self.manage_edit.text() or self.manage_confirm.text())
         if not self._remove_manage_password and (self.config.manage_password or editing_manage):
             manage_password = self._resolve(self.manage_edit, self.manage_confirm, self.config.manage_password)
         if manage_password is None:
             return
-        if wall_access_enabled and not manage_password:
-            QMessageBox.warning(self, "软件设置", "启用登录保护前，请先设置管理密码。")
+        if self.viewers and not manage_password:
+            QMessageBox.warning(self, "账号管理", "请先设置管理员密码，或删除所有其他账号。")
             return
-        if manage_password and self.manage_edit.text() and any(
-            verify_password(self.manage_edit.text(), wall.password_hash) for wall in self._wall_layouts
-        ):
-            QMessageBox.warning(self, "软件设置", "管理密码须与各大屏密码不同。")
+        if self.manage_edit.text() and any(verify_password(self.manage_edit.text(), u.password_hash) for u in self.viewers):
+            QMessageBox.warning(self, "账号管理", "管理密码不能与其他账号密码相同。")
             return
-        if account:
-            if self.manage_edit.text() and any(verify_password(self.manage_edit.text(), u.password_hash) for u in self.viewers):
-                QMessageBox.warning(self, "账号管理", "管理密码不能与查看账号相同。")
-                return
-            if not self.config.account_mode:
-                password, ok = QInputDialog.getText(self, "确认启用独立账号",
-                    "启用后仅支持账号登录，旧共享密码失效。请输入保存后的 admin 管理密码确认：",
-                    QLineEdit.EchoMode.Password)
-                if not ok:
-                    return
-                if not verify_password(password, manage_password):
-                    QMessageBox.warning(self, "账号管理", "管理密码验证失败，未启用。")
-                    return
-        pausing = self.config.wall_access_enabled and not wall_access_enabled
-        if self._remove_manage_password or pausing:
-            action = "移除管理密码" if self._remove_manage_password else "暂停大屏密码登录"
-            details = [f"确定{action}？"]
-            if pausing:
-                details.append("大屏密码登录将暂停，现有布局与查看密码会保留。")
-            if not open_password:
-                details.append("下次启动软件将直接进入普通界面。")
-            else:
-                details.append("下次启动软件将验证打开密码。")
-            answer = QMessageBox.question(
-                self, action, "\n".join(details), defaultButton=QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        if account:
-            self._wall_layouts = [replace(w, password_hash="") for w in self._wall_layouts]
-        self.config.account_mode = account
-        self.config.viewers = prune_grants(self.viewers, self._wall_layouts, self.config.devices) if account else ()
-        self.config.open_password = "" if account else open_password
+        if self._remove_manage_password and QMessageBox.question(
+            self, "移除管理密码", "移除后，任何能打开本软件的人都可以管理全部设备和录像。确定移除？",
+            defaultButton=QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.config.account_mode = bool(manage_password)
+        self.config.viewers = prune_grants(self.viewers, self._collections["views"], self.config.devices)
+        self.config.lock_minutes = self.timeout_box.currentData()
         self.config.manage_password = manage_password
-        self.config.wall_access_enabled = wall_access_enabled
-        self.config.wall_layouts = self._wall_layouts
         self.config.views = self._collections["views"]
         self.config.favorites = self._collections["favorites"]
         if not any(v.id == self.config.last_view for v in self.config.views):
             self.config.last_view = ""
-        self.config.aspect_mode = self.aspect_choice.currentData()
+        self.config.aspect_mode = self.aspect_modes.checkedAction().data()
         self.config.stream_type = int(self.stream_choice.currentData())
         self.config.auto_stream_grid = self.threshold_choice.currentData()
         self.config.layouts = self.layout_page.items

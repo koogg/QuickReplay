@@ -27,6 +27,36 @@ class ResilienceTests(unittest.TestCase):
             QTest.qWait(10)
         self.fail("等待设备状态超时")
 
+    def test_dahua_unsupported_status_uses_only_fresh_packets_and_manual_scan(self):
+        sdk = DahuaSDK()
+        sdk._dll = Mock()
+        sdk._channel_names = Mock(return_value={})
+        sdk._dll.CLIENT_QueryDevInfo.return_value = False
+        sdk._dll.CLIENT_GetLastError.return_value = 0x8000004F
+        sdk._dll.CLIENT_RealPlayEx.side_effect = [101, 102, 103, 104]
+        login = LoginResult(7, "nvr", 0, 0, 4, 0, [
+            ChannelInfo(i, f"C{i}", status_known=False) for i in range(4)])
+        for i in range(4):
+            handle = sdk.start_realplay(8 if i == 3 else 7, i, 0)
+            activity = sdk._monitor.streams[handle]
+            activity.last = (99, 0, 70, 99)[i]
+        with patch("app.dahua_sdk.monotonic", return_value=100):
+            for _ in range(3):
+                login.channels = sdk.refresh_channels(7, login)
+                self.assertEqual([c.status_known for c in login.channels], [True, False, False, False])
+                self.assertTrue(login.channels[0].stream_confirmed)
+            self.assertEqual(sdk._dll.CLIENT_QueryDevInfo.call_count, 4)
+            sdk.stop_realplay(101)
+            login.channels = sdk.refresh_channels(7, login)
+            self.assertFalse(any(c.status_known for c in login.channels))
+            sdk._monitor.streams[102].last = 99
+            with patch.object(sdk, "_read_states", return_value=({0: 2, 1: 3, 2: 5, 3: 4}, "ok", None)) as read:
+                login.channels = sdk.refresh_channels(7, login, force=True)
+                read.assert_called_once()
+            self.assertEqual([c.online for c in login.channels], [True, False, False])
+            self.assertFalse(any(c.stream_confirmed for c in login.channels))
+            self.assertNotIn(7, sdk._state_backoff)
+
     def test_stale_dahua_rows_expire_and_recover(self):
         sdk = DahuaSDK()
         sdk._dll = Mock()

@@ -71,8 +71,8 @@ from app.ui.single_instance import SingleInstance
 from app.ui.theme import DARK_QSS
 from app.ui.video_grid import SlotAssignment, VideoGridWidget
 from app.ui.video_surface import VideoSurface
-from app.ui.wall_dialog import WallEditor, WallManagerDialog
-from app.ui.wall_window import WallWindow
+from app.ui.view_dialog import ViewEditor
+from app.config import Viewer, client_config
 from main import check_runtime, data_directory, load_session
 
 
@@ -88,6 +88,7 @@ class SimulatedSDK:
     def __init__(self):
         self.live = {}
         self.logins = []
+        self.names = {}
         self.sounding = set()
         self.playback_starts = []
         self.seeks = []
@@ -97,7 +98,7 @@ class SimulatedSDK:
 
     def login(self, *args):
         self.logins.append(args[0])
-        channels = [ChannelInfo(32 + n, f"通道{n}", display_index=n) for n in range(1, 67)]
+        channels = [ChannelInfo(32 + n, self.names.get(32 + n, f"通道{n}"), display_index=n) for n in range(1, 67)]
         return LoginResult(1, "test", 0, 1, len(channels), 33, channels)
 
     def start_realplay(self, _user, channel, _hwnd, *, stream_type):
@@ -167,7 +168,7 @@ class TestSurveillanceClient(unittest.TestCase):
 
     def _dispose_test_windows(self) -> None:
         for widget in self.qapp.topLevelWidgets():
-            if widget.parent() is None and isinstance(widget, (QDialog, MainWindow, WallWindow, VideoGridWidget)):
+            if widget.parent() is None and isinstance(widget, (QDialog, MainWindow, VideoGridWidget)):
                 widget.deleteLater()
         self.qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
@@ -358,6 +359,113 @@ class TestSurveillanceClient(unittest.TestCase):
         )
         self.assertGreaterEqual(len(calls), 4)
 
+    def test_rename_routes_to_native_session(self):
+        hik, dahua = Mock(), Mock()
+        router = DeviceSDK(hik, dahua)
+        for backend, native, number in [(hik, 17, 33), (dahua, 19, 0)]:
+            handle = router._register(backend, native)
+            router.set_channel_name(handle, number, "厂区")
+            backend.set_channel_name.assert_called_once_with(native, number, "厂区")
+
+    def test_rename_hik_preserves_picture_and_checks_result(self):
+        sdk = HikSDK()
+        sdk._initialized = True
+        sdk._dll = Mock()
+        sdk._charsets[17] = 6
+        stored = NET_DVR_PICCFG_V30()
+        stored.dwSize = ctypes.sizeof(stored)
+        stored.struMotion.byMotionSensitive = 5
+        stored.dwShowChanName = 1
+
+        def read(user, cmd, number, buf, size, returned):
+            self.assertEqual((user, cmd, number), (17, 1002, 33))
+            ctypes.memmove(buf, ctypes.byref(stored), size)
+            returned._obj.value = size
+            return True
+
+        def write(user, cmd, number, buf, size):
+            self.assertEqual((user, cmd, number), (17, 1003, 33))
+            ctypes.memmove(ctypes.byref(stored), buf, size)
+            return True
+
+        sdk._dll.NET_DVR_GetDVRConfig.side_effect = read
+        setter = sdk._dll.NET_DVR_SetDVRConfig
+        setter.side_effect = write
+        sdk.set_channel_name(17, 33, "仓库入口")
+        self.assertEqual(bytes(stored.sChanName).rstrip(b"\0"), "仓库入口".encode())
+        self.assertEqual((stored.struMotion.byMotionSensitive, stored.dwShowChanName), (5, 1))
+        with self.assertRaises(ValueError):
+            sdk.set_channel_name(17, 33, "门" * 11)
+        setter.assert_called_once()
+        sdk._dll.NET_DVR_GetDVRConfig.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "不完整"):
+            sdk.set_channel_name(17, 33, "新名称")
+        setter.assert_called_once()
+        sdk._dll.NET_DVR_GetDVRConfig.side_effect = read
+        setter.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "回读"):
+            sdk.set_channel_name(17, 33, "新名称")
+
+    def test_rename_dahua_only_updates_single_channel(self):
+        import json
+        sdk = DahuaSDK()
+        sdk._dll = Mock()
+        data = {"Name": "old", "Other": 7}
+
+        def read(user, cmd, number, buf, *_):
+            self.assertEqual((user, cmd, number), (19, b"ChannelTitle", 0))
+            buf.value = json.dumps({"params": {"table": data}}).encode()
+            return True
+
+        def write(user, cmd, number, buf, *_):
+            self.assertEqual((user, cmd, number), (19, b"ChannelTitle", 0))
+            data.update(json.loads(buf.value)["table"])
+            return True
+
+        sdk._dll.CLIENT_GetNewDevConfig.side_effect = read
+        setter = sdk._dll.CLIENT_SetNewDevConfig
+        setter.side_effect = write
+        sdk.set_channel_name(19, 0, "南门")
+        self.assertEqual(data, {"Name": "南门", "Other": 7})
+        setter.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "回读"):
+            sdk.set_channel_name(19, 0, "西门")
+        setter.reset_mock()
+        data = [data, {"Name": "北门"}]
+        with self.assertRaisesRegex(RuntimeError, "单通道"):
+            sdk.set_channel_name(19, 0, "东门")
+        with self.assertRaises(ValueError):
+            sdk.set_channel_name(19, -1, "西门")
+        setter.assert_not_called()
+
+    def test_rename_channel_ui_waits_for_verified_device_write(self):
+        dev = DeviceConfig(name="测试设备")
+        sdk = SimulatedSDK()
+        sdk.set_channel_name = Mock()
+        win = MainWindow(sdk, Mock(spec=ConfigStore), AppConfig(devices=[dev], auto_connect_on_start=False))
+        self.addCleanup(win.close)
+        win._on_connect_all()
+        manager = win.device_manager
+        session = manager.get_session(dev.id)
+        self._wait_until(lambda: (dev.id, 33) in win._channel_items and bool(sdk.live))
+        self.assertEqual(win._channel_items[dev.id, 33].text(0), "通道1")
+        with (patch.object(win, "_require_manage_password", return_value=True),
+              patch("app.ui.main_window.QInputDialog.getText", return_value=("东门", True)),
+              patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as confirm):
+            win._edit_channel_name(dev, session.user_id, 33)
+            sdk.set_channel_name.assert_not_called()
+            confirm.return_value = QMessageBox.StandardButton.Yes
+            win._edit_channel_name(dev, session.user_id, 33)
+            self._wait_until(lambda: session.channel(33).name == "东门")
+        self.assertEqual(manager._watches[dev.id].login.channels[0].name, "东门")
+        self.assertEqual(win.video_grid.slots[0].title_label.text(), "东门")
+        self._wait_until(lambda: win._channel_items[dev.id, 33].text(0) == "东门")
+        sdk.set_channel_name.side_effect = RuntimeError("权限不足")
+        with patch.object(QMessageBox, "warning") as warning:
+            manager.rename_channel(dev.id, session.user_id, 33, "西门")
+            self._wait_until(lambda: warning.called)
+        self.assertEqual(session.channel(33).name, "东门")
+
     def test_hik_channel_motion_reports_unsupported_channel(self) -> None:
         sdk = HikSDK()
         sdk._dll = Mock()
@@ -409,8 +517,7 @@ class TestSurveillanceClient(unittest.TestCase):
                 grid_size=9,
                 stream_type=0,
                 manage_password=hash_password("manage-password"),
-                wall_access_enabled=True,
-                wall_layouts=[wall],
+                views=[wall], viewers=(Viewer("id", "guard", wall.password_hash, True, (), 0, ((device.id, 1),)),),
             )
             store.save(cfg)
             content = store.config_path.read_bytes()
@@ -424,9 +531,10 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual(len(loaded.devices), 1)
             self.assertEqual(loaded.devices[0].password, secret)
             self.assertEqual(loaded.devices[0].name, "测试录像机")
-            self.assertTrue(loaded.wall_access_enabled)
+            self.assertTrue(loaded.account_mode)
             self.assertEqual(loaded.manage_password, cfg.manage_password)
-            self.assertEqual(loaded.wall_layouts, [wall])
+            self.assertEqual(loaded.views, [replace(wall, password_hash="")])
+            self.assertEqual(loaded.viewers[0].password_hash, wall.password_hash)
 
     def test_startup_mode_log_retention_and_stream_preferences_roundtrip(self) -> None:
         cfg = AppConfig()
@@ -479,19 +587,10 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual((saved.hd_limit, saved.split_minutes, saved.substream_timeout), (2, 30, 2.5))
             win = MainWindow(SimulatedSDK(), store, cfg)
             self.addCleanup(win.close)
-            wall = WallLayout("id", "screen", hash_password("viewer"), (WallChannel("cam", 33, "A"),))
             draft = SecurityDialog(replace(cfg), win, store=store)
             self.addCleanup(draft.deleteLater)
-
-            def create(editor):
-                editor._commit([wall])
-
-            with patch.object(WallManagerDialog, "exec", create), patch.object(store, "save") as save:
-                draft.layout_button.click()
-                self.assertEqual(draft.wall_choice.currentText(), "screen")
-                self.assertEqual(cfg.wall_layouts, [])
-                draft.reject()
-                save.assert_not_called()
+            self.assertFalse(hasattr(draft, "layout_button"))
+            self.assertFalse(hasattr(win, "walls_btn"))
 
     def test_session_guards_and_download_exit(self):
         win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), AppConfig(auto_connect_on_start=False,
@@ -739,7 +838,7 @@ class TestSurveillanceClient(unittest.TestCase):
             store.config_path.unlink()
             initialized = store.load()
             self.assertEqual(initialized.devices, [])
-            self.assertEqual(initialized.wall_layouts, [])
+            self.assertEqual(initialized.views, [])
             self.assertEqual(initialized.manage_password, "")
             self.assertTrue(store.config_path.is_file())
 
@@ -765,7 +864,8 @@ class TestSurveillanceClient(unittest.TestCase):
             device = DeviceConfig(name="测试录像机", host="192.0.2.64", password="device-secret")
             wall = WallLayout("wall", "测试大屏", hash_password("wall-pass"), (WallChannel(device.id, 1, "入口"),))
             config = AppConfig(
-                devices=[device], wall_layouts=[wall], wall_access_enabled=True,
+                devices=[device], views=[wall],
+                viewers=(Viewer("id", "guard", wall.password_hash, True, (), 0, ((device.id, 1),)),),
                 manage_password=hash_password("admin-pass"), capture_dir="source-only-captures",
             )
             source.export_portable(backup, config, password)
@@ -774,8 +874,9 @@ class TestSurveillanceClient(unittest.TestCase):
                 self.assertNotIn(secret.encode("utf-8"), encrypted)
             imported = target.read_portable(backup, password)
             self.assertEqual(imported.devices, [device])
-            self.assertEqual(imported.wall_layouts, [wall])
-            self.assertTrue(imported.wall_access_enabled)
+            self.assertEqual(imported.views, [replace(wall, password_hash="")])
+            self.assertEqual(imported.viewers[0].password_hash, wall.password_hash)
+            self.assertTrue(imported.account_mode)
             self.assertEqual(imported.manage_password, config.manage_password)
             self.assertEqual(imported.capture_dir, str(target.default_capture_dir()))
             self.assertFalse(target.config_path.exists())
@@ -877,8 +978,9 @@ class TestSurveillanceClient(unittest.TestCase):
     def test_auto_preview_64_and_fullscreen_escape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = ConfigStore(Path(tmp))
-            cfg = AppConfig(devices=[DeviceConfig(name="测试设备", channel_remarks={"34": "入口", "35": "质检区"})], auto_connect_on_start=False)
+            cfg = AppConfig(devices=[DeviceConfig(name="测试设备")], auto_connect_on_start=False)
             sdk = SimulatedSDK()
+            sdk.names = {34: "入口"}
             win = MainWindow(sdk, store, cfg)
             try:
                 win.show()
@@ -978,9 +1080,10 @@ class TestSurveillanceClient(unittest.TestCase):
     def test_playback_ignores_an_earlier_camera_query(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = ConfigStore(Path(tmp))
-            cfg = AppConfig(devices=[DeviceConfig(name="测试设备", channel_remarks={"34": "入口", "35": "质检区"})], auto_connect_on_start=False)
+            cfg = AppConfig(devices=[DeviceConfig(name="测试设备")], auto_connect_on_start=False)
             dev = cfg.devices[0]
             sdk = SimulatedSDK()
+            sdk.names = {35: "质检区"}
             win = MainWindow(sdk, store, cfg)
             try:
                 win._on_connect_all()
@@ -1633,7 +1736,7 @@ class TestSurveillanceClient(unittest.TestCase):
             finally:
                 win.close()
 
-    def test_hik_default_stream_ids_are_replaced_when_channel_remarks_become_available(self) -> None:
+    def test_hik_default_stream_ids_are_replaced_when_channel_names_become_available(self) -> None:
         sdk = HikSDK()
         sdk._dll = Mock()
         sdk._initialized = True
@@ -2384,12 +2487,13 @@ class TestSurveillanceClient(unittest.TestCase):
     def test_hidden_channels_offline_filter_and_restore(self):
         from app.ui.hidden_channels import HiddenChannelsDialog
 
-        a = DeviceConfig(name="前门", hidden_channels=(33, 34), channel_remarks={"34": "出口"})
+        a = DeviceConfig(name="前门", hidden_channels=(33, 34))
         b = DeviceConfig(name="后门", hidden_channels=(34,), enabled=False)
         cfg = AppConfig(devices=[a, b], auto_connect_on_start=False)
         store = Mock(spec=ConfigStore)
         win = MainWindow(SimulatedSDK(), store, cfg)
         self.addCleanup(win.close)
+        win.device_manager.get_session(a.id).channels = [ChannelInfo(34, "出口")]
         dialog = HiddenChannelsDialog(win)
         self.assertEqual(dialog.tree.topLevelItemCount(), 2)
         self.assertEqual(dialog.rows[b.id, 34].text(3), "已停用")
@@ -2499,14 +2603,14 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual(win2.video_grid.grid_size, 16)
 
     def test_p0_search_hide_restore_and_persistence(self):
-        dev = DeviceConfig(name="机房", host="192.0.2.10", channel_remarks={"33":"车间入口"})
+        dev = DeviceConfig(name="机房", host="192.0.2.10")
         cfg = AppConfig(devices=[dev], auto_connect_on_start=False, hide_motion_grid=False)
         sdk = SimulatedSDK()
         win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
         self.addCleanup(win.close)
         session = win.device_manager.get_session(dev.id)
         session.status, session.user_id = "online", 1
-        session.channels = [ChannelInfo(33, "East", display_index=1), ChannelInfo(34, "West", display_index=2)]
+        session.channels = [ChannelInfo(33, "East 车间入口", display_index=1), ChannelInfo(34, "West", display_index=2)]
         win._active_device_id = dev.id
         win._rebuild_device_tree()
         first, second = (win._channel_items[dev.id,i] for i in (33,34))
@@ -2540,99 +2644,144 @@ class TestSurveillanceClient(unittest.TestCase):
         wall = WallLayout("a", "厂区", "", refs, grid_size=4)
         second = replace(wall, id="b", name="库房")
         user = Viewer("id1", "guard", hash_password("guard-pass", iterations=10), True,
-                      (("a", dev.id, 33), ("b", dev.id, 34)))
+                      (), 0, ((dev.id, 33),), "a")
         return AppConfig(devices=[dev, other], manage_password=hash_password("admin-pass", iterations=10),
-                         wall_access_enabled=True, account_mode=True, viewers=(user,),
-                         wall_layouts=[wall, second], auto_connect_on_start=False)
+                         account_mode=True, viewers=(user,),
+                         views=[wall, second], auto_connect_on_start=False)
 
-    def test_viewer_intersection_and_login(self):
-        from app.config import permitted_walls
-        from app.ui.accounts import AccountLogin
-        cfg = self._account_fixture()
-        user = cfg.viewers[0]
-        first, second = permitted_walls(cfg, user)
-        self.assertEqual(first.positions, (cfg.wall_layouts[0].channels[0], None, None))
-        self.assertEqual(second.positions, (None, cfg.wall_layouts[1].channels[1], None))
-        login = AccountLogin(cfg)
-        login.name.setText("guard")
-        login.password.setText("admin-pass")
-        login.submit()
-        self.assertFalse(login.result())
-        login.password.setText("guard-pass")
-        with patch("app.ui.accounts.QInputDialog.getItem", return_value=("库房", True)):
-            login.submit()
-        self.assertEqual(login.wall, second)
-        self.assertTrue(login.result())
-        cfg.devices[0].enabled = False
-        self.assertFalse(permitted_walls(cfg, user))
-        cfg.devices[0].enabled = True
-        cfg.viewers = (replace(user, enabled=False),)
-        self.assertFalse(permitted_walls(cfg, user))
-        login = AccountLogin(cfg)
-        login.name.setText("guard")
-        login.password.setText("guard-pass")
-        login.submit()
-        self.assertFalse(login.result())
-        login.name.setText("admin")
-        login.password.setText("admin-pass")
-        login.submit()
-        self.assertTrue(login.result())
-        self.assertIsNone(login.wall)
-
-    def test_account_store_and_session_revocation(self):
-        from app.ui.accounts import AccountLogin
-        cfg = self._account_fixture()
-        cfg.wall_layouts = cfg.wall_layouts[:1]
+    def test_personal_view_isolated_filtered_and_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = ConfigStore(Path(tmp))
+            cfg = self._account_fixture()
+            dev = cfg.devices[0]
+            user = replace(cfg.viewers[0], channels=((dev.id, 33), (dev.id, 34)))
+            cfg.viewers = (user, replace(user, id="two", name="other"))
             store.save(cfg)
-            def run(dialog):
-                dialog.name.setText("guard")
-                dialog.password.setText("guard-pass")
-                dialog.submit()
-                return dialog.result()
-            with patch.object(AccountLogin, "exec", run):
-                scoped, wall, status = load_session(store)
-            self.assertEqual(status, 0)
-            self.assertTrue(store.session_current())
-            self.assertFalse(scoped.viewers)
-            self.assertFalse(scoped.manage_password)
-            self.assertEqual(scoped.devices, cfg.devices[:1])
-            sdk = SimulatedSDK()
-            window = WallWindow(sdk, scoped, wall, session_current=store.session_current)
-            self.addCleanup(window.close)
-            window.show()
-            self._wait_until(lambda: len(sdk.live) == 1)
-            dev_id = scoped.devices[0].id
-            uid = window._session(dev_id).user_id
-            self.assertTrue(window._can_preview(dev_id, uid, 33))
-            window.grid.toggle_sound(0)
-            self.assertFalse(window.grid.sound_is_pending())
-            self.assertIsNone(window.grid.capture_slot(0))
-            self.assertFalse(window._can_preview(dev_id, uid, 34))
-            self.assertFalse(window._can_preview(cfg.devices[1].id, uid, 33))
-            store.save(replace(cfg, viewers=()))
-            self.assertFalse(window._can_preview(dev_id, uid, 33))
-            self._wait_until(lambda: window._closing and not sdk.live)
+            cfg = store.load()
+            user, other = cfg.viewers
+            before = store.config_path.read_bytes()
+            item = replace(cfg.views[0], channels=cfg.views[0].channels[:2], empty_slots=(1,),
+                           rotation_seconds=15, start_fullscreen=True)
+            store.save_personal_view(user, item)
+            self.assertEqual(store.config_path.read_bytes(), before)
+            self.assertIsNone(store.load_personal_view(other, cfg.devices))
+            with self.assertRaises(ValueError):
+                store.save_personal_view(user, cfg.views[0])
+            saved = store.load_personal_view(user, cfg.devices)
+            self.assertTrue(saved.start_fullscreen)
+            self.assertEqual(saved.rotation_seconds, 15)
+            limited = replace(user, channels=((dev.id, 34),))
+            filtered = store.load_personal_view(limited, cfg.devices)
+            self.assertEqual([c.channel_no if c else None for c in filtered.positions], [None, None, 34])
+            self.assertIsNone(store.load_personal_view(replace(user, channels=()), cfg.devices))
+            store.save_personal_view(user, None)
+            self.assertIsNone(store.load_personal_view(user, cfg.devices))
+            store.save(cfg)
+            with self.assertRaises(ValueError):
+                store.save_personal_view(user, item)
 
-    def test_account_activation_and_prevent_downgrade(self):
+    def test_personal_view_editor_login_and_default_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            store.save(self._account_fixture())
+            cfg = store.load()
+            user = cfg.viewers[0]
+
+            def launch():
+                win = MainWindow(SimulatedSDK(), store, client_config(cfg, user), viewer=user)
+                self.addCleanup(win.close)
+                self.addCleanup(setattr, win.views, "dirty", False)
+                win.show()
+                self._wait_until(lambda: win.views.current is not None)
+                return win
+
+            win = launch()
+            self.assertFalse(win.views.save_button.isHidden())
+            self.assertFalse(win.can_manage)
+            win.views.edit(2, "swap", 0)
+            with patch.object(ViewEditor, "exec", lambda e: (e._save(), e.result())[1]):
+                self.assertTrue(win.views.save())
+            self.assertTrue(store.session_current())
+            self.assertEqual(win.config.views[0].positions[0].channel_no, 33)
+            win.close()
+            restored = launch()
+            self.assertEqual(restored.views.current, restored.views.personal)
+            self.assertEqual(restored.views.current.positions[2].channel_no, 33)
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                restored.views.clear_personal()
+            restored.close()
+            default = launch()
+            self.assertEqual(default.views.current.id, "a")
+            default.close()
+
+    def test_legacy_wall_permissions_migrate_once(self):
+        import json
+        from dataclasses import asdict
         cfg = self._account_fixture()
-        wall = replace(cfg.wall_layouts[0], password_hash=hash_password("old-pass", iterations=10))
-        legacy = AppConfig(devices=cfg.devices, manage_password=cfg.manage_password,
-                           wall_layouts=[wall], wall_access_enabled=True)
+        store = ConfigStore()
+        dev = cfg.devices[0]
+        raw = json.loads(store._encode_config(cfg, include_local_paths=False))
+        wall = replace(cfg.views[0], source_view="a", start_fullscreen=True, rotation_seconds=15)
+        raw["wall_layouts"] = [asdict(wall)]
+        raw["viewers"][0].update(level=-1, channels=[[dev.id, 34]],
+                                  grants=[["a", dev.id, 33], ["a", dev.id, 99], ["gone", dev.id, 34]])
+        migrated = store._decode_config(json.dumps(raw).encode())
+        user = migrated.viewers[0]
+        self.assertEqual((user.level, user.channels), (0, ((dev.id, 33),)))
+        self.assertNotEqual(user.startup_view, "a")
+        projected = client_config(migrated, user)
+        target = projected.collection(projected.startup_view)
+        self.assertEqual(target.positions, (wall.channels[0], None, None))
+        self.assertTrue(target.start_fullscreen)
+        self.assertEqual(target.rotation_seconds, 15)
+        encoded = store._encode_config(migrated, include_local_paths=False)
+        self.assertNotIn("wall_layouts", json.loads(encoded))
+        self.assertEqual(store._decode_config(encoded).viewers, migrated.viewers)
+        raw.update(account_mode=False, wall_access_enabled=True, viewers=[], wall_layouts=[dict(asdict(wall), password_hash=user.password_hash)])
+        legacy = store._decode_config(json.dumps(raw).encode())
+        self.assertEqual(legacy.viewers[0].password_hash, user.password_hash)
+        self.assertEqual(legacy.viewers[0].level, 0)
+
+    def test_deleted_view_does_not_restore_grants_or_startup(self):
+        from app.config import prune_grants
+        cfg = self._account_fixture()
+        user, = prune_grants(cfg.viewers, cfg.views[1:], cfg.devices)
+        self.assertEqual(user.startup_view, "")
+        self.assertEqual(user.channels, cfg.viewers[0].channels)
+        user, = prune_grants((user,), cfg.views, cfg.devices[1:])
+        self.assertFalse(user.channels)
+        cfg.viewers = (user,)
+        with self.assertRaises(ValueError):
+            client_config(cfg, user)
+
+    def test_named_view_fullscreen_rotation_and_empty_slots(self):
+        cfg = self._account_fixture()
+        user = replace(cfg.viewers[0], channels=tuple((c.device_id, c.channel_no) for c in cfg.views[0].channels[:2]))
+        cfg.viewers = (user,)
+        cfg.views[0] = replace(cfg.views[0], grid_size=1, rotation_seconds=15, start_fullscreen=True)
+        scoped = client_config(cfg, user)
+        win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), scoped, viewer=user)
+        self.addCleanup(win.close)
+        win.show()
+        self._wait_until(lambda: win.views.current is not None)
+        self.assertTrue(win.isFullScreen())
+        self.assertEqual(win.patrol.mode, "pages")
+        self.assertEqual(win.patrol.timer.interval(), 15000)
+        self.assertEqual(len(scoped.devices), 1)
+        self.assertEqual(scoped.views[0].page_count, 2)
+        win.patrol.tick()
+        self.assertEqual(win.video_grid.current_page, 1)
+        win.patrol.stop()
+        self.assertFalse(win.patrol.timer.isActive())
+
+
+    def test_account_only_and_prevent_downgrade(self):
+        legacy = self._account_fixture()
         store = Mock(spec=ConfigStore)
         dialog = SecurityDialog(legacy, store=store)
-        dialog.account_mode.setChecked(True)
-        dialog.viewers = cfg.viewers
-        with patch("app.ui.password_dialog.QInputDialog.getText", return_value=("bad", True)), patch.object(QMessageBox, "warning"):
-            dialog._save()
-        self.assertFalse(legacy.account_mode)
-        with patch("app.ui.password_dialog.QInputDialog.getText", return_value=("admin-pass", True)):
-            dialog._save()
-        self.assertTrue(legacy.account_mode)
-        self.assertFalse(legacy.wall_layouts[0].password_hash)
-        dialog = SecurityDialog(legacy, store=store)
-        self.assertFalse(dialog.account_mode.isEnabled())
+        self.addCleanup(dialog.close)
+        for name in ("account_mode", "level_box", "wall_access", "open_edit", "open_off", "reset_wall_button"):
+            self.assertFalse(hasattr(dialog, name))
         self.assertFalse(dialog.remove_manage_button.isEnabled())
         store.read_portable.return_value = AppConfig()
         with (patch("app.ui.password_dialog.QFileDialog.getOpenFileName", return_value=("backup.qrconfig", "")),
@@ -2641,25 +2790,6 @@ class TestSurveillanceClient(unittest.TestCase):
             dialog._import_config()
         warn.assert_called_once()
         store.save.assert_not_called()
-
-    def test_grants_are_not_restored_after_channel_readd(self):
-        from app.config import permitted_walls
-        from app.ui.accounts import ViewerEditor, ViewerManager
-        cfg = self._account_fixture()
-        security = SecurityDialog(cfg)
-        manager = ViewerManager(cfg, security)
-        editor = ViewerEditor(manager, cfg.viewers[0])
-        editor.tree.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
-        editor.submit()
-        self.assertEqual(len(editor.user.grants), 4)
-        self.assertEqual(len(cfg.viewers[0].grants), 2)
-        original = cfg.wall_layouts
-        wall = original[0]
-        draft = WallManagerDialog(cfg, None, Mock())
-        draft._commit([replace(wall, channels=wall.channels[1:]), original[1]])
-        draft._commit(original)
-        self.assertEqual([w.id for w in permitted_walls(cfg, cfg.viewers[0])], ["b"])
-        self.assertFalse(permitted_walls(cfg, replace(cfg.viewers[0], enabled=False)))
 
     def test_invalid_viewer_config_fails_closed(self):
         import json
@@ -2681,7 +2811,7 @@ class TestSurveillanceClient(unittest.TestCase):
         dialog._save()
         self.assertEqual(cfg.substream_timeout, 10)
 
-    def test_five_tabs_preset_and_wall_draft(self):
+    def test_five_tabs_preset_and_single_view_editor(self):
         cfg = AppConfig(manage_password=hash_password("pass", iterations=10))
         dialog = SecurityDialog(cfg, store=Mock())
         self.assertEqual(dialog.presets.count(), 2)
@@ -2690,9 +2820,8 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual(dialog.presets.currentData(), ("compatible", 15))
         self.assertEqual(dialog.timeouts["first_frame_timeout"].value(), 8)
         self.assertEqual(dialog.picture_tabs.count(), 3)
-        draft = WallManagerDialog(cfg, None, Mock())
-        draft._commit([self._account_fixture().wall_layouts[0]])
-        self.assertFalse(cfg.wall_access_enabled)
+        self.assertFalse(hasattr(dialog, "wall_page"))
+        self.assertFalse(cfg.account_mode)
 
     def test_patrol_route_order_skips_disabled_preserves_startup(self):
         from app.ui.patrol import PatrolDialog
@@ -2912,6 +3041,129 @@ class TestSurveillanceClient(unittest.TestCase):
 
         dahua._dll.CLIENT_GetNewDevConfig.side_effect = read
         self.assertEqual(dahua.query_substreams(2, [ChannelInfo(0, "a"), ChannelInfo(1, "b")]), {1: False})
+
+    def test_aspect_menu_and_legacy_config(self):
+        from app.config import ASPECT_MODES
+        store = ConfigStore()
+        self.assertEqual(store._decode_config(b"{}").aspect_mode, "original")
+        for mode in ASPECT_MODES:
+            cfg = AppConfig(aspect_mode=mode)
+            dialog = SecurityDialog(cfg)
+            self.addCleanup(dialog.deleteLater)
+            self.assertEqual(dialog.aspect_modes.checkedAction().data(), mode)
+            self.assertEqual(dialog.aspect_choice.text(), dialog.aspect_modes.checkedAction().text())
+            self.assertEqual(len(dialog.aspect_choice.menu().actions()[-1].menu().actions()), 3)
+            dialog._save()
+            encoded = store._encode_config(cfg, include_local_paths=False)
+            self.assertEqual(store._decode_config(encoded).aspect_mode, mode)
+        cfg = AppConfig()
+        dialog = SecurityDialog(cfg)
+        self.addCleanup(dialog.deleteLater)
+        action = next(a for a in dialog.aspect_modes.actions() if a.data() == "encoded")
+        action.trigger()
+        self.assertEqual(dialog.aspect_choice.text(), "按编码分辨率")
+        self.assertEqual(cfg.aspect_mode, "original")
+        dialog._save()
+        self.assertEqual(cfg.aspect_mode, "encoded")
+
+    def test_aspect_main_reference_and_exceptions(self):
+        from app.video_aspect import StreamSize, VideoAspect, display_ratio
+        main = StreamSize(1920, 1080)
+        sub = StreamSize(704, 576)
+        info = VideoAspect(1, 33, 1, main, sub)
+        self.assertEqual(info.choose()[0], 16/9)
+        self.assertEqual(replace(info, main=StreamSize(1280, 960)).choose()[0], 4/3)
+        self.assertEqual(replace(info, main=None).choose()[0], 16/9)
+        self.assertEqual(replace(info, main=None, sub=StreamSize(640, 480)).choose()[0], 4/3)
+        self.assertEqual(replace(info, main=None, sub=replace(sub, display=4/3)).choose()[0], 4/3)
+        self.assertEqual(info.choose("encoded")[0], 704/576)
+        self.assertEqual(replace(info, main=None).choose("encoded")[0], 704/576)
+        self.assertEqual(replace(info, sub=None).choose("encoded")[0], 16/9)
+        self.assertEqual(replace(info, main=StreamSize(1080, 1920)).choose()[0], 9/16)
+        self.assertEqual(replace(info, sub=StreamSize(480, 480)).choose()[0], 1)
+        self.assertEqual(replace(info, main=None, sub=None).choose()[0], 16/9)
+        self.assertEqual(replace(info, sub=StreamSize(360, 640)).choose()[0], 9/16)
+        self.assertEqual(replace(info, sub=replace(sub, display=display_ratio("4:3"))).choose()[0], 4/3)
+        self.assertEqual(replace(info, main=replace(main, display=display_ratio("4/3"))).choose()[0], 4/3)
+        for malformed in (None, "0:0", "16", -1, "1:100", "1:2:3"):
+            self.assertIsNone(display_ratio(malformed))
+
+    def test_aspect_cache_partial_failure_restart_and_stream_switch(self):
+        from app.hcnetsdk import StreamFlags
+        sdk = SimulatedSDK()
+        manager = DeviceManager(sdk)
+        self.addCleanup(manager.shutdown)
+        session = manager.get_session("A")
+        session.user_id, session.status = 5, "online"
+        session.channels = [ChannelInfo(33, "test")]
+        grid = VideoGridWidget(sdk, Path("."), grid_size=9)
+        self.addCleanup(grid.close)
+        self.addCleanup(grid.shutdown)
+        grid.configure_streams(AppConfig(detect_streams=False), manager)
+        manager.stream_info.connect(grid.accept_stream_info)
+        flags = StreamFlags()
+        flags.dimensions(33, 0, 1280, 960)
+        flags.dimensions(33, 1, 352, 288)
+        manager._accept_stream_info("A", 5, 0, flags, None)
+        grid.set_playlist_and_play([("A", "A", 5, 33, "test")])
+        slot = grid.slots[0]
+        self._wait_until(lambda: slot.assignment is not None)
+        self.assertEqual(slot.surface._ratio, 4/3)
+        partial = StreamFlags()
+        partial.dimensions(33, 1, 704, 576)
+        manager._accept_stream_info("A", 5, 0, partial, None)
+        self.assertTrue(manager.video_aspect("A", 5, 33, 0).main.cached)
+        manager._accept_stream_info("A", 5, 0, {}, None)
+        self.assertEqual(manager.video_aspect("A", 5, 33, 0, playback=True).choose()[0], 4/3)
+        self.assertIsNone(manager.video_aspect("A", 6, 33, 0).main)
+        with patch.object(slot.surface, "fit_video", wraps=slot.surface.fit_video) as fit:
+            for size, stream in ((16, 1), (9, 0), (16, 1)):
+                grid.set_grid_size(size)
+                self._wait_until(lambda: slot.assignment and slot.assignment.stream_type == stream)
+                self.assertEqual(slot.surface._ratio, 4/3)
+            self.assertTrue(fit.called)
+            self.assertTrue(all(call.kwargs["aspect"].choose()[0] == 4/3 for call in fit.call_args_list))
+        fresh = StreamFlags()
+        fresh.dimensions(33, 0, 1920, 1080)
+        manager._accept_stream_info("A", 5, 0, fresh, object())
+        self.assertEqual(slot.surface._ratio, 4/3)
+        manager._accept_stream_info("A", 5, 0, fresh, None)
+        self.assertEqual(slot.surface._ratio, 16/9)
+        manager.disconnect_device("A")
+        self.assertFalse(session.video_sizes)
+
+    def test_aspect_geometry_and_debug_trace(self):
+        from app import diagnostics
+        from app.ui.video_surface import VideoSurface
+        from app.video_aspect import StreamSize, VideoAspect
+        from PySide6.QtWidgets import QWidget, QVBoxLayout
+        stage = QWidget()
+        self.addCleanup(stage.close)
+        stage.resize(302, 168)
+        layout = QVBoxLayout(stage)
+        layout.setContentsMargins(0, 0, 0, 0)
+        surface = VideoSurface(stage)
+        layout.addWidget(surface)
+        stage.show()
+        info = VideoAspect(2, 33, 1, StreamSize(1920, 1080), StreamSize(704, 576))
+        with patch.object(diagnostics, "_sink", Mock()) as sink:
+            surface.fit_video("original", aspect=info)
+            QApplication.processEvents()
+            self.assertLessEqual(stage.contentsMargins().left(), 2)
+            with patch.object(surface, "_fit", wraps=surface._fit) as fit:
+                surface.fit_video("original", aspect=info)
+                fit.assert_not_called()
+            surface._trace_geometry()
+            surface._trace_geometry()
+            sink.write.assert_called_once()
+            for value in ("主码流参考", "1920×1080", "704×576", "1.2222", "1.7778", "302×168", "视频区域"):
+                self.assertIn(value, sink.write.call_args.args[1])
+            surface.fit_video("encoded", aspect=info)
+            self.assertEqual(stage.contentsMargins().left(), 48)
+            surface.fit_video("4:3", aspect=info)
+            self.assertEqual(stage.contentsMargins().left(), 39)
+            surface.fit_video("stretch", aspect=info)
+            self.assertEqual(stage.contentsMargins().left(), 0)
 
     def test_stream_details_keep_original_ratio_and_decode_vendor_rates(self):
         self.assertEqual(AppConfig().aspect_mode, "original")
@@ -3695,6 +3947,38 @@ class TestSurveillanceClient(unittest.TestCase):
                     win.close()
             self.assertNotIn(camera.host, (Path(tmp) / "tree.ini").read_text(encoding="utf8"))
 
+    def test_dahua_page_change_retains_only_intentional_stops(self):
+        from app.ui.video_grid import _PreviewStart
+        device = DeviceConfig(name="NVR", vendor="dahua", device_kind="recorder")
+        cfg = AppConfig(devices=[device], auto_connect_on_start=False)
+        win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), cfg)
+        self.addCleanup(win.close)
+        session = win.device_manager.get_session(device.id)
+        session.status, session.user_id = "online", 7
+        session.channels = [ChannelInfo(0, "CH1", status_known=False)]
+        grid = win.video_grid
+        item = (device.id, "NVR", 7, 0, "CH1")
+        def status():
+            win._rebuild_device_tree()
+            return win._channel_items[device.id, 0].text(1)
+        def stop(reason):
+            grid._preview_requests[0] = _PreviewStart(item, 1, 0, 0, ready=True)
+            self.assertEqual(status(), "在线")
+            grid.stop_slot(0, reason)
+
+        stop("数据中断")
+        self.assertEqual(status(), "状态未知")
+        stop("翻页或通道变更")
+        self.assertEqual(status(), "在线")
+        with patch("app.ui.main_window.monotonic", return_value=float("inf")):
+            win._expire_streams()
+        self.assertEqual(status(), "状态未知")
+        stop("切换画面")
+        session.status = "offline"
+        win._on_device_updated(device.id)
+        self.assertFalse(win._recent_streams)
+        self.assertEqual(status(), "离线")
+
     def test_unknown_camera_login_and_recorder_reception(self):
         from app.ui.video_grid import _PreviewStart
         device = DeviceConfig(name="IPC", host="192.0.2.31", vendor="dahua")
@@ -4382,71 +4666,35 @@ class TestSurveillanceClient(unittest.TestCase):
             )
             admin = MainWindow(SimulatedSDK(), store, config)
             try:
-                editor = WallEditor(config, admin.device_manager, None, admin)
+                editor = ViewEditor(config, admin.device_manager, None, admin)
                 editor._connect_device()
                 self._wait_until(lambda: editor.available.count() > 2)
                 editor._add_channel(editor.available.item(2))
                 editor._add_channel(editor.available.item(0))
                 editor._add_channel(editor.available.item(2))
                 editor.name.setText("生产大屏")
-                with patch("app.ui.wall_dialog.QMessageBox.warning") as warning:
-                    editor.password.setText("admin-password")
-                    editor.confirm.setText("admin-password")
-                    editor._save()
-                    warning.assert_called_once()
-                editor.password.setText("production-password")
-                editor.confirm.setText("production-password")
                 editor._save()
                 production = editor.result_layout
                 self.assertEqual([ref.channel_no for ref in production.channels], [35, 33])
-                warehouse = WallLayout("warehouse", "仓库大屏", hash_password("warehouse-password", iterations=10),
-                                       (WallChannel(device.id, 36, "仓库入口"),))
-                config.wall_access_enabled = True
-                config.wall_layouts = [production, warehouse]
+                config.views = [production]
                 store.save(config)
-                saved = store.load()
-                self.assertEqual(saved.wall_layouts, [production, warehouse])
-
-                def submit(index, password):
-                    def run(prompt):
-                        prompt.login_combo.setCurrentIndex(index)
-                        prompt.password_edit.setText(password)
-                        prompt._submit()
-                        return prompt.result()
-
-                    with patch.object(_PasswordPrompt, "exec", run):
-                        return request_session(None, saved)
-
-                self.assertEqual(submit(0, "production-password"), (False, None))
-                self.assertEqual(submit(2, "production-password"), (False, None))
-                self.assertEqual(submit(1, "production-password"), (True, production))
-                self.assertEqual(submit(2, "warehouse-password"), (True, warehouse))
-                self.assertEqual(submit(0, "admin-password"), (True, None))
-                with patch("main.request_session", return_value=(True, production)):
-                    scoped, wall, code = load_session(store)
-                self.assertEqual((wall, code), (production, 0))
-                self.assertEqual([device_config.id for device_config in scoped.devices], [device.id])
-                self.assertFalse(scoped.manage_password)
-                self.assertFalse(scoped.wall_layouts)
-                saved.wall_layouts.clear()
-                store.save(saved)
-                self.assertTrue(store.load().wall_access_enabled)
+                self.assertEqual(store.load().views, [production])
             finally:
                 admin.close()
 
-    def test_wall_copy_filter_and_replace_keep_positions_and_require_new_password(self):
-        dev = DeviceConfig(name="仓库", channel_remarks={"34": "东门"})
+    def test_wall_copy_filter_and_replace_keep_positions_without_password(self):
+        dev = DeviceConfig(name="仓库")
         manager = DeviceManager(SimulatedSDK())
         self.addCleanup(manager.shutdown)
         session = manager.get_session(dev.id)
         session.status = "online"
-        session.channels = [ChannelInfo(n, f"IPC-{n}", display_index=n - 32) for n in (33, 34, 35)]
+        session.channels = [ChannelInfo(n, "东门 IPC-34" if n == 34 else f"IPC-{n}", display_index=n - 32) for n in (33, 34, 35)]
         wall = WallLayout("a", "生产", hash_password("first-password", iterations=10),
                           (WallChannel(dev.id, 33, "a"), WallChannel(dev.id, 35, "b")), 1, 1, 15)
-        cfg = AppConfig(devices=[dev], wall_layouts=[wall], manage_password=hash_password("admin", iterations=10))
-        editor = WallEditor(cfg, manager, None, template=wall)
+        cfg = AppConfig(devices=[dev], views=[wall], manage_password=hash_password("admin", iterations=10))
+        editor = ViewEditor(cfg, manager, None, template=wall)
         self.addCleanup(editor.close)
-        self.assertEqual(editor.password.text(), "")
+        self.assertFalse(hasattr(editor, "password"))
         self.assertEqual(editor.stream.currentData(), 1)
         self.assertTrue(editor.rotate.isChecked())
         self.assertEqual(editor.interval.value(), 15)
@@ -4462,83 +4710,12 @@ class TestSurveillanceClient(unittest.TestCase):
         editor.available.setCurrentRow(1)
         editor.replace_button.click()
         self.assertEqual([r.channel_no for r in editor._ordered_channels()], [34, 35])
-        editor.password.setText("first-password")
-        editor.confirm.setText("first-password")
-        with patch.object(QMessageBox, "warning") as warning:
-            editor._save()
-            warning.assert_called_once()
-            self.assertIsNone(editor.result_layout)
-        editor.password.setText("second-password")
-        editor.confirm.setText("second-password")
         editor._save()
         copied = editor.result_layout
         self.assertNotEqual(copied.id, wall.id)
-        self.assertTrue(verify_password("second-password", copied.password_hash))
+        self.assertFalse(copied.password_hash)
         self.assertEqual((copied.page_count, copied.rotation_seconds, copied.stream_type), (2, 15, 1))
         self.assertEqual(wall.channels[0].channel_no, 33)
-
-    def test_wall_admin_preview_reuses_login_and_rotates_only_when_not_zoomed(self):
-        sdk = SimulatedSDK()
-        dev = DeviceConfig(name="NVR", host="one")
-        cfg = AppConfig(devices=[dev], grid_size=1, auto_connect_on_start=False, auto_stream_grid=4)
-        win = MainWindow(sdk, Mock(), cfg)
-        self.addCleanup(win.close)
-        win._connect_initial_recorder()
-        self._wait_until(lambda: len(sdk.live) == 1)
-        before = dict(sdk.live)
-        wall = WallLayout("w", "预览", "unused",
-                          tuple(WallChannel(dev.id, n, str(n)) for n in range(33, 38)), 4, AUTO_STREAM, 30)
-        preview = WallWindow(sdk, cfg, wall, parent=win, admin_manager=win.device_manager)
-        self.addCleanup(preview.close)
-        preview.show()
-        self._wait_until(lambda: len(sdk.live) == 5 and preview.grid.slots[0].assignment is not None)
-        self.assertEqual(sdk.logins, ["one"])
-        self.assertEqual(preview.online_label.text(), "通道在线 5/5")
-        self.assertEqual(preview.grid.slots[0].assignment.stream_type, 1)
-        self.assertFalse(preview._can_preview(dev.id, 1, 38))
-        self.assertTrue(preview.rotation.isActive())
-        preview.grid.toggle_zoom(0)
-        preview._rotate_page()
-        self.assertEqual(preview.grid._current_page, 0)
-        preview.grid.exit_zoom()
-        preview.rotation_button.click()
-        preview._rotate_page()
-        self.assertEqual(preview.grid._current_page, 0)
-        preview.rotation_button.click()
-        preview._rotate_page()
-        self._wait_until(lambda: preview.grid.slots[0].assignment is not None
-                         and preview.grid.slots[0].assignment.channel_no == 37)
-        preview.close()
-        self.assertFalse(preview.rotation.isActive())
-        self.assertEqual(sdk.live, before)
-        self.assertTrue(win.device_manager.is_requested(dev.id))
-
-    def test_wall_deletion_guard_and_last_wall_login(self):
-        dev = DeviceConfig(name="网络录像机")
-        wall = WallLayout("id", "生产大屏", "unused", (WallChannel(dev.id, 33, "门口"),))
-        store = Mock()
-        cfg = AppConfig(devices=[dev], auto_connect_on_start=False, wall_layouts=[wall],
-                        wall_access_enabled=True, manage_password="configured")
-        win = MainWindow(SimulatedSDK(), store, cfg, admin_authenticated=True)
-        self.addCleanup(win.close)
-        with (patch.object(win, "_selected_device_id", return_value=dev.id),
-              patch.object(QMessageBox, "warning") as warning):
-            win._on_delete_selected_device()
-            self.assertIn("生产大屏", warning.call_args.args[2])
-            store.save.assert_not_called()
-        manager = WallManagerDialog(cfg, store, win.device_manager, win)
-        self.addCleanup(manager.close)
-        with (patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as confirm,
-              patch.object(QMessageBox, "warning")):
-            store.save.side_effect = OSError("unavailable")
-            manager._delete()
-            self.assertEqual(cfg.wall_layouts, [wall])
-            self.assertIn("管理密码", confirm.call_args.args[2])
-            store.save.side_effect = None
-            manager._delete()
-        self.assertEqual(cfg.wall_layouts, [])
-        self.assertTrue(cfg.wall_access_enabled)
-        self.assertTrue(store.save.call_args.args[0].wall_access_enabled)
 
     def test_settings_only_apply_after_storage_succeeds(self):
         cfg = AppConfig(grid_size=1, auto_connect_on_start=False)
@@ -4579,16 +4756,16 @@ class TestSurveillanceClient(unittest.TestCase):
             dev = DeviceConfig(host="NVR")
             wall = WallLayout("id", "大屏", hash_password("wall-pass", iterations=10),
                               (WallChannel(dev.id, 33, "门口"),), 4, AUTO_STREAM, 60)
-            cfg = AppConfig(devices=[dev], wall_layouts=[wall], auto_stream_grid=32, download_workers=1,
+            cfg = AppConfig(devices=[dev], views=[wall], auto_stream_grid=32, download_workers=1,
                             capture_dir="D:/images", export_dir="D:/recordings")
             path = Path(tmp) / "migration.qrconfig"
             store.export_portable(path, cfg, "test-password")
             saved = store.read_portable(path, "test-password")
-            self.assertEqual(saved.wall_layouts, [wall])
+            self.assertEqual(saved.views, [replace(wall, password_hash="")])
             self.assertEqual((saved.auto_stream_grid, saved.download_workers), (36, 1))
             self.assertEqual(saved.capture_dir, str(store.default_capture_dir()))
             self.assertEqual(saved.export_dir, str(store.default_export_dir()))
-            self.assertFalse(saved.wall_access_enabled)
+            self.assertFalse(saved.account_mode)
             legacy = store._decode_config(b"{}")
             self.assertEqual((legacy.auto_stream_grid, legacy.download_workers), (16, 2))
             for payload in (b'{"download_workers":3}', b'{"auto_stream_grid":true}'):
@@ -4596,189 +4773,12 @@ class TestSurveillanceClient(unittest.TestCase):
                     store._decode_config(payload)
             for bad in (replace(wall, rotation_seconds=1), replace(wall, stream_type=5)):
                 with self.assertRaises(ValueError):
-                    store._decode_config(store._encode_config(replace(cfg, wall_layouts=[bad]), include_local_paths=True))
+                    store._decode_config(store._encode_config(replace(cfg, views=[bad]), include_local_paths=True))
             duplicate = replace(dev, id="new", host=" nvr ")
             with self.assertRaisesRegex(ValueError, "重复"):
                 replace(cfg, devices=[dev, duplicate]).validate_migration()
             with self.assertRaisesRegex(ValueError, "重复"):
-                replace(cfg, wall_layouts=[wall, replace(wall, id="new")]).validate_migration()
-
-    def test_wall_prioritizes_visible_recorders_and_checks_session_on_page_change(self):
-        devices = [DeviceConfig(name=str(i), host=str(i)) for i in range(6)]
-        wall = WallLayout.from_dict({
-            "id": "wall", "name": "wall", "password_hash": "unused", "grid_size": 4,
-            "channels": [{"device_id": d.id, "channel_no": 33} for d in devices],
-        })
-        current = Mock(return_value=True)
-        window = WallWindow(SimulatedSDK(), AppConfig(devices=devices), wall, session_current=current)
-        self.addCleanup(window.close)
-        with patch.object(window.device_manager, "connect_all") as connect:
-            window._connect()
-            connect.assert_called_once_with(devices[:4])
-            current.return_value = False
-            window.grid.next_page()
-            connect.assert_called_once()
-            current.return_value = True
-            window._connect_visible()
-            connect.assert_called_with(devices[4:])
-            self.assertFalse(window._deferred)
-
-    def test_wall_only_connects_and_plays_authorized_channels(self) -> None:
-        hik, dahua = SimulatedSDK(), SimulatedSDK()
-        sdk = DeviceSDK(hik, dahua)
-        main = DeviceConfig(name="海康", host="hik")
-        secondary = DeviceConfig(name="大华", host="dahua", vendor="dahua")
-        unrelated = DeviceConfig(name="其他录像机", host="other")
-        payload = {
-            "id": "wall",
-            "name": "生产大屏",
-            "password_hash": "unused",
-            "grid_size": 0,
-            "channels": [
-                {"device_id": main.id, "channel_no": 34, "label": "车间"},
-                {"device_id": main.id, "channel_no": 200, "label": "离线通道"},
-                {"device_id": secondary.id, "channel_no": 33, "label": "产线"},
-            ],
-        }
-        wall = WallLayout.from_dict(payload)
-        for old_template in ("large_left", "large_top", "large_with_five"):
-            with self.subTest(old_template=old_template):
-                self.assertEqual(WallLayout.from_dict({**payload, "grid_template": old_template}), wall)
-        window = WallWindow(sdk, AppConfig(devices=[main, secondary, unrelated]), wall)
-        try:
-            window.show()
-            self._wait_until(lambda: window.grid.slots[0].assignment is not None
-                             and window.grid.slots[2].assignment is not None)
-            self.assertEqual(window.grid.grid_size, 4)
-            self.assertEqual(window.grid.grid_layout.getItemPosition(0), (0, 0, 1, 1))
-            self.assertEqual(hik.logins, ["hik"])
-            self.assertEqual(dahua.logins, ["dahua"])
-            self.assertEqual(window.grid.slots[0].assignment.channel_no, 34)
-            self.assertIsNone(window.grid.slots[1].assignment)
-            self.assertEqual(window.grid.slots[1].placeholder.text(), "离线")
-            self.assertEqual(window.grid.slots[2].assignment.channel_no, 33)
-            window.grid.toggle_zoom(1)
-            self.assertEqual(window.grid.grid_layout.count(), 1)
-            self.assertTrue(window.grid.exit_zoom())
-            self.assertEqual(window.grid.grid_layout.getItemPosition(0), (0, 0, 1, 1))
-            self.assertEqual(window.grid.slots[1].placeholder.text(), "离线")
-            first = window.device_manager.get_session(main.id).user_id
-            second = window.device_manager.get_session(secondary.id).user_id
-            self.assertFalse(window.grid.play_in_slot(0, main.id, main.name, first, 33, "未授权"))
-            self.assertFalse(window.grid.play_in_slot(0, main.id, main.name, second, 34, "会话不匹配"))
-            self.assertFalse(window.grid.play_in_slot(0, main.id, main.name, first, 200, "离线"))
-            self.assertIsNone(window.grid.capture_slot(0))
-            self.assertTrue(window.grid.slots[0].cap_btn.isHidden())
-            self.assertEqual(window.grid.slots[0].contextMenuPolicy(), Qt.ContextMenuPolicy.DefaultContextMenu)
-            window._logout()
-            self.assertTrue(window.switch_login)
-            self.assertFalse(hik.live)
-            self.assertFalse(dahua.live)
-        finally:
-            window.close()
-            sdk.cleanup()
-
-    def test_recorder_retries_transient_login_but_stops_on_credentials_or_manual_disconnect(self) -> None:
-        sdk = SimulatedSDK()
-        login = sdk.login
-        sdk.login = Mock(side_effect=[OSError("network down"), HikSDKError("login failed", 1), OSError("network down")])
-        dev = DeviceConfig(name="录像机", host="recorder")
-        manager = DeviceManager(sdk)
-        now = [100.0]
-        try:
-            with patch("app.device_manager.monotonic", side_effect=lambda: now[0]):
-                manager.connect_device(dev)
-                session = manager.get_session(dev.id)
-                self._wait_until(lambda: session.status == "error")
-                self.assertTrue(manager.is_retrying(dev.id))
-                now[0] += 2
-                manager._check_devices()
-                self.assertEqual(sdk.login.call_count, 1)
-
-                now[0] += 1
-                manager._check_devices()
-                self._wait_until(lambda: session.status == "error" and not manager.is_retrying(dev.id))
-                now[0] += 90
-                manager._check_devices()
-                self.assertEqual(sdk.login.call_count, 2)
-
-                manager.connect_device(dev)
-                self._wait_until(lambda: session.status == "error" and manager.is_retrying(dev.id))
-                manager.disconnect_device(dev.id)
-                now[0] += 90
-                manager._check_devices()
-                self.assertEqual(sdk.login.call_count, 3)
-                self.assertEqual(session.status, "offline")
-                self.assertFalse(manager.is_requested(dev.id))
-
-                sdk.login = login
-                manager.connect_device(dev)
-                self._wait_until(lambda: session.status == "online")
-                self.assertEqual(sdk.logins, ["recorder"])
-        finally:
-            manager.shutdown()
-
-    def test_wall_restores_dropped_recorder_and_new_channel_without_restarting_other_streams(self) -> None:
-        hik, dahua = SimulatedSDK(), SimulatedSDK()
-        sdk = DeviceSDK(hik, dahua)
-        recorder = DeviceConfig(name="海康", host="hik")
-        other = DeviceConfig(name="大华", host="dahua", vendor="dahua")
-        wall = WallLayout("wall", "生产大屏", "unused", (
-            WallChannel(recorder.id, 33, "车间"),
-            WallChannel(other.id, 33, "正常通道"),
-            WallChannel(other.id, 200, "新增通道"),
-        ))
-        hik.refresh_channels = Mock(side_effect=[OSError("unreachable"), OSError("unreachable")])
-        initial_login = hik.login
-        camera_online = [True]
-        dahua.refresh_channels = lambda _handle, previous: [
-            *(ch for ch in previous.channels if ch.channel_no != 200),
-            ChannelInfo(200, "新增通道", online=camera_online[0]),
-        ]
-        now = [100.0]
-        with patch("app.device_manager.monotonic", side_effect=lambda: now[0]):
-            window = WallWindow(sdk, AppConfig(devices=[recorder, other]), wall)
-            try:
-                window.show()
-                slots = window.grid.slots
-                self._wait_until(lambda: slots[0].assignment is not None and slots[1].assignment is not None)
-                self.assertEqual(slots[2].placeholder.text(), "离线")
-                steady = slots[1].assignment.real_handle
-                now[0] += DeviceManager.CHECK_INTERVAL
-                window.device_manager._check_devices()
-                self._wait_until(lambda: slots[2].assignment is not None)
-                self.assertEqual(slots[2].assignment.channel_no, 200)
-                # The two recorders finish independently. Advance the simulated
-                # retry clock only after the failed check has been processed.
-                self._wait_until(lambda: recorder.id not in window.device_manager._jobs)
-                self.assertIsNotNone(slots[0].assignment)
-
-                now[0] += DeviceManager.RETRY_DELAYS[0]
-                window.device_manager._check_devices()
-                self._wait_until(lambda: slots[0].assignment is None)
-                self.assertEqual(slots[0].placeholder.text(), "离线")
-                self.assertEqual(slots[1].assignment.real_handle, steady)
-
-                hik.login = Mock(wraps=initial_login)
-                now[0] += DeviceManager.RETRY_DELAYS[0]
-                window.device_manager._check_devices()
-                self._wait_until(lambda: slots[0].assignment is not None)
-                self.assertEqual(hik.login.call_count, 1)
-                self.assertEqual(slots[1].assignment.real_handle, steady)
-                hik.refresh_channels = lambda _handle, previous: previous.channels
-                camera_online[0] = False
-                window._reconnect()
-                self._wait_until(lambda: slots[2].assignment is None)
-                self.assertEqual(slots[2].placeholder.text(), "离线")
-                camera_online[0] = True
-                now[0] += DeviceManager.CHECK_INTERVAL
-                window.device_manager._check_devices()
-                self._wait_until(lambda: slots[2].assignment is not None)
-                self.assertEqual(slots[1].assignment.real_handle, steady)
-                self.assertEqual(dahua.logins, ["dahua"])
-            finally:
-                window.close()
-                sdk.cleanup()
+                store._decode_config(store._encode_config(replace(cfg, views=[wall, replace(wall, id="new")]), include_local_paths=True))
 
     def test_manual_disconnect_retires_inflight_health_check(self) -> None:
         sdk = SimulatedSDK()
@@ -5095,14 +5095,212 @@ class TestSurveillanceClient(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = ConfigStore(Path(tmp))
             cfg = AppConfig(
-                open_password=stored,
                 manage_password=hash_password("adminpass", iterations=1000),
             )
             store.save(cfg)
             loaded = store.load()
-            self.assertEqual(loaded.open_password, cfg.open_password)
+            import json
+            self.assertTrue(loaded.account_mode)
+            self.assertEqual(store._decode_config(json.dumps({"open_password": stored}).encode()).manage_password, stored)
+            both = store._decode_config(json.dumps({"open_password": stored, "manage_password": cfg.manage_password}).encode())
+            self.assertEqual(both.manage_password, cfg.manage_password)
+            self.assertNotIn("open_password", json.loads(store._encode_config(both, include_local_paths=False)))
             self.assertEqual(loaded.manage_password, cfg.manage_password)
             self.assertTrue(verify_password("adminpass", loaded.manage_password))
+
+    def test_grant_editor_connect_expand_preserves_selection(self):
+        from app.ui.accounts import ViewerEditor, ViewerManager
+        from app.config import Viewer
+        a, b, disabled = DeviceConfig(name="A"), DeviceConfig(name="B"), DeviceConfig(name="C", enabled=False)
+        cfg = AppConfig(devices=[a, b, disabled], auto_connect_on_start=False, account_mode=True,
+                        manage_password=hash_password("admin-pass", iterations=10))
+        sdk = SimulatedSDK()
+        win = MainWindow(sdk, Mock(spec=ConfigStore), cfg, admin_authenticated=True)
+        self.addCleanup(win.close)
+        settings = SecurityDialog(cfg, win)
+        manager = ViewerManager(cfg, settings)
+        user = Viewer("guard", "guard", hash_password("guard-pass", iterations=10), True, (), 1, ((b.id, 34),))
+        editor = ViewerEditor(manager, user)
+        self.addCleanup(editor.close)
+        editor.show()
+        self.assertFalse(sdk.logins)
+        editor.roots[a.id].setExpanded(True)
+        self._wait_until(lambda: (a.id, 33) in editor.direct)
+        self.assertTrue(editor.roots[a.id].isExpanded())
+        self.assertTrue(all(editor.direct[a.id, n].checkState(0) == Qt.CheckState.Unchecked for n in (33, 34)))
+        editor.direct[a.id, 33].setCheckState(0, Qt.CheckState.Checked)
+        editor.connect_all.click()
+        self._wait_until(lambda: (b.id, 33) in editor.direct)
+        self.assertEqual(len(sdk.logins), 2)
+        self.assertTrue(editor.roots[b.id].isExpanded())
+        self.assertFalse(sdk.live)
+        self.assertEqual(editor.direct[b.id, 34].checkState(0), Qt.CheckState.Checked)
+        editor.direct[b.id, 34].setCheckState(0, Qt.CheckState.Unchecked)
+        session = win.device_manager.get_session(a.id)
+        session.channels = [ChannelInfo(33, "变更"), ChannelInfo(99, "新增")]
+        win.device_manager.device_updated.emit(a.id)
+        win.device_manager.device_updated.emit(b.id)
+        self.assertEqual(editor.direct[a.id, 33].text(0), "变更")
+        self.assertEqual(editor.direct[a.id, 99].checkState(0), Qt.CheckState.Unchecked)
+        editor.submit()
+        self.assertEqual(editor.user.channels, ((a.id, 33),))
+
+    def test_grant_editor_retry_after_failed_login(self):
+        from app.ui.accounts import ViewerEditor, ViewerManager
+        dev = DeviceConfig(name="A")
+        cfg = AppConfig(devices=[dev], auto_connect_on_start=False)
+        sdk = SimulatedSDK()
+        good = sdk.login
+        sdk.login = Mock(side_effect=RuntimeError("连接失败"))
+        win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
+        self.addCleanup(win.close)
+        editor = ViewerEditor(ViewerManager(cfg, SecurityDialog(cfg, win)), None)
+        self.addCleanup(editor.close)
+        row = editor.roots[dev.id]
+        row.setExpanded(True)
+        self._wait_until(lambda: "失败" in row.text(1))
+        sdk.login = good
+        row.setExpanded(False)
+        row.setExpanded(True)
+        self._wait_until(lambda: row.childCount() > 0)
+        self.assertIn("在线", row.text(1))
+        row.setCheckState(0, Qt.CheckState.Checked)
+        self.assertTrue(all(item.checkState(0) == Qt.CheckState.Checked for item in editor.direct.values()))
+
+    def test_access_account_editor_and_authorized_client(self):
+        from app.config import client_config
+        from app.ui.accounts import ViewerManager, ViewerEditor, AccountLogin
+        from app.ui.password_dialog import SecurityDialog
+        d = DeviceConfig(name="A")
+        other = DeviceConfig(name="B")
+        cfg = AppConfig(devices=[d, other], account_mode=True,
+                        manage_password=hash_password("admin-pass", iterations=10), auto_connect_on_start=False)
+        cfg.views = [WallLayout("v", "test", "", (WallChannel(d.id, 33, "secret"), WallChannel(d.id, 34, "gate")))]
+        store = Mock(spec=ConfigStore)
+        store.session_current.return_value = True
+        admin = MainWindow(SimulatedSDK(), store, cfg, admin_authenticated=True)
+        self.addCleanup(admin.close)
+        admin.device_manager.get_session(d.id).channels = [ChannelInfo(33, "secret"), ChannelInfo(34, "gate")]
+        settings = SecurityDialog(cfg, admin)
+        editor = ViewerEditor(ViewerManager(cfg, settings), None)
+        editor.name.setText("guard")
+        editor.password.setText("guard-pass")
+        editor.confirm.setText("guard-pass")
+        editor.level.setCurrentIndex(editor.level.findData(1))
+        self.assertEqual(editor.level.count(), 4)
+        editor.startup.setCurrentIndex(editor.startup.findData("v"))
+        editor.direct[d.id, 34].setCheckState(0, Qt.CheckState.Checked)
+        editor.submit()
+        self.assertTrue(editor.result())
+        user = editor.user
+        self.assertEqual(user.channels, ((d.id, 34),))
+        cfg.viewers = (user,)
+        login = AccountLogin(cfg)
+        login.name.setText("guard")
+        login.password.setText("guard-pass")
+        login.submit()
+        self.assertEqual(login.client, user)
+        scoped = client_config(cfg, login.client)
+        self.assertEqual(scoped.startup_view, "v")
+        self.assertIsNone(scoped.views[0].positions[0])
+        self.assertEqual([dev.id for dev in scoped.devices], [d.id])
+        self.assertEqual([c.channel_no for c in scoped.views[0].channels], [34])
+        sdk = SimulatedSDK()
+        win = MainWindow(sdk, store, scoped, viewer=user)
+        self.addCleanup(win.close)
+        win._on_connect_all()
+        self._wait_until(lambda: bool(sdk.live))
+        session = win.device_manager.get_session(d.id)
+        self.assertEqual([c.channel_no for c in session.channels], [34])
+        self.assertEqual({n for n, _ in sdk.live.values()}, {34})
+        self.assertFalse(win._require_manage_password())
+        self.assertFalse(win.can_export)
+        self.assertFalse(win.device_manager.channel_allowed(d.id, session.user_id, 33))
+        self.assertFalse(win.device_manager.channel_allowed(other.id, session.user_id, 34))
+        self.assertTrue(win.device_manager.channel_allowed(d.id, session.user_id, 34))
+        self.assertFalse(win.device_manager.channel_allowed(d.id, session.user_id + 1, 34))
+        win._switch_tab(1)
+        self.assertEqual([c[0] for c in win.playback_panel._camera_models[d.id][1]], [34])
+        store.session_current.return_value = False
+        self.assertFalse(win.device_manager.channel_allowed(d.id, session.user_id, 34))
+        win._validate_session()
+        self.assertTrue(win.switch_login)
+        store.save.assert_not_called()
+
+    def test_access_account_persistence_and_legacy(self):
+        from app.config import Viewer, parse_viewers, client_config
+        from dataclasses import asdict
+        dev = DeviceConfig(name="NVR")
+        user = Viewer("id", "guard", hash_password("guard-pass", iterations=10), True, (), 2, ((dev.id, 0),))
+        cfg = AppConfig(devices=[dev], account_mode=True, viewers=(user,),
+                        manage_password=hash_password("admin-pass", iterations=10))
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            store.save(cfg)
+            self.assertEqual(store.load().viewers, (user,))
+        raw = dict(asdict(user), grants=[])
+        del raw["level"], raw["channels"]
+        self.assertEqual(parse_viewers([raw])[0].level, -1)
+        for invalid in (True, 4, "admin", -2):
+            with self.assertRaises(ValueError):
+                parse_viewers([dict(raw, level=invalid)])
+        with self.assertRaises(ValueError):
+            client_config(cfg, replace(user, level=3))
+
+    def test_access_levels_lock_and_privileged_operations(self):
+        for level in range(4):
+            cfg = AppConfig(manage_password=hash_password("admin", iterations=10),
+                            auto_connect_on_start=False, account_mode=True)
+            from app.config import Viewer
+            viewer = Viewer("id", "guard", "hash", True, (), level)
+            win = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), cfg, viewer=viewer, admin_authenticated=level == 3)
+            try:
+                self.assertEqual(win.can_play, level >= 1)
+                self.assertEqual(win.can_export, level >= 2)
+                self.assertEqual(win.can_manage, level == 3)
+                win._switch_tab(1)
+                self.assertEqual(win.workspace_stack.currentIndex(), int(level >= 1))
+                if not level:
+                    self.assertIsNone(win._playback_panel)
+                panel = win.playback_panel
+                self.assertEqual(panel.export_btn.isHidden(), level < 2)
+                if level < 2:
+                    with patch("app.ui.playback_panel.ExportDialog") as dialog:
+                        panel._on_export_clicked()
+                        dialog.assert_not_called()
+                    panel.exports.show_tasks()
+                    self.assertTrue(panel.exports.isHidden())
+                if level < 3:
+                    self.assertFalse(win._require_manage_password())
+                    self.assertFalse(win._commit_settings(groups=["blocked"]))
+                    continue
+                self.assertTrue(win.can_manage)
+                self.assertEqual(win.access.timer.interval(), 900000)
+                win._switch_tab(1)
+                panel.exports.show_tasks()
+                win.access.timer.timeout.emit()
+                self.assertFalse(win.can_manage)
+                self.assertEqual(win.centralWidget().isHidden(), level == 3)
+                self.assertEqual(panel.exports.isHidden(), level != 2)
+                self.assertEqual(panel._active, level in (1, 2))
+                self.assertFalse(win._commit_settings(groups=["blocked"]))
+            finally:
+                win.close()
+
+    def test_access_settings_roundtrip(self):
+        cfg = AppConfig(manage_password=hash_password("admin", iterations=10))
+        dlg = SecurityDialog(cfg)
+        self.addCleanup(dlg.close)
+        dlg.timeout_box.setCurrentIndex(dlg.timeout_box.findData(5))
+        dlg._save()
+        self.assertTrue(dlg.result())
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            store.save(cfg)
+            saved = store.load()
+            self.assertEqual(saved.lock_minutes, 5)
+            with patch("app.ui.accounts.AccountLogin.exec", return_value=0):
+                self.assertEqual(request_session(None, saved), (False, None))
 
     def test_manage_password_gates_configuration_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5165,97 +5363,49 @@ class TestSurveillanceClient(unittest.TestCase):
             finally:
                 window.close()
 
-    def test_authenticated_admin_resets_wall_password_in_security_settings(self) -> None:
-        wall = WallLayout("production", "生产大屏", hash_password("old-wall-password", iterations=10),
-                          (WallChannel("device", 33, "门口"),))
-        config = AppConfig(
-            manage_password=hash_password("admin-password", iterations=10),
-            wall_access_enabled=True, wall_layouts=[wall], auto_connect_on_start=False,
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            store = ConfigStore(Path(tmp))
-            window = MainWindow(SimulatedSDK(), store, config, admin_authenticated=True)
+    def test_delete_last_user_then_remove_admin_password_preserves_layout(self):
+        from app.ui.accounts import ViewerManager
+        cfg = self._account_fixture()
+        walls = cfg.views.copy()
+        dlg = SecurityDialog(cfg)
+        self.addCleanup(dlg.close)
+        self.assertFalse(dlg.remove_manage_button.isEnabled())
 
-            def submit_reset(dialog):
-                fields = dialog.findChildren(QLineEdit)
-                for field in fields:
-                    field.setText("new-wall-password")
-                dialog.findChild(QDialogButtonBox).accepted.emit()
-                return dialog.result()
+        def delete_all(manager):
+            while manager.users:
+                manager.list.setCurrentRow(0)
+                manager.edit("delete")
+            return 1
 
-            def edit_settings(dialog):
-                with patch.object(QDialog, "exec", submit_reset):
-                    dialog.reset_wall_button.click()
-                self.assertEqual(config.wall_layouts, [wall])
-                dialog._save()
-                return dialog.result()
-
-            try:
-                with patch("app.ui.main_window.request_manage_password") as prompt:
-                    with patch.object(SecurityDialog, "exec", edit_settings):
-                        window.security_btn.click()
-                    prompt.assert_not_called()
-                saved = store.load()
-                self.assertTrue(verify_password("new-wall-password", saved.wall_layouts[0].password_hash))
-                self.assertFalse(verify_password("old-wall-password", saved.wall_layouts[0].password_hash))
-                self.assertEqual(saved.wall_layouts[0].channels, wall.channels)
-                self.assertEqual(saved.manage_password, config.manage_password)
-            finally:
-                window.close()
-
-    def test_remove_manage_password_pauses_wall_login_and_keeps_layout(self) -> None:
-        wall = WallLayout("production", "生产大屏", hash_password("wall-password", iterations=10),
-                          (WallChannel("device", 33, "门口"),))
-        opening_hash = hash_password("open-password", iterations=10)
-        admin_hash = hash_password("admin-password", iterations=10)
-        config = AppConfig(
-            open_password=opening_hash, manage_password=admin_hash, wall_access_enabled=True,
-            wall_layouts=[wall], auto_connect_on_start=False,
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            store = ConfigStore(Path(tmp))
-            store.save(config)
-            window = MainWindow(SimulatedSDK(), store, config, admin_authenticated=True)
-
-            def remove(dialog):
-                dialog.remove_manage_button.click()
-                self.assertFalse(dialog.wall_access.isChecked())
-                dialog.remove_manage_button.click()
-                self.assertTrue(dialog.wall_access.isChecked())
-                dialog.remove_manage_button.click()
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
-                    dialog._save()
-                self.assertEqual(dialog.config.manage_password, admin_hash)
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-                    dialog._save()
-                return dialog.result()
-
-            try:
-                with patch.object(SecurityDialog, "exec", remove):
-                    window.security_btn.click()
-                saved = store.load()
-                self.assertEqual(saved.manage_password, "")
-                self.assertFalse(saved.wall_access_enabled)
-                self.assertTrue(window.switch_login_btn.isHidden())
-                self.assertEqual(saved.open_password, opening_hash)
-                self.assertEqual(saved.wall_layouts, [wall])
-                with patch("app.ui.password_dialog.request_open_password", return_value=True) as prompt:
-                    self.assertEqual(request_session(None, saved), (True, None))
-                    prompt.assert_called_once_with(None, saved)
-
-                reenable = SecurityDialog(saved, window)
-                reenable.wall_access.setChecked(True)
-                with patch.object(QMessageBox, "warning") as warning:
-                    reenable._save()
-                    warning.assert_called_once()
-                self.assertFalse(saved.wall_access_enabled)
-                reenable.manage_edit.setText("replacement-admin")
-                reenable.manage_confirm.setText("replacement-admin")
-                reenable._save()
-                self.assertTrue(saved.wall_access_enabled)
-                self.assertEqual(saved.wall_layouts, [wall])
-            finally:
-                window.close()
+        with patch.object(ViewerManager, "exec", delete_all), patch.object(
+                QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            dlg.user_button.click()
+        self.assertTrue(dlg.remove_manage_button.isEnabled())
+        self.assertTrue(cfg.viewers)
+        dlg.remove_manage_button.click()
+        self.assertFalse(dlg.user_button.isEnabled())
+        dlg.remove_manage_button.click()
+        self.assertTrue(dlg.user_button.isEnabled())
+        dlg.remove_manage_button.click()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            dlg._save()
+        self.assertTrue(cfg.manage_password)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            dlg._save()
+        self.assertFalse(cfg.manage_password)
+        self.assertFalse(cfg.viewers)
+        self.assertEqual(request_session(None, cfg), (True, None))
+        store = ConfigStore()
+        saved = store._decode_config(store._encode_config(cfg, include_local_paths=False))
+        self.assertEqual(saved.views, walls)
+        self.assertFalse(saved.account_mode)
+        next_dialog = SecurityDialog(saved)
+        self.addCleanup(next_dialog.close)
+        next_dialog.manage_edit.setText("new-admin-pass")
+        next_dialog.manage_confirm.setText("new-admin-pass")
+        next_dialog._save()
+        self.assertTrue(saved.account_mode)
+        self.assertTrue(verify_password("new-admin-pass", saved.manage_password))
 
     def test_remove_manage_password_in_normal_mode(self) -> None:
         config = AppConfig(manage_password=hash_password("admin-password", iterations=10))
@@ -5264,7 +5414,7 @@ class TestSurveillanceClient(unittest.TestCase):
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             dialog._save()
         self.assertEqual(config.manage_password, "")
-        self.assertFalse(config.wall_access_enabled)
+        self.assertFalse(config.account_mode)
 
     def test_failed_changes_do_not_leak_into_next_save(self):
         store = Mock(spec=ConfigStore)
@@ -5390,7 +5540,7 @@ class TestSurveillanceClient(unittest.TestCase):
 
     def test_preview_before_names_and_metadata_edit_reuses_session(self):
         sdk = SimulatedSDK()
-        dev = DeviceConfig(name="original", host="example", channel_remarks={"33": "custom"})
+        dev = DeviceConfig(name="original", host="example")
         login = sdk.login
         sdk.login = lambda *args: replace(login(*args), names_pending=True)
         entered, release = threading.Event(), threading.Event()
@@ -5410,7 +5560,7 @@ class TestSurveillanceClient(unittest.TestCase):
         release.set()
         grid = win.video_grid
         self._wait_until(lambda: grid.slots[1].title_label.text() == "camera-34")
-        self.assertEqual(grid.slots[0].title_label.text(), "custom")
+        self.assertEqual(grid.slots[0].title_label.text(), "camera-33")
         updated = replace(dev, name="renamed", group="floor", remark="east", web_url="https://example")
         with (patch.object(win, "_selected_device_id", return_value=dev.id),
               patch.object(DeviceDialog, "exec", return_value=True),
@@ -5820,26 +5970,6 @@ class TestSurveillanceClient(unittest.TestCase):
                 release.set()
                 center.shutdown()
 
-    def test_wall_reserved_positions_are_never_started(self):
-        sdk = SimulatedSDK()
-        dev = DeviceConfig(name="cam", host="test")
-        data = dict(id="w", name="wall", password_hash="test", empty_slots=[0, 2], start_fullscreen=True,
-                    channels=[dict(device_id=dev.id, channel_no=i) for i in (33, 34)])
-        with self.assertRaises(ValueError):
-            WallLayout.from_dict({**data, "empty_slots": [0, 0]})
-        wall = WallLayout.from_dict(data)
-        window = WallWindow(sdk, AppConfig(devices=[dev]), wall)
-        try:
-            window.show()
-            self._wait_until(lambda: window.isFullScreen() and window.grid.slots[1].assignment
-                             and window.grid.slots[3].assignment)
-            self.assertEqual([s.assignment.channel_no if s.assignment else None for s in window.grid.slots[:4]],
-                             [None, 33, None, 34])
-            self.assertEqual(len(sdk.live), 2)
-            self.assertFalse(window._can_preview(dev.id, 1, -1))
-        finally:
-            window.close()
-
     def test_wall_template_resolves_only_local_ids(self):
         wall = WallLayout("layout", "test", "sensitive-hash",
                           (WallChannel("a", 33, "private-label"), WallChannel("b", 34, "hidden")),
@@ -5855,9 +5985,9 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual((draft.id, draft.password_hash), ("", ""))
             self.assertTrue(draft.start_fullscreen)
             self.assertEqual(draft.rotation_seconds, 15)
-            editor = WallEditor(AppConfig(), DeviceManager(SimulatedSDK()), None, template=draft)
+            editor = ViewEditor(AppConfig(), DeviceManager(SimulatedSDK()), None, template=draft)
             self.assertEqual(editor._positions(), draft.positions)
-            self.assertFalse(editor.password.text())
+            self.assertFalse(hasattr(editor, "password"))
             editor.close()
             path.write_bytes(data.replace(b"QuickReplay.wall.v1", b"other"))
             with self.assertRaises(ValueError):
@@ -6255,7 +6385,7 @@ class TestSurveillanceClient(unittest.TestCase):
         view = WallLayout("v", "view", "", (WallChannel(dev.id, 33, "sensitive-label"),), layout=spec)
         wall = replace(view, id="w", name="wall", password_hash=hash_password("test-password"))
         cfg = AppConfig(devices=[dev], layouts=[spec], default_layout=spec.id, hd_limit=1,
-                        views=[view], wall_layouts=[wall])
+                        views=[view, wall])
         with tempfile.TemporaryDirectory() as tmp:
             store = ConfigStore(Path(tmp))
             path = Path(tmp) / "a.qrlayout"
@@ -6274,7 +6404,7 @@ class TestSurveillanceClient(unittest.TestCase):
             restored = store.read_portable(backup, "test-password")
             self.assertEqual(restored.default_grid, spec)
             self.assertIs(restored.views[0].layout, restored.layouts[0])
-            self.assertIs(restored.wall_layouts[0].layout, restored.layouts[0])
+            self.assertIs(restored.views[1].layout, restored.layouts[0])
             self.assertEqual(restored.hd_limit, 1)
             raw = json.loads(store._encode_config(cfg, include_local_paths=False))
             for bad in ([-1, 0, 1, 1], [0, 0, 9, 9], [0, 1, 2, 2], [0, 0, True, 1]):
@@ -6286,45 +6416,6 @@ class TestSurveillanceClient(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store._decode_config(json.dumps(raw).encode())
 
-    def test_linked_wall_tracks_view_without_adding_grants(self):
-        from app.config import Viewer, prune_grants, resolve_walls
-        from app.ui.wall_dialog import WallEditor
-        dev = DeviceConfig(name="NVR")
-        refs = tuple(WallChannel(dev.id, i, str(i)) for i in range(1, 4))
-        view = WallLayout("view", "车间", "", refs, 4, 1)
-        wall = WallLayout("wall", "保安室", "", refs[:1], 1, source_view=view.id)
-        user = Viewer("u", "viewer", hash_password("testpass"), True, ((wall.id, dev.id, 1),))
-        cfg = AppConfig(devices=[dev], views=[view], wall_layouts=[wall], account_mode=True,
-                        wall_access_enabled=True, manage_password=hash_password("manager"), viewers=(user,))
-        with tempfile.TemporaryDirectory() as tmp:
-            store = ConfigStore(Path(tmp))
-            loaded = store._decode_config(store._encode_config(cfg, include_local_paths=True))
-        self.assertEqual(loaded.wall_layouts[0].channels, refs)
-        self.assertEqual(loaded.wall_layouts[0].grid_size, 4)
-        self.assertEqual(loaded.viewers[0].grants, user.grants)
-        changed = resolve_walls([wall], [replace(view, channels=refs[1:])])
-        self.assertFalse(prune_grants((user,), changed, [dev])[0].grants)
-        with self.assertRaises(ValueError):
-            resolve_walls([wall], [])
-        window = MainWindow(SimulatedSDK(), Mock(spec=ConfigStore), loaded)
-        self.addCleanup(window.close)
-        settings = SecurityDialog(replace(loaded), window)
-        self.addCleanup(settings.close)
-        settings.show_wall_settings()
-        self.assertIs(settings.tabs.currentWidget(), settings.wall_page)
-        with patch.object(QMessageBox, "warning") as warning:
-            settings._edit_collection("views", "delete")
-            warning.assert_called_once()
-        self.assertEqual(settings._collections["views"], [view])
-        editor = WallEditor(loaded, window.device_manager, loaded.wall_layouts[0])
-        self.addCleanup(editor.close)
-        self.assertFalse(editor.grid_size.isEnabled())
-        editor.source_view.setCurrentIndex(0)
-        self.assertTrue(editor.grid_size.isEnabled())
-        editor._save()
-        self.assertEqual(editor.result_layout.source_view, "")
-        self.assertEqual(editor.result_layout.channels, refs)
-
     def test_layout_page_updates_shared_references(self):
         from app.layouts import Layout
         from app.ui.layout_editor import LayoutEditor
@@ -6333,7 +6424,7 @@ class TestSurveillanceClient(unittest.TestCase):
         refs = tuple(WallChannel("a", i, str(i)) for i in range(9))
         view = WallLayout("v", "view", "", refs, layout=spec)
         wall = replace(view, id="w", name="wall", password_hash=hash_password("password"))
-        cfg = AppConfig(layouts=[spec], views=[view], wall_layouts=[wall], default_layout=spec.id)
+        cfg = AppConfig(layouts=[spec], views=[view, wall], default_layout=spec.id)
         dialog = SecurityDialog(cfg)
         self.addCleanup(dialog.close)
         page = dialog.layout_page
@@ -6352,12 +6443,11 @@ class TestSurveillanceClient(unittest.TestCase):
             page.action("edit")
         self.assertEqual(dialog.grid_choice.currentData(), merged)
         self.assertEqual(cfg.views[0], view)
-        for changed in (dialog._wall_layouts[0], dialog._collections["views"][0]):
+        for changed in dialog._collections["views"]:
             self.assertEqual(changed.layout, merged)
             self.assertEqual(changed.page_count, 2)
             self.assertCountEqual(changed.channels, refs)
             self.assertEqual(changed.channels[:3], (refs[0], refs[2], refs[5]))
-        self.assertEqual(dialog._wall_layouts[0].password_hash, wall.password_hash)
 
     def test_layout_live_grid_priority_and_paging(self):
         from app.layouts import Layout
@@ -6394,7 +6484,7 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual(grid.grid_size, 25)
         self.assertEqual(grid.grid_layout.getItemPosition(24), (4, 4, 1, 1))
 
-    def test_layout_same_count_live_switch_and_wall_paging(self):
+    def test_layout_same_count_live_switch_and_view_paging(self):
         from app.layouts import Layout
 
         dev = DeviceConfig(name="NVR", host="a")
@@ -6402,8 +6492,7 @@ class TestSurveillanceClient(unittest.TestCase):
         left = replace(Layout.standard(9).change((1, 0, 2, 2), "merge"), id="left", name="左下")
         refs = tuple(WallChannel(dev.id, k, str(k)) for k in range(33, 42))
         view = WallLayout("v", "大厅", "", refs, layout=right)
-        wall = replace(view, id="w", password_hash="hash")
-        cfg = AppConfig(devices=[dev], layouts=[right, left], views=[view], wall_layouts=[wall],
+        cfg = AppConfig(devices=[dev], layouts=[right, left], views=[view],
                         auto_connect_on_start=False)
         sdk = SimulatedSDK()
         win = MainWindow(sdk, Mock(spec=ConfigStore), cfg)
@@ -6416,22 +6505,11 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual(grid.grid_layout.getItemPosition(1), (0, 1, 2, 2))
         win._on_grid_changed(left)
         self.assertEqual(grid.grid_layout.getItemPosition(3), (1, 0, 2, 2))
-        with patch.object(WallEditor, "exec", lambda e: (e._save(), e.result())[1]):
+        with patch.object(ViewEditor, "exec", lambda e: (e._save(), e.result())[1]):
             self.assertTrue(win.views.save())
         self.assertEqual(cfg.views[0].layout, left)
-        viewer = WallWindow(sdk, cfg, wall, win, admin_manager=win.device_manager)
-        self.addCleanup(viewer.close)
-        viewer.show()
-        self.assertEqual(viewer.grid.grid_layout.getItemPosition(1), (0, 1, 2, 2))
-        self.assertFalse(viewer._can_preview(dev.id, 1, 59))
-
-        def playing():
-            return [slot.assignment.channel_no for slot in viewer.grid.slots if slot.assignment]
-
-        self._wait_until(lambda: playing() == list(range(33, 39)), timeout=6)
-        viewer.grid.next_page()
-        self._wait_until(lambda: playing() == [39, 40, 41], timeout=6)
-        viewer.close()
+        grid.next_page()
+        self._wait_until(lambda: [slot.assignment.channel_no for slot in grid.slots if slot.assignment] == [39, 40, 41], timeout=6)
         win.close()
         self.assertFalse(sdk.live)
 
@@ -6475,7 +6553,7 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertEqual(loaded.collection("favorites").channels, (ref,))
             self.assertEqual(loaded.collection("plan").positions[1], ref)
             self.assertEqual(loaded.startup_connect_mode(), "plan")
-            self.assertFalse(loaded.wall_layouts)
+            self.assertEqual(len(loaded.views), 1)
             path = Path(tmp) / "old.qrwall"
             path.write_bytes(view.template_bytes())
             self.assertEqual(WallLayout.read_template(path, {dev.id}).grid_size, 36)
@@ -6498,7 +6576,7 @@ class TestSurveillanceClient(unittest.TestCase):
         self.assertEqual(views.positions(), [None, None, ref])
         self.assertEqual(win.video_grid._stream_for(0), 0)
         self.assertEqual(win.video_grid._stream_for(2), 0)
-        with patch.object(WallEditor, "exec", lambda d: (d._save(), d.result())[1]):
+        with patch.object(ViewEditor, "exec", lambda d: (d._save(), d.result())[1]):
             self.assertTrue(views.save())
         self.assertEqual(win.config.views[0].positions[2].channel_no, 33)
         self.assertFalse(win.config.views[0].password_hash)
@@ -6516,7 +6594,7 @@ class TestSurveillanceClient(unittest.TestCase):
         for _ in range(2):
             views.edit(2, "favorite", "default")
         self.assertEqual(len(win.config.collection("favorites").channels), 1)
-        self.assertFalse(win.config.wall_layouts)
+        self.assertEqual(len(win.config.views), 1)
 
     def test_upgrade_cross_recorder_playback(self):
         devices = [DeviceConfig(name=host, host=host) for host in ("a", "b")]

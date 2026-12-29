@@ -290,7 +290,6 @@ class DeviceDialog(QDialog):
         )
         if self._editing:
             cfg.id = base_id
-            cfg.channel_remarks = self._editing.channel_remarks.copy()
             cfg.channel_order = self._editing.channel_order
             cfg.hidden_channels = self._editing.hidden_channels
         if not cfg.name:

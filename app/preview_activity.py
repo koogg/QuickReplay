@@ -19,6 +19,7 @@ class PreviewActivity:
     started: float = 0.0
     sub: bool = False
     failure: int = 0
+    channel: int | None = None
     notify: Callable[[], None] | None = None
 
 

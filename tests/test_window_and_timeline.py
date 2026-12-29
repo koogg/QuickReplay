@@ -285,3 +285,88 @@ class WorkspaceTests(unittest.TestCase):
             win.download_button.click()
             self.assertTrue(job.isVisible())
             self.assertEqual(job.output_path.read_bytes(), b"data")
+
+    def test_access_timeout_hides_running_download_without_cancel(self):
+        from app.security import hash_password
+        win = self.window()
+        win.config.manage_password = hash_password("temporary", iterations=10)
+        win.access.configure(win.config, True)
+        job = self.job(win)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        win._ask_close_action = lambda: "exit"
+
+        def download(channel, start, end, path):
+            release.wait(4)
+            path.write_bytes(b"data")
+
+        job._download = download
+        with patch("app.ui.export_dialog.remux_to_mp4", side_effect=simulate_remux):
+            QTimer.singleShot(0, job.export_button.click)
+            QTimer.singleShot(60, win.access.lock)
+            QTimer.singleShot(1500, job, job.hide)
+            job.exec()
+            self.assertTrue(job._running)
+            self.assertFalse(win.can_export)
+            self.assertFalse(job._cancel.is_set())
+            job.center.show_tasks()
+            job.center._details()
+            job.center._cancel()
+            self.assertTrue(job.center.isHidden() and job.isHidden())
+            self.assertFalse(job._cancel.is_set())
+            release.set()
+            job.future.result(timeout=5)
+            for _ in range(200):
+                if not job._running:
+                    break
+                QTest.qWait(10)
+            self.assertTrue(job.completed_ok, job.status.text())
+            self.assertTrue(job.center.isHidden())
+            self.assertEqual(job.output_path.read_bytes(), b"data")
+
+    def test_close_or_escape_never_cancels_a_running_export(self):
+        win = self.window()
+        job = self.job(win)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        win._ask_close_action = lambda: "exit"
+
+        def download(channel, start, end, path):
+            release.wait(5)
+            path.write_bytes(b"video")
+
+        job._download = download
+        with patch("app.ui.export_dialog.remux_to_mp4", side_effect=simulate_remux):
+            job.show()
+            job.activateWindow()
+            QTest.qWait(50)
+            job.export_button.click()
+            future = job.future
+            QTimer.singleShot(20, lambda: QApplication.activeModalWidget().escapeButton().click())
+            QTest.keyClick(job, Qt.Key.Key_Escape)
+            self.assertTrue(job.isVisible())
+            self.assertFalse(job._cancel.is_set())
+            QTimer.singleShot(20, lambda: QApplication.activeModalWidget().defaultButton().click())
+            job.close()
+            self.assertTrue(job.isHidden() and job._running)
+            self.assertFalse(job._cancel.is_set())
+            win.download_button.click()
+            self.assertTrue(job.isVisible())
+            self.assertIs(job.future, future)
+            release.set()
+            future.result(timeout=5)
+            for _ in range(200):
+                if not job._running:
+                    break
+                QTest.qWait(10)
+            self.assertTrue(job.completed_ok, job.status.text())
+            job.close()
+            self.assertTrue(job.isHidden())
+
+    def test_explicit_cancel_button_still_cancels_export(self):
+        job = self.job(self.window())
+        job._set_running(True)
+        self.assertEqual(job.cancel_button.text(), "取消导出")
+        job.cancel_button.click()
+        self.assertTrue(job._cancel.is_set())
+        job._set_running(False)

@@ -179,6 +179,10 @@ QTreeWidget::item, QTableWidget::item, QListWidget::item {
     padding: 4px 6px;
 }
 
+QTreeWidget#channelTree::item {
+    padding: 4px 3px 4px 2px;
+}
+
 QTreeWidget::item:selected, QTableWidget::item:selected, QListWidget::item:selected {
     background-color: @selected@;
     color: #ffffff;
@@ -383,7 +387,7 @@ QDialog#SecuritySettings QTabWidget::pane {
     border-radius: 6px;
 }
 
-QWidget#AdminSecurityPage, QWidget#WallSecurityPage, QWidget#MigrationSecurityPage, QWidget#StartupSecurityPage {
+QWidget#AdminSecurityPage, QWidget#MigrationSecurityPage, QWidget#StartupSecurityPage {
     background-color: @panel@;
 }
 

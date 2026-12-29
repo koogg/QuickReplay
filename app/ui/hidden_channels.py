@@ -32,7 +32,7 @@ class HiddenChannelsDialog(QDialog):
             node.setCheckState(0, Qt.CheckState.Unchecked)
             for number in sorted(dev.hidden_channels):
                 ch = channels.get(number)
-                label = dev.channel_label(ch) if ch else dev.channel_remarks.get(str(number)) or f"通道 {number}"
+                label = ch.name if ch else f"通道 {number}"
                 state = ("已停用" if not dev.enabled else "未连接" if session.status != "online"
                          else "未知" if not ch or not ch.status_known else "在线" if ch.online else "离线")
                 item = QTreeWidgetItem(node, [label, "", str(number), state])

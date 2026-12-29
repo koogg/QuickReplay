@@ -55,6 +55,7 @@ from app.hcnetsdk import (
 from app.ui.timeline import TimelineWidget
 from app.ui.export_dialog import ExportDialog
 from app.ui.export_center import ExportCenter
+from app.permissions import Level
 from app.ui.icons import icon
 from app.ui.video_surface import VideoSurface
 from app.ui.channel_picker import ChannelPicker
@@ -326,7 +327,9 @@ class PlaybackPanel(QWidget):
         self._audio_pending = False
 
         self._build_ui()
+        self.level = Level.ADMIN
         self.exports = ExportCenter(device_manager, self.window())
+        self.channel_guard = None
         self.exports.export_directory = lambda: self.export_dir
         self.exports.log_emitted.connect(self.log_emitted)
         self.exports.saved.connect(self._remember_export)
@@ -599,7 +602,17 @@ class PlaybackPanel(QWidget):
         self.export_dir = export_dir
         self.capture_dir = capture_dir
 
+    def set_access(self, level):
+        self.level = level
+        self.cap_btn.setVisible(level >= Level.EXPORT)
+        self.export_btn.setVisible(level >= Level.EXPORT)
+        self.exports.set_allowed(level >= Level.EXPORT)
+        if level < Level.PLAYBACK:
+            self.set_active(False)
+
     def set_active(self, active: bool, *, camera: tuple[str, int | None] | None = None) -> None:
+        if active and self.level < Level.PLAYBACK:
+            return
         changed = active != self._active
         self._active = active
         if not active:
@@ -981,13 +994,12 @@ class PlaybackPanel(QWidget):
             self._fit_tile(tile)
 
     def _fit_tile(self, tile):
-        ratio = None
+        aspect = None
         if tile.channel:
             dev, number = tile.channel
-            user, ratios = self.device_manager.ratios.get(dev, (None, {}))
-            if self._camera_models.get(dev, (None,))[0] == user:
-                ratio = ratios.get((number, 0))
-        tile.surface.fit_video(self.aspect_mode, ratio)
+            user = self._camera_models.get(dev, (None,))[0]
+            aspect = self.device_manager.video_aspect(dev, user, number, 0, playback=True)
+        tile.surface.fit_video(self.aspect_mode, aspect=aspect)
 
     def _layout_playback_grid(self) -> None:
         visible = self._camera_entries()
@@ -1107,6 +1119,8 @@ class PlaybackPanel(QWidget):
     def _start_stream(
         self, tile: PlaybackTile, camera: tuple[str, int, int], start: datetime, end: datetime,
     ) -> None:
+        if self.level < Level.PLAYBACK:
+            return
         hold = self._export_holds.get(tile)
         if hold and hold.camera == camera:
             return
@@ -1127,6 +1141,8 @@ class PlaybackPanel(QWidget):
             if request.cancelled.is_set():
                 return
             _, user_id, channel = request.camera
+            if self.level < Level.PLAYBACK or (self.channel_guard and not self.channel_guard(*camera)):
+                raise PermissionError("没有回放权限")
             request.handle = self.sdk.start_playback_by_time(user_id, channel, start, end, hwnd)
             if request.cancelled.is_set():
                 return
@@ -1317,7 +1333,7 @@ class PlaybackPanel(QWidget):
             session = self.device_manager.get_session(dev.id)
             if session.status == "online" and session.user_id >= 0:
                 cameras = tuple(
-                    (ch.channel_no, dev.channel_label(ch),
+                    (ch.channel_no, ch.name,
                      f"通道 {ch.display_index}" + ("" if ch.online else " · 离线"), ch.online)
                     for ch in session.channels
                 )
@@ -1330,6 +1346,7 @@ class PlaybackPanel(QWidget):
                 and all(dev in self._devices for dev, _ in self._playback_channels)):
             previous_models = self._camera_models
             self._camera_models, self._device_ids = models, device_ids
+            self._refresh_camera_title()
             self._layout_playback_grid()
             self._check_clocks()
             for tile in (self._primary_tile, *self._secondary_tiles):
@@ -1429,6 +1446,16 @@ class PlaybackPanel(QWidget):
             return self._day_cache[key][1]
         return None
 
+    def _refresh_camera_title(self):
+        selection = self._selected_device_channel()
+        if selection:
+            _, _, device_name, channel_name = selection
+            count = len(self._playback_channels)
+            suffix = f"（{count} 路）" if count > 1 else ""
+            self.camera_title.setText(f"{device_name}  ·  {channel_name}{suffix}")
+        else:
+            self.camera_title.setText("录像回放")
+
     def _schedule_search(self, *_args, force: bool = False, bypass_cache: bool = False, try_next_channel: bool = False, refresh: bool = False) -> None:
         if not refresh and not try_next_channel:
             self._restore = None
@@ -1440,14 +1467,7 @@ class PlaybackPanel(QWidget):
         self.search_btn.setEnabled(camera is not None)
         self.export_btn.setEnabled(camera is not None)
         self.choose_channels_btn.setEnabled(bool(self._devices))
-        selection = self._selected_device_channel()
-        if selection:
-            _, _, device_name, channel_name = selection
-            count = len(self._playback_channels)
-            suffix = f"（{count} 路）" if count > 1 else ""
-            self.camera_title.setText(f"{device_name}  ·  {channel_name}{suffix}")
-        else:
-            self.camera_title.setText("录像回放")
+        self._refresh_camera_title()
         if self._desired_month and self._desired_month[:3] != camera:
             self._cancel_search("month")
             self._desired_month = None
@@ -1526,6 +1546,8 @@ class PlaybackPanel(QWidget):
             token.set()
 
     def _submit_search(self, kind: str, key: tuple, *, previous: _MonthEntry | None = None) -> None:
+        if self.level < Level.PLAYBACK:
+            return
         if self._closing or kind in self._inflight:
             return
         token = self._inflight[kind] = threading.Event()
@@ -1544,6 +1566,8 @@ class PlaybackPanel(QWidget):
                     return
                 options = {"cancelled": token.is_set} if getattr(self.sdk, "supports_search_cancel", False) else {}
                 entered = time.monotonic()
+                if self.level < Level.PLAYBACK or (self.channel_guard and not self.channel_guard(*key[:3])):
+                    raise PermissionError("没有录像检索权限")
                 found = self.sdk.find_recordings(user_id, channel, start, end, **options)
                 if token.is_set():
                     return
@@ -2363,6 +2387,8 @@ class PlaybackPanel(QWidget):
             self._update_seek_editor(resume.position)
 
     def _on_capture_playback(self) -> None:
+        if self.level < Level.EXPORT:
+            return
         tile = self._zoom_aux or self._primary_tile
         if tile.handle < 0:
             return
@@ -2373,6 +2399,8 @@ class PlaybackPanel(QWidget):
 
         def capture() -> bool:
             if request.cancelled.is_set():
+                return False
+            if self.level < Level.EXPORT or (self.channel_guard and not self.channel_guard(*request.camera)):
                 return False
             self.sdk.capture_playback_bmp(request.handle, out_path)
             return True
@@ -2450,6 +2478,8 @@ class PlaybackPanel(QWidget):
             self.log_emitted.emit("INFO", f"通道下载结束，恢复回放 · {tile.caption.text()}")
 
     def _on_export_clicked(self) -> None:
+        if self.level < Level.EXPORT:
+            return
         start, end = self._export_range()
         sources = {}
         if self._mixed:

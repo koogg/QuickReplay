@@ -255,8 +255,7 @@ class LayoutPage(QWidget):
     def references(self, spec):
         d = self.dialog
         refs = ["默认分屏"] if d.grid_choice.currentData() == spec else []
-        for kind, rows in (("方案", d._collections["views"]), ("大屏", d._wall_layouts)):
-            refs.extend(f"{kind} · {row.name}" for row in rows if row.layout == spec)
+        refs.extend(f"方案 · {row.name}" for row in d._collections["views"] if row.layout == spec)
         return refs
 
     def preview(self):
@@ -324,14 +323,13 @@ class LayoutPage(QWidget):
                     impact = [f"格位数 {len(item.cells)} → {len(updated.cells)}"]
                     if default == item:
                         impact.append("普通预览默认分屏")
-                    for label, rows in (("方案", d._collections["views"]), ("大屏", d._wall_layouts)):
-                        for row in rows:
-                            if row.layout == item:
-                                changed = row.with_layout(updated)
-                                line = f"{label}「{row.name}」 {row.page_count} 页 → {changed.page_count} 页"
-                                if label == "大屏" and changed.page_count > 1 and not row.rotation_seconds:
-                                    line += "（未开启轮巡，后续页需手动切换）"
-                                impact.append(line)
+                    for row in d._collections["views"]:
+                        if row.layout == item:
+                            changed = row.with_layout(updated)
+                            line = f"方案「{row.name}」 {row.page_count} 页 → {changed.page_count} 页"
+                            if changed.page_count > 1 and not row.rotation_seconds:
+                                line += "（未开启轮巡，后续页需手动切换）"
+                            impact.append(line)
                     buttons = QMessageBox.StandardButton
                     answer = QMessageBox.question(self, "更新共享布局", "\n".join(impact) +
                         "\n合并时保留左上角通道，其余通道移至后续页。\n是：更新全部引用　否：另存为新模板",
@@ -352,8 +350,8 @@ class LayoutPage(QWidget):
                 self.items[index] = updated
                 if default == item:
                     default = updated
-                for rows in (d._collections["views"], d._wall_layouts):
-                    rows[:] = [row.with_layout(updated) if row.layout == item else row for row in rows]
+                rows = d._collections["views"]
+                rows[:] = [row.with_layout(updated) if row.layout == item else row for row in rows]
                 d._refresh_collections(d.startup_choice.currentData())
             else:
                 index = len(self.items)

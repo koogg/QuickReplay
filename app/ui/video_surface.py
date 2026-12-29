@@ -1,5 +1,8 @@
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QEvent, QMargins, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtWidgets import QRubberBand, QWidget
+
+from app import diagnostics
+from app.video_aspect import VideoAspect
 
 
 class VideoSurface(QWidget):
@@ -22,12 +25,48 @@ class VideoSurface(QWidget):
         self._zoom3d_origin: QPoint | None = None
         self._zoom3d_band: QRubberBand | None = None
 
-    def fit_video(self, mode, source_ratio=None):
+    def fit_video(self, mode, source_ratio=None, *, aspect=None):
         stage = self.parentWidget()
         if not hasattr(self, "_ratio"):
             stage.installEventFilter(self)
-        self._ratio = {"stretch": 0, "4:3": 4/3, "16:9": 16/9}.get(mode, source_ratio or 16/9)
-        self._fit(stage)
+        self._aspect_info = aspect if isinstance(aspect, VideoAspect) else None
+        self._mode = mode
+        if self._aspect_info:
+            source_ratio, self._source = self._aspect_info.choose(mode)
+        ratio = {"stretch": 0, "4:3": 4/3, "16:9": 16/9}.get(mode, source_ratio or 16/9)
+        if getattr(self, "_ratio", None) != ratio:
+            self._ratio = ratio
+            self._fit(stage)
+        else:
+            self._schedule_trace()
+
+    def _schedule_trace(self):
+        if not diagnostics.enabled() or not self._aspect_info:
+            self._last_geometry = None
+            return
+        if not hasattr(self, "_trace_timer"):
+            self._trace_timer = QTimer(self, singleShot=True, interval=200)
+            self._trace_timer.timeout.connect(self._trace_geometry)
+        self._trace_timer.start()
+
+    def _trace_geometry(self):
+        info = self._aspect_info
+        if not info or not diagnostics.enabled() or not self.isVisible():
+            return
+        stage = self.parentWidget()
+        state = (info, self._mode, stage.size(), self.size())
+        if state == getattr(self, "_last_geometry", None):
+            return
+        self._last_geometry = state
+        diagnostics.trace("画面比例", 会话=info.user, 通道=info.channel,
+                          主码流=info.main.label() if info.main else "未知",
+                          子码流=info.sub.label() if info.sub else "未知",
+                          当前="回放" if info.playback else ("子码流" if info.stream else "主码流"),
+                          编码比例=f"{info.current.encoded:.4f}" if info.current else "未知",
+                          显示比例=f"{self._ratio:.4f}" if self._ratio else "拉伸",
+                          来源=self._source if self._mode in ("original", "encoded") else self._mode,
+                          窗口=f"{stage.width()}×{stage.height()}",
+                          视频区域=f"{self.width()}×{self.height()}")
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.Resize and watched is self.parentWidget():
@@ -39,7 +78,10 @@ class VideoSurface(QWidget):
         ratio = self._ratio
         x = max(0, round((width - height * ratio) / 2)) if ratio else 0
         y = max(0, round((height - width / ratio) / 2)) if ratio else 0
-        stage.setContentsMargins(x, y, x, y)
+        margins = QMargins(x, y, x, y)
+        if stage.contentsMargins() != margins:
+            stage.setContentsMargins(margins)
+        self._schedule_trace()
 
     @property
     def zoom3d_active(self) -> bool:
@@ -79,6 +121,8 @@ class VideoSurface(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._sync_native_geometry()
+        if hasattr(self, "_ratio"):
+            self._schedule_trace()
 
     def hideEvent(self, event) -> None:
         if self._zoom3d_mode:

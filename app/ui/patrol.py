@@ -89,14 +89,15 @@ class Patrol:
         self.pause = self.menu.addAction("暂停轮巡", self.toggle)
         self.end = self.menu.addAction("停止轮巡", self.stop)
         self.menu.addSeparator()
-        self.menu.addAction("轮巡设置…", self.configure)
+        self.settings_action = self.menu.addAction("轮巡设置…", self.configure)
         self.menu.aboutToShow.connect(self.refresh)
         self.refresh()
 
     def refresh(self):
         active = self.timer.isActive()
         self.button.setText(("轮巡中" if active else "已暂停") if self.mode else "轮巡")
-        self.button.setToolTip(f"每页停留 {self.win.config.patrol_seconds} 秒，右侧菜单可调整顺序")
+        seconds = self.timer.interval() // 1000 if self.mode else self.win.config.patrol_seconds
+        self.button.setToolTip(f"每页停留 {seconds} 秒，右侧菜单可调整顺序")
         self.pause.setText("暂停轮巡" if active else "继续轮巡")
         self.pause.setEnabled(bool(self.mode))
         self.end.setEnabled(bool(self.mode))
@@ -134,7 +135,9 @@ class Patrol:
     def start_pages(self):
         if self.win.video_grid.total_pages() > 1:
             self.mode = "pages"
-            self.timer.start()
+            view = self.win.views.current
+            seconds = (view and view.rotation_seconds) or self.win.config.patrol_seconds
+            self.timer.start(seconds * 1000)
             self.refresh()
 
     def start_route(self):
@@ -149,6 +152,7 @@ class Patrol:
             return
         if not self.win.views.can_leave():
             return
+        self.timer.setInterval(self.win.config.patrol_seconds * 1000)
         self.mode = "route"
         self.index = -1
         self.advance()

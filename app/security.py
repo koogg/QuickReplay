@@ -8,16 +8,16 @@ import os
 _ALGORITHM = "pbkdf2_sha256"
 _ITERATIONS = 260_000
 MIN_PASSWORD_LENGTH = 4
-MIN_WALL_PASSWORD_LENGTH = 8
+MIN_ACCOUNT_PASSWORD_LENGTH = 8
 
 
-def wall_password_error(password: str, confirmation: str, other_hashes: list[str]) -> str:
-    if len(password) < MIN_WALL_PASSWORD_LENGTH:
-        return f"查看密码至少需要 {MIN_WALL_PASSWORD_LENGTH} 个字符。"
+def account_password_error(password: str, confirmation: str, other_hashes: list[str]) -> str:
+    if len(password) < MIN_ACCOUNT_PASSWORD_LENGTH:
+        return f"账号密码至少需要 {MIN_ACCOUNT_PASSWORD_LENGTH} 个字符。"
     if password != confirmation:
         return "两次输入的密码不一致。"
     if any(verify_password(password, stored) for stored in other_hashes):
-        return "查看密码须与管理密码及其他大屏的密码不同。"
+        return "账号密码须与管理密码不同。"
     return ""
 
 

@@ -1,9 +1,12 @@
+import re
 import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from app.dahua_timing import continuous_dhav
+from app.ffmpeg_helper import _packet_plan, find_ffmpeg_executable, remux_to_mp4
 
 
 def packet(n, audio=False, drift=0):
@@ -51,3 +54,55 @@ class DahuaTimingTests(unittest.TestCase):
             self.blocks[10] = replacement
             self.path.write_bytes(b"".join(self.blocks))
             self.assertIsNone(continuous_dhav(self.path))
+
+    def test_packet_collision_guards(self):
+        timestamps = [i*40 for i in range(100)]
+        timestamps[10] = timestamps[9]
+
+        def write_report(values):
+            rows = [f"0, {ms}, {ms}, 1, 100, {i:064x}" for i, ms in enumerate(values)]
+            self.path.write_text("#tb 0: 1/1000\n#codec_id 0: h264\n" + "\n".join(rows))
+
+        write_report(timestamps)
+        self.assertEqual(_packet_plan(self.path, None, dhav_seconds=4), ([], 1))
+        for expected in (None, 600):
+            with self.assertRaises(ValueError):
+                _packet_plan(self.path, None, dhav_seconds=expected)
+        for bad in (359, 360, 361, 2000):
+            timestamps[11] = bad
+            write_report(timestamps)
+            with self.assertRaises(ValueError):
+                _packet_plan(self.path, None, dhav_seconds=4)
+
+    def test_dhav_equal_dts_preserves_all_decoded_frames(self):
+        exe = find_ffmpeg_executable()
+        data = subprocess.check_output([
+            exe, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6",
+            "-c:v", "libx264", "-bf", "0", "-g", "50", "-f", "h264", "-",
+        ])
+        frames = re.split(rb"(?=\x00\x00\x00\x01[\x67\x41\x61])", data)[1:]
+        self.assertEqual(len(frames), 150)
+        with self.path.open("wb") as stream:
+            for i, body in enumerate(frames):
+                key = body[4] == 0x67
+                # An extra field precedes the encoding descriptor. FFmpeg can
+                # identify it but our fixed-profile scanner cannot.
+                ext = b"\x88" + bytes(7) + b"\x81\x32\x08\x19" + bytes(4) if key else bytes(8)
+                size = 32 + len(ext) + len(body)
+                tick = 10000 + i*40 - (40 if i == 12 else 0)
+                header = b"DHAV" + struct.pack("<B3xIIIHB", 253 if key else 252, i, size,
+                                               0x6b2d4000 + i//25, tick, len(ext))
+                stream.write(header + bytes([sum(header) % 256]) + ext + body + b"dhav" + struct.pack("<I", size))
+        out = self.path.with_suffix(".mp4")
+        logs = []
+        ok, detail = remux_to_mp4(self.path, out, dahua_seconds=6, log_cb=logs.append)
+        self.assertTrue(ok, detail)
+        self.assertTrue(any("顺延 1 毫秒" in line for line in logs))
+
+        def digests(path):
+            rows = subprocess.check_output([exe, "-v", "error", "-i", str(path), "-fps_mode", "passthrough",
+                                            "-f", "framehash", "-"], stderr=subprocess.PIPE)
+            return [row.split(b",")[-1] for row in rows.splitlines() if row.startswith(b"0,")]
+        actual = digests(out)
+        self.assertEqual(len(actual), 150)
+        self.assertEqual(actual, digests(self.path))

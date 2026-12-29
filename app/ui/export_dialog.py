@@ -228,7 +228,8 @@ class ExportDialog(QDialog):
         actions.addWidget(self.background)
         actions.addStretch()
         self.cancel_button = QPushButton(icon("close"), "取消")
-        self.cancel_button.clicked.connect(self.reject)
+        self.cancel_button.setAutoDefault(False)
+        self.cancel_button.clicked.connect(self._cancel_or_close)
         self.export_button = QPushButton(icon("download"), "导出")
         self.export_button.setDefault(True)
         self.export_button.setProperty("accent", True)
@@ -325,6 +326,8 @@ class ExportDialog(QDialog):
             self.path_edit.setCursorPosition(0)
 
     def _start_export(self) -> None:
+        if self.center is not None and not self.center.allowed:
+            return
         channels = [channel for channel in self.channels if not self.batch or self.channel_checks[channel].isChecked()]
         if self._running or not channels:
             return
@@ -391,7 +394,6 @@ class ExportDialog(QDialog):
         }
         self._percent = dict.fromkeys(channels, 0)
         self._set_running(True)
-        self.cancel_button.setText("取消")
         self.progress.show()
         self.progress.setValue(0)
         self._show_status("正在准备导出…")
@@ -419,6 +421,7 @@ class ExportDialog(QDialog):
 
     def _set_running(self, running: bool) -> None:
         self._running = running
+        self.cancel_button.setText("取消导出" if running else "关闭")
         self.background.setVisible(self.center is not None)
         for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, *self.channel_checks.values()):
             widget.setEnabled(not running)
@@ -501,9 +504,33 @@ class ExportDialog(QDialog):
         if self.future is not None and self.future.cancel():
             self._on_finished([(ch, None, "已取消导出") for ch in self._percent])
 
-    def reject(self) -> None:
+    def _cancel_or_close(self) -> None:
         if self._running:
             self.cancel_task()
+        else:
+            self.reject()
+
+    def reject(self) -> None:
+        # QDialog routes both the title-bar close action and Esc here.
+        if self._running:
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle("导出任务尚未完成")
+            prompt.setIcon(QMessageBox.Icon.Question)
+            prompt.setText("是否最小化窗口，让导出任务在后台继续？")
+            if self.center is not None:
+                prompt.setInformativeText("点击主窗口右下角「下载任务」可查看进度或恢复窗口。")
+            minimize = prompt.addButton(self.background.text() if self.center is not None else "最小化",
+                                        QMessageBox.ButtonRole.AcceptRole)
+            stay = prompt.addButton("留在此窗口", QMessageBox.ButtonRole.RejectRole)
+            prompt.setDefaultButton(minimize)
+            prompt.setEscapeButton(stay)
+            prompt.exec()
+            if prompt.clickedButton() is minimize:
+                if self.center is not None:
+                    self._minimize_to_tasks()
+                else:
+                    self.showMinimized()
+            prompt.deleteLater()
         elif self.output_path is not None:
             self.accept()
         else:
@@ -550,6 +577,8 @@ class ExportDialog(QDialog):
         stop_hash = threading.Event()
         checkpoint = None
         device, _, number = self.sources[channel][:3] if self.sources else (self.device_id, self.user_id, channel)
+        if self.center and self.center.channel_guard and not self.center.channel_guard(device, user, number):
+            raise PermissionError("通道未授权，已停止导出")
         began = time.perf_counter()
         def retain():
             return self._keep_parts(staging, path, checkpoint)
@@ -819,6 +848,8 @@ class ExportDialog(QDialog):
                 raise RuntimeError("录像机连接已变更，请重试")
             began = perf_counter()
             try:
+                if self.center and self.center.channel_guard and not self.center.channel_guard(device, user, number):
+                    raise PermissionError("通道未授权，已停止下载")
                 handle = self.sdk.start_download_by_time(user, number, start, end, raw)
             except (HikSDKError, DahuaSDKError) as exc:
                 trace("SDK创建下载失败", task=self._tasks.get(channel), attempt=attempt+1,

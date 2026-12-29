@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from app.video_aspect import StreamSize, display_ratio
 from app.preview_errors import PreviewErrors
 from app.preview_activity import PreviewActivity, PreviewMonitor
 
@@ -583,6 +584,7 @@ class ChannelInfo:
     ip_address: str = ""
     display_index: int = 1
     status_known: bool = True
+    stream_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -643,17 +645,21 @@ class StreamFlags(dict):
     """Optional source dimensions travel with the same per-login encoding query."""
     def __init__(self):
         super().__init__()
-        self.ratios = {}
+        self.sizes = {}
         self.details = {}
 
-    def dimensions(self, channel, stream, width, height, codec=None, fps=None, *, fps_scale=1):
+    @property
+    def ratios(self):
+        return {key: size.encoded for key, size in self.sizes.items()}
+
+    def dimensions(self, channel, stream, width, height, codec=None, fps=None, *, fps_scale=1, display=None):
         parts = []
         try:
             width, height = int(width), int(height)
         except (ValueError, TypeError, OverflowError):
             width = height = 0
         if 0 < width <= 32768 and 0 < height <= 32768 and 0.1 <= width / height <= 10:
-            self.ratios[channel, stream] = width / height
+            self.sizes[channel, stream] = StreamSize(width, height, display_ratio(display))
             parts.append(f"{width}×{height}")
         if isinstance(codec, str) and codec.strip() and codec.isprintable():
             parts.append(codec.strip()[:32])
@@ -794,6 +800,7 @@ class HikSDK:
         self._lock = threading.Lock()
         self._monitor = PreviewMonitor()
         self._login_hosts = {}
+        self._charsets: dict[int, int] = {}
         self._preview_errors = PreviewErrors()
         self._warm_modules = []
         self._frame_counter = None
@@ -1084,6 +1091,7 @@ class HikSDK:
             raise HikSDKError(f"登录 {host}:{port} 失败", err)
 
         self._login_hosts[user_id] = host.strip().lower()
+        self._charsets[user_id] = int(dev_info.byCharEncodeType)
         v30 = dev_info.struDeviceV30
         serial = _decode_bytes(bytes(v30.sSerialNumber))
         analog_num = int(v30.byChanNum)
@@ -1122,6 +1130,7 @@ class HikSDK:
         if not self._dll.NET_DVR_Logout(int(user_id)):
             raise HikSDKError("注销设备失败", int(self._dll.NET_DVR_GetLastError()))
         self._login_hosts.pop(user_id, None)
+        self._charsets.pop(user_id, None)
         with self._playback_lock:
             for handle, (owner, _) in tuple(self._playback_sessions.items()):
                 if owner == user_id:
@@ -1194,7 +1203,8 @@ class HikSDK:
             result.dimensions(mapping[index], stream - 1, node.findtext("{*}Video/{*}videoResolutionWidth"),
                               node.findtext("{*}Video/{*}videoResolutionHeight"),
                               node.findtext("{*}Video/{*}videoCodecType"),
-                              node.findtext("{*}Video/{*}maxFrameRate"), fps_scale=100)
+                              node.findtext("{*}Video/{*}maxFrameRate"), fps_scale=100,
+                              display=node.findtext("{*}Video/{*}displayAspectRatio"))
             if stream != 2:
                 continue
             flag = node.findtext("{*}Video/{*}enabled", node.findtext("{*}enabled", "")).strip().lower()
@@ -1205,7 +1215,7 @@ class HikSDK:
     def _query_isapi_channel_names(
         self, user_id: int, expected: frozenset[int] | None = None,
     ) -> dict[int, str]:
-        """Fetch friendly channel remark names via ISAPI over SDK tunnel (1-based channel index)."""
+        """Fetch channel names via ISAPI over SDK tunnel (1-based channel index)."""
         if expected is not None and not expected:
             return {}
         names: dict[int, str] = {}
@@ -1248,7 +1258,7 @@ class HikSDK:
                 break
         return names
 
-    def _read_piccfg_v30(self, user_id: int, channel_no: int) -> NET_DVR_PICCFG_V30:
+    def _read_piccfg_v30(self, user_id: int, channel_no: int, *, for_write=False) -> NET_DVR_PICCFG_V30:
         dll = self._require_dll()
         cfg = NET_DVR_PICCFG_V30()
         cfg.dwSize = ctypes.sizeof(NET_DVR_PICCFG_V30)
@@ -1262,10 +1272,45 @@ class HikSDK:
             ctypes.byref(returned),
         ):
             raise HikSDKError("读取通道图像参数失败", int(dll.NET_DVR_GetLastError()))
+        if for_write and returned.value != ctypes.sizeof(cfg):
+            raise HikSDKError("设备返回的图像配置不完整，已停止修改。")
         return cfg
 
+    def _write_piccfg_v30(self, user_id, channel_no, cfg):
+        dll = self._require_dll()
+        cfg.dwSize = ctypes.sizeof(cfg)
+        if not dll.NET_DVR_SetDVRConfig(
+            int(user_id),
+            NET_DVR_SET_PICCFG_V30,
+            int(channel_no),
+            ctypes.byref(cfg),
+            ctypes.sizeof(cfg),
+        ):
+            raise HikSDKError("保存通道图像参数失败", int(dll.NET_DVR_GetLastError()))
+
+    def set_channel_name(self, user_id: int, channel_no: int, name: str) -> None:
+        if channel_no < 1 or not name.strip() or is_suspicious_channel_name(name):
+            raise ValueError("通道号或名称无效。")
+        cfg = self._read_piccfg_v30(user_id, channel_no, for_write=True)
+        charset = self._charsets.get(user_id, 0)
+        encoding = {1: "gb2312", 2: "gbk", 3: "big5", 4: "shift_jis", 5: "euc_kr", 6: "utf-8"}.get(charset, "ascii")
+        if not charset:
+            old = bytes(cfg.sChanName).split(b"\0", 1)[0]
+            encoding = "utf-8" if not old.isascii() and decode_device_text(old).encode() == old else "gbk"
+        try:
+            raw = name.encode(encoding)
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"设备编码 {encoding} 无法表示该名称，请更换字符。") from exc
+        if len(raw) > NAME_LEN:
+            raise ValueError(f"海康通道名称按 {encoding} 编码后不能超过 {NAME_LEN} 字节。")
+        cfg.sChanName[:] = raw.ljust(NAME_LEN, b"\0")
+        self._write_piccfg_v30(user_id, channel_no, cfg)
+        check = self._read_piccfg_v30(user_id, channel_no)
+        if bytes(check.sChanName).split(b"\0", 1)[0] != raw:
+            raise HikSDKError("设备回读的通道名称不一致，请检查设备设置。")
+
     def _get_piccfg_channel_name(self, user_id: int, channel_no: int) -> str:
-        """Query OSD remark name via NET_DVR_GET_PICCFG_V30 as reliable fallback."""
+        """Query OSD channel name via NET_DVR_GET_PICCFG_V30 as reliable fallback."""
         try:
             cfg = self._read_piccfg_v30(user_id, channel_no)
         except HikSDKError:
@@ -1286,19 +1331,10 @@ class HikSDK:
         self, user_id: int, channel_no: int, *, enable_motion: bool, enable_display: bool,
     ) -> ChannelMotionState:
         """Write only the motion flags back to PICCFG_V30, preserving all other settings."""
-        dll = self._require_dll()
         cfg = self._read_piccfg_v30(user_id, channel_no)
-        cfg.dwSize = ctypes.sizeof(NET_DVR_PICCFG_V30)
         cfg.struMotion.byEnableHandleMotion = 1 if enable_motion else 0
         cfg.struMotion.byEnableDisplay = 1 if enable_display else 0
-        if not dll.NET_DVR_SetDVRConfig(
-            int(user_id),
-            NET_DVR_SET_PICCFG_V30,
-            int(channel_no),
-            ctypes.byref(cfg),
-            ctypes.sizeof(cfg),
-        ):
-            raise HikSDKError("保存通道图像参数失败", int(dll.NET_DVR_GetLastError()))
+        self._write_piccfg_v30(user_id, channel_no, cfg)
         state = self.get_channel_motion(user_id, channel_no)
         if state.enabled != enable_motion or state.display != enable_display:
             raise HikSDKError("设备未确认移动侦测配置，请重试。", -1)

@@ -22,6 +22,8 @@ class ChannelTree(QTreeWidget):
 
     def __init__(self):
         super().__init__()
+        self.setObjectName("channelTree")
+        self.setIndentation(12)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
@@ -105,6 +107,7 @@ class LiveViews:
         self.win = window
         self.cfg = window.config
         self.current = None
+        self.personal = None
         self.dirty = False
         self.combo = QComboBox()
         self.combo.setMaximumWidth(170)
@@ -114,16 +117,17 @@ class LiveViews:
         self.save_button = QPushButton("保存方案")
         self.save_button.clicked.connect(lambda: self.save())
         toolbar.addWidget(self.save_button)
-        more = QPushButton("画面管理")
+        self.more = more = QPushButton("画面管理")
         self.menu = QMenu(more)
         self.menu.addAction("新建分屏模板…", lambda: self.design(blank=True))
         self.menu.addAction("另存当前分屏模板…", lambda: self.design())
         self.menu.addAction("分屏模板管理…", lambda: window._on_security_settings(section="layouts"))
         self.menu.addSeparator()
         self.menu.addAction("画面方案另存为…", lambda: self.save(copy=True))
-        self.menu.addAction("当前方案录像回放", lambda: self.playback(self.snapshot()))
+        self.playback_action = self.menu.addAction("当前方案录像回放", lambda: self.playback(self.snapshot()))
         self.menu.addAction("画面方案管理…", lambda: window._on_security_settings(section="views"))
         self.menu.addAction("收藏组管理…", lambda: window._on_security_settings(section="favorites"))
+        self.reset_personal = self.menu.addAction("清除我的画面，恢复默认登录方案…", self.clear_personal)
         more.setMenu(self.menu)
         toolbar.addWidget(more)
         self.refresh_combo()
@@ -133,9 +137,38 @@ class LiveViews:
     def grid(self):
         return self.win.video_grid
 
+    def restore_personal(self):
+        try:
+            item = self.win.store.load_personal_view(self.win.access.viewer, self.cfg.devices)
+        except (OSError, ValueError) as exc:
+            self.win._append_log("WARN", f"无法读取个人画面，使用默认方案：{exc}")
+            return
+        if isinstance(item, WallLayout):
+            self.personal = item
+            self.refresh_combo()
+
+    def clear_personal(self):
+        if not self.win.access.restricted or not self.personal:
+            return
+        if QMessageBox.question(self.win, "清除我的画面", "清除本机保存的个人画面？下次登录将使用默认方案。",
+                                defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.win.store.save_personal_view(self.win.access.viewer, None)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self.win, "清除失败", str(exc))
+            return
+        if self.current and self.current.id == self.personal.id:
+            self.current = replace(self.current, id="", name="自定义画面")
+        self.personal = None
+        self.refresh_combo()
+        self.set_access()
+
     def refresh_combo(self):
         self.combo.clear()
         self.combo.addItem("默认预览", "")
+        if self.personal:
+            self.combo.addItem("★ 我的画面", self.personal.id)
         self.combo.addItem("新建自定义画面", "new")
         for item in self.cfg.views:
             self.combo.addItem(item.name, item.id)
@@ -144,10 +177,11 @@ class LiveViews:
             self.combo.addItem(f"★ {item.name}", item.id)
         index = self.combo.findData(self.current.id or "new") if self.current else 0
         self.combo.setCurrentIndex(max(index, 0))
-        self.save_button.setText("保存方案 *" if self.dirty else "保存方案")
+        title = "保存我的画面" if self.win.access.restricted else "保存方案"
+        self.save_button.setText(title + (" *" if self.dirty else ""))
 
     def can_leave(self, *, defer_discard=False):
-        if not self.dirty:
+        if not self.dirty or not (self.win.can_manage or self.win.access.restricted):
             return True
         options = QMessageBox.StandardButton
         prompt = QMessageBox(QMessageBox.Icon.Question, "未保存的画面", "保存对当前画面方案的修改？",
@@ -174,6 +208,8 @@ class LiveViews:
         if not key:
             self.leave()
             self.win._connect_initial_recorder()
+        elif self.personal and key == self.personal.id:
+            self.open(self.personal)
         elif key == "new":
             self.open(WallLayout("", "自定义画面", "", (), 0 if self.grid.custom_layout else self.grid.grid_size,
                                  layout=self.grid.custom_layout))
@@ -204,13 +240,19 @@ class LiveViews:
         self.dirty = False
         win._switch_tab(0)
         self.grid.mute_preview(remember=True)
-        self.grid.set_grid_size(item.layout or (item.page_size if item in self.cfg.views else item.grid_size or self.cfg.default_grid))
+        scheme = item == self.personal or item in self.cfg.views
+        self.grid.set_grid_size(item.layout or (item.page_size if scheme else item.grid_size or self.cfg.default_grid))
         win._update_grid_choice()
         win._restore_stream_mode()
         self.refresh_combo()
         self.connect(item)
         win._refresh_preview(reset_page=True)
         win._rebuild_device_tree()
+        if scheme and not win.patrol.switching:
+            if item.start_fullscreen and not win.isFullScreen():
+                win._toggle_fullscreen()
+            if item.rotation_seconds:
+                win.patrol.start_pages()
         if remember and item in self.cfg.views and self.cfg.last_view != item.id:
             win._remember_preference(last_view=item.id)
 
@@ -226,9 +268,7 @@ class LiveViews:
         dev = self.win._find_device(ref.device_id)
         sess = self.win.device_manager.get_session(ref.device_id)
         ch = sess.channel(ref.channel_no)
-        label = dev.channel_label(ch) if dev and ch else ref.label
-        if dev:
-            label = dev.channel_remarks.get(str(ref.channel_no), "").strip() or label
+        label = ch.name if dev and ch else ref.label
         online = dev and dev.enabled and sess.status == "online" and ch and ch.online
         return ref.device_id, dev.name if dev else "已移除", sess.user_id if online else -1, ref.channel_no, label
 
@@ -243,10 +283,12 @@ class LiveViews:
 
     def make_view(self, positions):
         old = self.current
-        saved = old and any(v.id == old.id for v in self.cfg.views)
+        saved = old and (self.personal and old.id == self.personal.id or any(v.id == old.id for v in self.cfg.views))
         return WallLayout(old.id if saved else "", old.name if old else "自定义画面", "",
                           tuple(c for c in positions if c), 0 if self.grid.custom_layout else self.grid.grid_size,
                           old.stream_type if saved else -1,
+                          rotation_seconds=old.rotation_seconds if saved else 0,
+                          start_fullscreen=old.start_fullscreen if saved else False,
                           empty_slots=tuple(i for i, c in enumerate(positions) if not c), layout=self.grid.custom_layout)
 
     def design(self, *, blank=False):
@@ -275,23 +317,39 @@ class LiveViews:
             self.win._on_grid_changed(spec)
 
     def save(self, copy=False):
-        from app.ui.wall_dialog import WallEditor
+        from app.ui.view_dialog import ViewEditor
         draft = self.snapshot()
-        if not draft.channels:
+        private = self.win.access.restricted
+        if not private and not draft.channels:
             QMessageBox.information(self.win, "保存画面方案", "请先双击空位添加通道。")
             return False
-        if not self.win._require_manage_password():
+        if private:
+            draft = replace(draft, id=self.personal.id if self.personal else uuid4().hex, name="我的画面")
+            editor = ViewEditor(self.cfg, self.win.device_manager, draft, self.win, personal=True)
+        elif not self.win._require_manage_password():
             return False
-        if copy or not draft.id:
-            editor = WallEditor(self.cfg, self.win.device_manager, None, self.win, template=replace(draft, id="draft"), kind="views")
+        elif copy or not draft.id:
+            editor = ViewEditor(self.cfg, self.win.device_manager, None, self.win, template=replace(draft, id="draft"))
             editor.name.setText(draft.name + (" 副本" if copy else ""))
         else:
-            editor = WallEditor(self.cfg, self.win.device_manager, draft, self.win, kind="views")
+            editor = ViewEditor(self.cfg, self.win.device_manager, draft, self.win)
         ok = editor.exec()
         item = editor.result_layout
         editor.deleteLater()
         if not ok or item is None:
             return False
+        if private:
+            try:
+                self.win.store.save_personal_view(self.win.access.viewer, item)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self.win, "保存我的画面失败", str(exc))
+                return False
+            self.personal = item
+            self.dirty = False
+            self.set_access()
+            self.open(item, remember=False)
+            self.win.statusBar().showMessage("已保存我的画面，下次登录自动打开", 4000)
+            return True
         views = [item if v.id == item.id else v for v in self.cfg.views]
         if item not in views:
             views.append(item)
@@ -349,7 +407,20 @@ class LiveViews:
         self.grid._manual_stops.clear()
         self.win._refresh_preview()
 
+    def set_access(self):
+        private = self.win.access.restricted and self.personal is not None
+        self.save_button.setVisible(self.win.can_manage or self.win.access.restricted)
+        self.more.setVisible(self.win.can_play or private)
+        self.more.setText("画面管理" if self.win.can_manage else "画面选项")
+        for action in self.menu.actions():
+            if action is self.reset_personal:
+                action.setVisible(private)
+            else:
+                action.setVisible(self.win.can_manage or (action is self.playback_action and self.win.can_play))
+
     def playback(self, item):
+        if not self.win.can_play:
+            return
         if not item or not item.channels:
             return
         win = self.win
@@ -397,6 +468,8 @@ class LiveViews:
             child.setData(0, ROLE, ("saved", dev, number, label, *meta[4:]))
 
     def favorite_menu(self, menu, ref):
+        if not self.win.can_manage:
+            return
         sub = menu.addMenu("添加到收藏组")
         for group in self.cfg.favorites:
             action = sub.addAction(group.name)
@@ -405,6 +478,17 @@ class LiveViews:
         sub.addAction("新建收藏组…", lambda: self.add_favorite(ref, None))
 
     def tree_menu(self, menu, meta):
+        if not self.win.can_manage:
+            if meta[0] == "favorite":
+                item = self.cfg.collection(meta[1])
+                menu.addAction("打开全部通道", lambda: self.open(item))
+            else:
+                ref = WallChannel(*meta[1:4])
+                self.navigation_menu(menu, ref)
+                item = WallLayout("", "", "", (ref,))
+            if self.win.can_play:
+                menu.addAction("录像回放", lambda: self.playback(item))
+            return
         if meta[0] == "favorite":
             group = self.cfg.collection(meta[1])
             menu.addAction("打开全部通道", lambda: self.open(group))

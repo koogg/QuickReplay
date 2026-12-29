@@ -115,7 +115,9 @@ class PerformanceTests(unittest.TestCase):
         key = ("a", 1, 33, first, last)
         previous = _MonthEntry({date(2026, 1, 3), date(2026, 1, 20)}, date(2026, 1, 20), 100, 100)
         self.assertFalse(previous.fresh(Today.today(), last.date(), 101))
-        panel = SimpleNamespace(_closing=False, _inflight={}, _search_jobs={}, sdk=Mock(),
+        from app.permissions import Level
+        panel = SimpleNamespace(level=Level.PLAYBACK, channel_guard=None,
+                                _closing=False, _inflight={}, _search_jobs={}, sdk=Mock(),
                                 log_emitted=Mock(), _search_finished=Mock(), _search_pool=Mock())
         panel.sdk.supports_search_cancel = False
         panel.sdk.find_recordings.return_value = [SimpleNamespace(start_time=datetime(2026, 1, 21, 1),

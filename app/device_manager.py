@@ -11,6 +11,7 @@ from typing import Literal
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, Signal
 
 from app.config import DeviceConfig
+from app.video_aspect import StreamSize, VideoAspect, merge_sizes
 from app.hcnetsdk import StreamKeyError, ChannelInfo, HikSDK, LoginResult, is_default_channel_name, is_suspicious_channel_name
 
 
@@ -26,6 +27,7 @@ class DeviceSession:
     serial_number: str = ""
     error_message: str = ""
     channels: list[ChannelInfo] = field(default_factory=list)
+    video_sizes: dict[tuple[int, int], StreamSize] = field(default_factory=dict, repr=False)
     suspicious_names: tuple[int, ...] = field(default=(), repr=False)
     _named_channels: dict[int, ChannelInfo] = field(default_factory=dict, repr=False)
 
@@ -93,6 +95,7 @@ class _DeviceWatch:
     status_fallback: bool = False
     clock_waiting: bool = False
     probing: bool = False
+    force_scan: bool = False
     last_error: str = ""
     last_error_at: float = 0
     suppressed: int = 0
@@ -103,9 +106,10 @@ class DeviceManager(QObject):
 
     device_updated = Signal(str)  # device_id
     log_emitted = Signal(str, str)  # level, message
+    rename_finished = Signal(str, int, str, str)
     clock_finished = Signal(str, bool, object, str)  # device_id, synchronized, reading, error
     stream_info = Signal(str, int, object)
-    _probe_finished = Signal(str, int, int, object)
+    _probe_finished = Signal(str, int, int, object, object)
     _job_finished = Signal(str, object, str, object, object)
     CHECK_INTERVAL = 15
     LOGIN_LIMIT = 4
@@ -114,6 +118,8 @@ class DeviceManager(QObject):
     def __init__(self, sdk: HikSDK, parent: QObject | None = None):
         super().__init__(parent)
         self.sdk = sdk
+        self.allowed_channels = None
+        self.session_valid = None
         self.sessions: dict[str, DeviceSession] = {}
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="device-login")
         self._closing = False
@@ -127,12 +133,32 @@ class DeviceManager(QObject):
         self._probe_finished.connect(self._accept_stream_info)
         self._stream_generation = 0
         self.read_stream_info = False
-        self.ratios = {}
         self._stream_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stream-info")
         self._stream_probes = {}
         self._probe_slot = 0
         self._timer = QTimer(self, interval=1000)
         self._timer.timeout.connect(self._check_devices)
+
+    def channel_allowed(self, device_id, user_id, number):
+        if self.allowed_channels is None:
+            return True
+        session = self.sessions.get(device_id)
+        return (not self._closing and (device_id, number) in self.allowed_channels
+                and session is not None and session.status == "online" and session.user_id == user_id
+                and user_id >= 0 and self.session_valid())
+
+    def _visible_channels(self, session, channels):
+        if self.allowed_channels is not None:
+            channels = [ch for ch in channels if (session.device_id, ch.channel_no) in self.allowed_channels]
+        if session.video_sizes:
+            # A recorder can assign a new camera to an existing channel number.
+            keep = set()
+            for ch in channels:
+                old = session.channel(ch.channel_no)
+                if old and not (old.ip_address and ch.ip_address and old.ip_address != ch.ip_address):
+                    keep.add(ch.channel_no)
+            session.video_sizes = {key: size for key, size in session.video_sizes.items() if key[0] in keep}
+        return session.display_channels(channels)
 
     def get_session(self, device_id: str) -> DeviceSession:
         sess = self.sessions.get(device_id)
@@ -142,6 +168,8 @@ class DeviceManager(QObject):
         return sess
 
     def connect_device(self, dev: DeviceConfig) -> None:
+        if self.allowed_channels is not None and not any(key == dev.id for key, _ in self.allowed_channels):
+            return
         if self._closing or not dev.enabled:
             return
         watch = self._watches.get(dev.id)
@@ -165,11 +193,14 @@ class DeviceManager(QObject):
         watch = self._watches.get(device_id)
         return watch is not None and watch.login is None and watch.due is not None
 
-    def refresh_connections(self, device_ids: set[str] | None = None) -> None:
+    def refresh_connections(self, device_ids: set[str] | None = None, *, force=False) -> None:
         now = monotonic()
         for device_id, watch in self._watches.items():
             if device_ids is not None and device_id not in device_ids:
                 continue
+            if force and watch.device.vendor == "dahua" and watch.login is not None:
+                watch.force_scan = True
+                watch.due = now
             if device_id not in self._jobs:
                 watch.due = now
                 watch.retry_count = 0
@@ -208,10 +239,34 @@ class DeviceManager(QObject):
             self.device_updated.emit(dev.id)
         else:
             watch.probing = True
-            self._submit_job(watch, "probe", lambda: refresh(login.user_id, login))
+            options = {"force": True} if watch.force_scan else {}
+            watch.force_scan = False
+            self._submit_job(watch, "probe", lambda: refresh(login.user_id, login, **options))
+
+    def rename_channel(self, device_id: str, user_id: int, number: int, name: str) -> None:
+        watch = self._watches.get(device_id)
+        sess = self.get_session(device_id)
+        if self.allowed_channels is not None:
+            raise PermissionError("账号无权修改设备")
+        if (self._closing or watch is None or watch.login is None or watch.login.user_id != user_id
+                or sess.status != "online" or sess.channel(number) is None):
+            raise RuntimeError("设备连接已变更，请重新选择通道。")
+        if device_id in self._jobs:
+            raise RuntimeError("设备正在处理其他请求，请稍后重试。")
+        name = name.strip()
+        if not name or is_suspicious_channel_name(name):
+            raise ValueError("名称不能为空或包含无效字符。")
+
+        def write_name():
+            self.sdk.set_channel_name(user_id, number, name)
+            return number, name
+
+        self._submit_job(watch, "rename", write_name)
 
     def request_device_clock(self, device_id: str, *, synchronize: bool = False) -> None:
         watch = self._watches.get(device_id)
+        if synchronize and self.allowed_channels is not None:
+            raise PermissionError("账号无权校时")
         if self._closing or watch is None or watch.login is None:
             raise RuntimeError("请先连接该设备。")
         if device_id in self._jobs:
@@ -268,8 +323,24 @@ class DeviceManager(QObject):
             retired = result if kind == "login" else watch.login
             if retired is not None:
                 self._retire_login(retired.user_id)
+            if kind == "rename" and not self._closing:
+                self.rename_finished.emit(device_id, -1, "", "设备连接已变更，无法确认修改结果。")
             if (clock_job or watch.clock_waiting) and not self._closing:
                 self.clock_finished.emit(device_id, kind == "clock-sync", None, "设备连接已变更，无法确认操作结果。")
+            return
+        if kind == "rename":
+            if error is not None:
+                self.rename_finished.emit(device_id, -1, "", str(error))
+                return
+            number, name = result
+            sess = self.get_session(device_id)
+            watch.login.channels = [
+                replace(ch, name=name) if ch.channel_no == number else ch for ch in watch.login.channels
+            ]
+            sess._named_channels.pop(number, None)
+            sess.channels = sess.display_channels(watch.login.channels)
+            self.device_updated.emit(device_id)
+            self.rename_finished.emit(device_id, number, name, "")
             return
         if clock_job:
             synchronize = kind == "clock-sync"
@@ -293,11 +364,11 @@ class DeviceManager(QObject):
             self._finish_login(watch, sess, result, error)
         elif error is None:
             watch.missed_checks = 0
-            watch.due = monotonic() + (0.5 if watch.login.name_backlog else self.CHECK_INTERVAL)
+            watch.due = monotonic() + (0.5 if watch.force_scan or watch.login.name_backlog else self.CHECK_INTERVAL)
             watch.login.channels = result
             watch.status_fallback = self._assume_channels_online(result)
             self._report_suspicious_names(watch, sess, result)
-            channels = sess.display_channels(result)
+            channels = self._visible_channels(sess, result)
             if sess.channels != channels:
                 sess.channels = channels
                 self.device_updated.emit(device_id)
@@ -330,6 +401,9 @@ class DeviceManager(QObject):
         sess.single_camera = result.device_kind == "camera" and result.analog_chan_num + result.ip_chan_num == 1
         if not result.serial_number or result.serial_number != sess.serial_number:
             sess._named_channels.clear()
+            sess.video_sizes.clear()
+        elif sess.video_sizes:
+            sess.video_sizes = {key: replace(size, cached=True) for key, size in sess.video_sizes.items()}
         sess.serial_number = result.serial_number
         memory = getattr(self.sdk, "stream_memory", None)
         if memory is not None:
@@ -341,7 +415,7 @@ class DeviceManager(QObject):
                 "WARN", f"设备 [{watch.device.name}] 未返回通道在线状态，实时预览将直接尝试取流",
             )
         self._report_suspicious_names(watch, sess, result.channels)
-        sess.channels = sess.display_channels(result.channels)
+        sess.channels = self._visible_channels(sess, result.channels)
         sess.error_message = ""
         unknown = sum(not ch.status_known for ch in result.channels)
         summary = f"已确认在线 {online} 路，未知 {unknown} 路" if unknown else f"在线 {online} 路"
@@ -364,6 +438,11 @@ class DeviceManager(QObject):
         for session in self.sessions.values():
             self._probe_streams(session)
 
+    def video_aspect(self, device, user, channel, stream, *, playback=False):
+        session = self.sessions.get(device)
+        sizes = session.video_sizes if session and session.user_id == user and session.status == "online" else {}
+        return VideoAspect(user, channel, stream, sizes.get((channel, 0)), sizes.get((channel, 1)), playback)
+
     def _probe_streams(self, session):
         probe = getattr(self.sdk, "query_substreams", None)
         if not self.read_stream_info or not callable(probe) or session.status != "online" or self._closing:
@@ -371,6 +450,8 @@ class DeviceManager(QObject):
         device, user = session.device_id, session.user_id
         generation = self._stream_generation
         channels = tuple(session.channels)
+        watch = self._watches.get(device)
+        login = watch.login if watch else None
         previous = self._stream_probes.get(device)
         if previous:
             previous.cancel()
@@ -381,18 +462,21 @@ class DeviceManager(QObject):
             except Exception:
                 # Unsupported firmware and metadata permissions do not affect login.
                 flags = {}
-            self._probe_finished.emit(device, user, generation, flags)
+            self._probe_finished.emit(device, user, generation, flags, login)
 
         self._stream_probes[device] = self._stream_pool.submit(run)
 
-    def _accept_stream_info(self, device, user, generation, flags):
+    def _accept_stream_info(self, device, user, generation, flags, login):
         session = self.sessions.get(device)
+        watch = self._watches.get(device)
+        if (watch.login if watch else None) is not login:
+            return
         if (not self._closing and generation == self._stream_generation
                 and session and session.user_id == user and session.status == "online"):
             self._stream_probes.pop(device, None)
-            self.ratios[device] = (user, getattr(flags, "ratios", {}))
+            session.video_sizes = merge_sizes(session.video_sizes, getattr(flags, "sizes", {}),
+                                              {ch.channel_no for ch in session.channels})
             details = getattr(flags, "details", {})
-            watch = self._watches.get(device)
             if watch:
                 vendor = "大华" if watch.device.vendor == "dahua" else "海康"
                 prefix = f"{vendor} [{watch.device.name}] 码流信息（设备编码配置）"
@@ -464,13 +548,13 @@ class DeviceManager(QObject):
         self.device_updated.emit(sess.device_id)
 
     def disconnect_device(self, device_id: str) -> None:
-        self.ratios.pop(device_id, None)
         if probe := self._stream_probes.pop(device_id, None):
             probe.cancel()
         self._watches.pop(device_id, None)
         if not self._watches:
             self._timer.stop()
         sess = self.get_session(device_id)
+        sess.video_sizes.clear()
         user_id = sess.user_id
         sess.user_id = -1
         sess.status = "offline"

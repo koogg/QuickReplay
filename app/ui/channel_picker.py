@@ -32,7 +32,7 @@ class ChannelPicker(QDialog):
         row.addWidget(connect)
         layout.addLayout(row)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索录像机、通道号、名称或备注")
+        self.search.setPlaceholderText("搜索录像机、通道号、名称")
         self.search.setClearButtonEnabled(True)
         layout.addWidget(self.search)
         self.list = QListWidget()
@@ -83,10 +83,10 @@ class ChannelPicker(QDialog):
             for ch in d.ordered_channels(sess.channels):
                 if self.candidates is not None and (d.id, ch.channel_no) not in self.candidates:
                     continue
-                ref = WallChannel(d.id, ch.channel_no, d.channel_label(ch))
+                ref = WallChannel(d.id, ch.channel_no, ch.name)
                 text = f"{d.display_name} · {ref.label} · 通道 {ch.display_index}" + ("" if ch.online else " · 离线")
                 item = QListWidgetItem(text, self.list)
-                item.setToolTip(f"{text} · {d.host} · {ch.name} · SDK {ch.channel_no}")
+                item.setToolTip(f"{text} · {d.host} · SDK {ch.channel_no}")
                 item.setData(Qt.ItemDataRole.UserRole, ref)
                 checked = (d.id, ch.channel_no) in keys
                 if self.limit > 1:

@@ -218,7 +218,7 @@ class DeviceSDK:
     def set_device_time(self, handle, local_time):
         self._metadata("set_device_time", handle, local_time)
 
-    def refresh_channels(self, handle, login):
+    def refresh_channels(self, handle, login, *, force=False):
         with self._session_lock(handle, -4):
             backend, native = self._target(handle)
             refresh = getattr(backend, "refresh_channels", None)
@@ -228,7 +228,7 @@ class DeviceSDK:
                 return refresh(native, login)
             trace("大华通道刷新开始", session=handle, native=native, channels=login.ip_chan_num)
             try:
-                return refresh(native, login)
+                return refresh(native, login, force=True) if force else refresh(native, login)
             except Exception as exc:
                 trace("大华通道刷新异常", session=handle, native=native, error=type(exc).__name__)
                 raise
@@ -238,6 +238,9 @@ class DeviceSDK:
             backend, native = self._target(handle)
             probe = getattr(backend, "query_substreams", None)
             return probe(native, channels) if probe else {}
+
+    def set_channel_name(self, handle, channel_no, name):
+        self._metadata("set_channel_name", handle, channel_no, name)
 
     def get_channel_motion(self, handle, channel_no):
         return self._metadata("get_channel_motion", handle, channel_no)

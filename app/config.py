@@ -99,7 +99,7 @@ def _dpapi(data: bytes, *, protect: bool) -> bytes:
 
 
 GRID_SIZES = (1, 4, 6, 8, 9, 16, 25, 36, 64)
-ASPECT_MODES = ("original", "stretch", "16:9", "4:3")
+ASPECT_MODES = ("original", "stretch", "encoded", "16:9", "4:3")
 
 
 def upgrade_grid(value):
@@ -131,7 +131,6 @@ class DeviceConfig:
     group: str = "默认分组"
     enabled: bool = True
     remark: str = ""
-    channel_remarks: dict[str, str] = field(default_factory=dict)
     vendor: str = "hikvision"
     web_url: str = ""
     channel_order: tuple[int, ...] = ()
@@ -152,12 +151,6 @@ class DeviceConfig:
             return channels
         positions = {number: index for index, number in enumerate(self.channel_order)}
         return sorted(channels, key=lambda channel: positions.get(channel.channel_no, len(positions)))
-
-    def channel_label(self, channel: ChannelInfo) -> str:
-        custom = self.channel_remarks.get(str(channel.channel_no), "").strip()
-        if custom:
-            return custom
-        return channel.name
 
     @classmethod
     def from_dict(cls, raw: dict) -> "DeviceConfig":
@@ -181,10 +174,6 @@ class DeviceConfig:
             group=str(raw.get("group") or "默认分组"),
             enabled=bool(raw.get("enabled", True)),
             remark=str(raw.get("remark") or ""),
-            channel_remarks={
-                str(key): value for key, value in raw["channel_remarks"].items()
-                if isinstance(value, str)
-            } if isinstance(raw.get("channel_remarks"), dict) else {},
             hidden_channels=tuple(dict.fromkeys(
                 number for number in hidden if type(number) is int and number >= 0
             )) if isinstance(hidden, list) else (),
@@ -222,6 +211,8 @@ class WallLayout:
 
     def config_dict(self):
         data = asdict(self)
+        data.pop("source_view", None)
+        data.pop("password_hash", None)
         if self.layout:
             data["layout"] = self.layout.id or self.layout.geometry()
         return data
@@ -273,6 +264,10 @@ class WallLayout:
     def read_template(cls, path: Path, device_ids: set[str]) -> "WallLayout":
         with path.open("rb") as stream:
             data = stream.read(2_097_153)
+        return cls.parse_template(data, device_ids)
+
+    @classmethod
+    def parse_template(cls, data: bytes, device_ids: set[str]) -> "WallLayout":
         if len(data) > 2_097_152:
             raise ValueError("模板不能超过 2 MiB")
         try:
@@ -285,7 +280,7 @@ class WallLayout:
                 raise ValueError("模板格式错误或超过 8192 格")
             draft = cls._parse_layout(raw, "", "")
         except (KeyError, TypeError, AttributeError, RecursionError, UnicodeError, json.JSONDecodeError) as exc:
-            raise ValueError("大屏模板格式错误") from exc
+            raise ValueError("画面方案模板格式错误") from exc
         positions = [WallChannel(ref.device_id, ref.channel_no, "")
                      if ref and ref.device_id in device_ids else None for ref in draft.positions]
         return cls("", draft.name, "", tuple(ref for ref in positions if ref), draft.grid_size,
@@ -297,32 +292,32 @@ class WallLayout:
         name = data["name"]
         grid_size = upgrade_grid(data.get("grid_size", 0))
         if type(grid_size) is not int or grid_size not in (0, *GRID_SIZES):
-            raise ValueError("大屏布局分屏数无效")
+            raise ValueError("画面方案分屏数无效")
         stream = data.get("stream_type", -1)
         rotation = data.get("rotation_seconds", 0)
         if type(stream) is not int or stream not in (-1, 0, 1, AUTO_STREAM):
-            raise ValueError("大屏码流选项无效")
+            raise ValueError("方案码流选项无效")
         if type(rotation) is not int or (rotation != 0 and not 5 <= rotation <= 3600):
-            raise ValueError("大屏轮巡间隔无效")
+            raise ValueError("方案轮巡间隔无效")
         channels = []
         seen = set()
         for raw in data["channels"]:
             device_id, channel_no = raw["device_id"], raw["channel_no"]
             if not isinstance(device_id, str) or not device_id or type(channel_no) is not int or channel_no < 0:
-                raise ValueError("大屏布局包含无效通道")
+                raise ValueError("画面方案包含无效通道")
             if (device_id, channel_no) in seen:
-                raise ValueError("大屏布局包含重复通道")
+                raise ValueError("画面方案包含重复通道")
             seen.add((device_id, channel_no))
             channels.append(WallChannel(device_id, channel_no, str(raw.get("label") or "")))
         if not channels and not allow_empty:
-            raise ValueError("大屏布局至少需要一个通道")
+            raise ValueError("画面方案至少需要一个通道")
         empty = data.get("empty_slots", [])
         fullscreen = data.get("start_fullscreen", False)
         if (not isinstance(empty, list) or any(type(i) is not int or not 0 <= i < len(channels) + len(empty)
                                                for i in empty) or len(set(empty)) != len(empty)):
-            raise ValueError("大屏预留位置无效")
+            raise ValueError("方案预留位置无效")
         if type(fullscreen) is not bool:
-            raise ValueError("大屏全屏设置无效")
+            raise ValueError("方案全屏设置无效")
         layout = data.get("layout")
         if layout is not None and not isinstance(layout, Layout):
             layout = Layout.parse(layout, external=True)
@@ -337,22 +332,28 @@ class Viewer:
     password_hash: str
     enabled: bool
     grants: tuple[tuple[str, str, int], ...]
+    level: int = 0
+    channels: tuple[tuple[str, int], ...] = ()
+    startup_view: str = ""
 
 
 def parse_viewers(raw):
     if not isinstance(raw, list):
-        raise ValueError("查看账号列表无效")
+        raise ValueError("账号列表无效")
     users, names, ids = [], {"admin", "管理员"}, set()
     for item in raw:
         if not isinstance(item, dict):
-            raise ValueError("查看账号无效")
-        uid, name, password, enabled, grants = (item.get(k) for k in
-            ("id", "name", "password_hash", "enabled", "grants"))
+            raise ValueError("账号无效")
+        grants = item.get("grants", [])
+        startup = item.get("startup_view", "")
+        if not isinstance(startup, str):
+            raise ValueError("账号启动方案无效")
+        uid, name, password, enabled = (item.get(k) for k in ("id", "name", "password_hash", "enabled"))
         if (not isinstance(uid, str) or not uid.strip() or uid in ids or
                 not isinstance(name, str) or not name.strip() or name.strip().casefold() in names or
                 not isinstance(password, str) or not parse_hash(password) or type(enabled) is not bool or
                 not isinstance(grants, list)):
-            raise ValueError("查看账号、密码或授权格式无效")
+            raise ValueError("账号、密码或授权格式无效")
         for grant in grants:
             if (not isinstance(grant, list) or len(grant) != 3 or
                     not all(isinstance(k, str) and k for k in grant[:2]) or
@@ -360,7 +361,14 @@ def parse_viewers(raw):
                 raise ValueError("大屏通道授权无效")
         names.add(name.strip().casefold())
         ids.add(uid)
-        users.append(Viewer(uid, name.strip(), password, enabled, tuple(dict.fromkeys(map(tuple, grants)))))
+        level, channels = item.get("level", -1), item.get("channels", [])
+        if type(level) is not int or level not in range(-1, 4) or not isinstance(channels, list):
+            raise ValueError("账号访问权限无效")
+        if any(not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
+               or not row[0] or type(row[1]) is not int or row[1] < 0 for row in channels):
+            raise ValueError("账号通道授权无效")
+        users.append(Viewer(uid, name.strip(), password, enabled, tuple(dict.fromkeys(map(tuple, grants))),
+                            level, tuple(dict.fromkeys(map(tuple, channels))), startup))
     return tuple(users)
 
 
@@ -374,35 +382,120 @@ def resolve_walls(walls, views):
             if view is None:
                 raise ValueError(f"大屏「{wall.name}」引用的画面方案不存在")
             wall = replace(wall, channels=view.channels, empty_slots=view.empty_slots,
-                           grid_size=view.grid_size, layout=view.layout)
+                           grid_size=view.grid_size, layout=view.layout,
+                           stream_type=view.stream_type if wall.stream_type == -1 else wall.stream_type)
         resolved.append(wall)
     return resolved
 
 
-def prune_grants(users, walls, devices):
+def prune_grants(users, views, devices):
     ids = {dev.id for dev in devices}
-    allowed = {(wall.id, ch.device_id, ch.channel_no) for wall in walls
-               for ch in wall.channels if ch.device_id in ids}
-    return tuple(replace(user, grants=tuple(g for g in user.grants if g in allowed)) for user in users)
+    targets = {v.id for v in views}
+    return tuple(replace(user, startup_view=user.startup_view if user.startup_view in targets else "",
+                         channels=tuple(g for g in user.channels if g[0] in ids)) for user in users)
 
 
-def permitted_walls(cfg, user):
-    if not cfg.account_mode or not cfg.wall_access_enabled or not user.enabled or user not in cfg.viewers:
-        return []
-    enabled = {dev.id for dev in cfg.devices if dev.enabled}
-    grants = set(user.grants)
-    result = []
-    for wall in cfg.wall_layouts:
-        positions = [ref if ref and ref.device_id in enabled and
-                     (wall.id, ref.device_id, ref.channel_no) in grants else None for ref in wall.positions]
-        # Preserve the layout but omit pages containing no authorized channels.
-        size = wall.page_size
-        pages = [positions[i:i+size] for i in range(0, len(positions), size)]
-        visible = [ref for page in pages if any(page) for ref in page]
-        if visible:
-            result.append(replace(wall, password_hash="", channels=tuple(filter(None, visible)),
-                                  empty_slots=tuple(i for i, ref in enumerate(visible) if not ref)))
-    return result
+def legacy_wall_users(walls):
+    """Keep active legacy wall passwords limited to their original wall positions."""
+    names = {"admin", "管理员"}
+    users = []
+    for wall in walls:
+        if not wall.password_hash:
+            continue
+        base = name = wall.name.strip()
+        suffix = 1
+        while name.casefold() in names:
+            suffix += 1
+            name = f"{base}-{suffix}"
+        names.add(name.casefold())
+        grants = tuple(dict.fromkeys((wall.id, c.device_id, c.channel_no) for c in wall.channels))
+        users.append(Viewer("wall-" + wall.id, name, wall.password_hash, True, grants, -1))
+    return tuple(users)
+
+
+def _visible_collections(items, allowed, enabled, *, skip_empty_pages=False):
+    filtered = []
+    for item in items:
+        positions = [c if c and c.device_id in enabled and (c.device_id, c.channel_no) in allowed else None
+                     for c in item.positions]
+        if skip_empty_pages and len(positions) > item.page_size:
+            size = item.page_size
+            pages = (positions[i:i + size] for i in range(0, len(positions), size))
+            positions = [ref for page in pages if any(page) for ref in page]
+            if not item.grid_size and not item.layout:
+                item = replace(item, grid_size=size)
+        if any(positions):
+            filtered.append(replace(item, channels=tuple(filter(None, positions)),
+                                    empty_slots=tuple(i for i, c in enumerate(positions) if not c)))
+    return filtered
+
+
+def client_config(cfg, user):
+    """Limit a named client to explicit channels. Never persist this projection."""
+    if not cfg.account_mode or user not in cfg.viewers or not user.enabled:
+        raise ValueError("账号未授权")
+    if user.level == 3:
+        return cfg
+    if user.level not in (0, 1, 2):
+        raise ValueError("账号权限无效")
+    allowed = set(user.channels)
+    ids = {device for device, _ in allowed}
+    devices = [replace(d, hidden_channels=(), channel_order=tuple(
+        n for n in d.channel_order if (d.id, n) in allowed)) for d in cfg.devices if d.id in ids and d.enabled]
+    if not devices:
+        raise ValueError("没有可查看的通道")
+    enabled = {d.id for d in devices}
+
+    views = _visible_collections(cfg.views, allowed, enabled, skip_empty_pages=True)
+    favorites = _visible_collections(cfg.favorites, allowed, enabled)
+    startup = user.startup_view or cfg.startup_view
+    if startup == "last":
+        startup = cfg.last_view
+    targets = {item.id for item in views + favorites}
+    if favorites:
+        targets.add("favorites")
+    return replace(cfg, devices=devices, groups=list(dict.fromkeys(d.group for d in devices)),
+                   viewers=(), manage_password="", views=views, favorites=favorites,
+                   startup_view=startup if startup in targets else "",
+                   last_view="", patrol_targets=(), debug_mode=False)
+
+
+def _migrate_wall_access(walls, views, favorites, users, devices):
+    """Snapshot linked layouts and convert only explicit, still valid grants."""
+    ids = {"new", "last", "favorites", *STARTUP_CONNECT_MODES, *(v.id for v in views + favorites)}
+    names = {v.name.casefold() for v in views}
+    available = {d.id for d in devices}
+    grants = {}
+    for wall in walls:
+        slots = [c if c and c.device_id in available else None for c in wall.positions]
+        if not any(slots):
+            continue
+        key, name = wall.id, wall.name
+        while key in ids:
+            key = "legacy-" + key
+        suffix = 1
+        while name.casefold() in names:
+            suffix += 1
+            name = f"{wall.name} ({suffix})"
+        ids.add(key)
+        names.add(name.casefold())
+        view = replace(wall, id=key, name=name, password_hash="", source_view="",
+                       channels=tuple(filter(None, slots)),
+                       empty_slots=tuple(i for i, c in enumerate(slots) if not c))
+        views.append(view)
+        for c in view.channels:
+            grants[wall.id, c.device_id, c.channel_no] = key
+
+    migrated = []
+    for user in users:
+        if user.level == -1:
+            valid = [g for g in user.grants if g in grants]
+            user = replace(user, level=0, startup_view=grants[valid[0]] if valid else "",
+                           channels=tuple(dict.fromkeys(g[1:] for g in valid)))
+        migrated.append(replace(user, grants=()))
+    return prune_grants(migrated, views, devices)
+
+
 
 @dataclass
 class AppConfig:
@@ -415,12 +508,10 @@ class AppConfig:
     capture_dir: str = ""
     groups: list[str] = field(default_factory=list)
     default_group: str = DEFAULT_GROUP
-    open_password: str = ""
     manage_password: str = ""
-    wall_access_enabled: bool = False
+    lock_minutes: int = 15
     account_mode: bool = False
     viewers: tuple[Viewer, ...] = ()
-    wall_layouts: list[WallLayout] = field(default_factory=list)
     connect_all_on_start: bool = False
     debug_mode: bool = False
     log_retention_days: int = DEFAULT_LOG_RETENTION_DAYS
@@ -478,11 +569,6 @@ class AppConfig:
             return WallLayout(key, "全部收藏", "", tuple(unique.values()))
         return next((item for item in (*self.views, *self.favorites) if item.id == key), None)
 
-
-    def wall_usage(self, device_id: str) -> list[tuple[str, int]]:
-        return [(wall.name, count) for wall in self.wall_layouts
-                if (count := sum(ref.device_id == device_id for ref in wall.channels))]
-
     def validate_migration(self) -> None:
         # Old local configurations must remain accessible for repair.
         endpoints = {}
@@ -490,12 +576,6 @@ class AppConfig:
             if dev.endpoint in endpoints:
                 raise ValueError(f"设备“{dev.name}”与“{endpoints[dev.endpoint]}”的品牌、地址和端口重复。")
             endpoints[dev.endpoint] = dev.name
-        names = {"管理员"}
-        for wall in self.wall_layouts:
-            name = wall.name.strip().casefold()
-            if name in names:
-                raise ValueError(f"大屏名称“{wall.name}”重复或与管理员名称冲突。")
-            names.add(name)
 
     def group_names(self) -> list[str]:
         names = [*self.groups, *(device.group for device in self.devices)]
@@ -552,6 +632,43 @@ class ConfigStore:
 
     def default_capture_dir(self) -> Path:
         return self.data_dir / "captures"
+
+    def _personal_path(self, user: Viewer) -> Path:
+        # Account IDs from imported configurations need not be safe filenames.
+        key = hashlib.sha256(user.id.encode()).hexdigest()
+        return self.data_dir / "personal" / (key + ".dat")
+
+    def load_personal_view(self, user: Viewer, devices) -> WallLayout | None:
+        path = self._personal_path(user)
+        try:
+            with path.open("rb") as src:
+                encrypted = src.read(3 * 1024 * 1024)
+        except FileNotFoundError:
+            return None
+        enabled = {d.id for d in devices if d.enabled}
+        data = _dpapi(encrypted, protect=False)
+        item = WallLayout.parse_template(data, enabled)
+        visible = _visible_collections([item], set(user.channels), enabled, skip_empty_pages=True)
+        if not visible:
+            return None
+        return replace(visible[0], id=uuid.uuid4().hex, name="我的画面")
+
+    def save_personal_view(self, user: Viewer, item: WallLayout | None) -> None:
+        # A restricted session must never write its filtered config back to config.dat.
+        if not user.enabled or user.level not in (0, 1, 2) or not self.session_current():
+            raise ValueError("账号已失效，请重新登录。")
+        path = self._personal_path(user)
+        if item is None:
+            path.unlink(missing_ok=True)
+            return
+        allowed = set(user.channels)
+        if any((c.device_id, c.channel_no) not in allowed for c in item.channels):
+            raise ValueError("画面包含未授权通道，请重新选择。")
+        data = item.template_bytes()
+        WallLayout.parse_template(data, {d for d, _ in allowed})
+        encrypted = _dpapi(data, protect=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_encrypted_config(path, encrypted)
 
     def _read_current(self):
         with self.config_path.open("rb") as source:
@@ -646,12 +763,14 @@ class ConfigStore:
             return row
 
         try:
-            wall_layouts = [WallLayout.from_dict(resolve(item), account_mode=raw.get("account_mode") is True) for item in raw.get("wall_layouts", [])]
+            layouts_only = raw.get("account_mode") is True or raw.get("wall_access_enabled") is False
+            wall_layouts = [WallLayout.from_dict(resolve(item), account_mode=layouts_only)
+                            for item in raw.get("wall_layouts", [])]
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError("大屏布局配置无效") from exc
         if len({wall.id for wall in wall_layouts}) != len(wall_layouts):
             raise ValueError("配置包含重复的大屏标识")
-        wall_access_enabled = raw.get("wall_access_enabled", bool(wall_layouts))
+        wall_access_enabled = raw.get("wall_access_enabled", bool(wall_layouts) or raw.get("account_mode") is True)
         if type(wall_access_enabled) is not bool:
             raise ValueError("大屏登录状态无效")
         if wall_access_enabled and not raw.get("manage_password"):
@@ -661,7 +780,7 @@ class ConfigStore:
             raise ValueError("账号模式必须启用管理员登录")
         viewers = parse_viewers(raw.get("viewers", []))
         if viewers and not account_mode:
-            raise ValueError("查看账号必须使用账号登录模式")
+            raise ValueError("账号必须使用账号登录模式")
         default_group = str(raw.get("default_group") or DEFAULT_GROUP).strip() or DEFAULT_GROUP
         passwords = [raw.get("open_password", ""), raw.get("manage_password", "")]
         passwords.extend(wall.password_hash for wall in wall_layouts)
@@ -715,8 +834,12 @@ class ConfigStore:
 
         views = collections("views")
         wall_layouts = resolve_walls(wall_layouts, views)
-        viewers = prune_grants(viewers, wall_layouts, devices)
+        # A legacy open password may become admin only if there was no separate administrator.
+        manage_password = raw.get("manage_password") or raw.get("open_password") or ""
+        if wall_access_enabled and not account_mode:
+            viewers = legacy_wall_users(wall_layouts)
         favorites = collections("favorites") if "favorites" in raw else AppConfig().favorites
+        viewers = _migrate_wall_access(wall_layouts, views, favorites, viewers, devices)
         targets = [v.id for v in views + favorites]
         seconds = raw.get("patrol_seconds", 10)
         if type(seconds) is not int or not 5 <= seconds <= 3600:
@@ -783,7 +906,12 @@ class ConfigStore:
             (16, 1, 9), (9, 1, 9)
         ):
             grid_size, stream_type, auto_grid = DEFAULT_GRID_SIZE, DEFAULT_STREAM, DEFAULT_AUTO_GRID
+        from app.permissions import TIMEOUTS
+        lock_minutes = raw.get("lock_minutes", 15)
+        if type(lock_minutes) is not int or lock_minutes not in TIMEOUTS:
+            raise ValueError("自动锁定时间无效")
         return AppConfig(
+            lock_minutes=lock_minutes,
             theme=theme,
             devices=devices,
             layouts=layouts, default_layout=default_layout, hd_limit=hd_limit, **flags,
@@ -801,15 +929,15 @@ class ConfigStore:
             log_retention_days=log_retention_days,
             export_dir=export_dir,
             capture_dir=capture_dir,
-            open_password=str(raw.get("open_password") or ""),
-            manage_password=str(raw.get("manage_password") or ""),
-            wall_access_enabled=wall_access_enabled, account_mode=account_mode, viewers=viewers,
-            wall_layouts=wall_layouts,
+            manage_password=manage_password,
+            account_mode=bool(manage_password), viewers=viewers,
         )
 
     @staticmethod
     def _encode_config(cfg: AppConfig, *, include_local_paths: bool) -> bytes:
-        walls = resolve_walls(cfg.wall_layouts, cfg.views)
+        viewers = cfg.viewers
+        if (viewers or cfg.account_mode) and not cfg.manage_password:
+            raise ValueError("存在账号或登录保护，不能保存为免密配置")
         payload = {
             "grid_size": cfg.grid_size,
             "aspect_mode": cfg.aspect_mode,
@@ -836,13 +964,11 @@ class ConfigStore:
             "stream_type": cfg.stream_type,
             "close_action": cfg.close_action,
             "log_retention_days": cfg.log_retention_days,
-            "open_password": cfg.open_password,
             "manage_password": cfg.manage_password,
-            "wall_access_enabled": cfg.wall_access_enabled,
-            "account_mode": cfg.account_mode,
-            "viewers": [asdict(u) for u in prune_grants(cfg.viewers, walls, cfg.devices)],
-            "wall_layouts": [dict(wall.config_dict(), password_hash="" if cfg.account_mode else wall.password_hash)
-                             for wall in walls],
+            "lock_minutes": cfg.lock_minutes,
+            "account_mode": bool(cfg.manage_password),
+            "viewers": [{k: v for k, v in asdict(u).items() if k != "grants"}
+                        for u in prune_grants(viewers, cfg.views, cfg.devices)],
             "devices": [asdict(device) for device in cfg.devices],
         }
         if include_local_paths:

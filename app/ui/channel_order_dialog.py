@@ -61,7 +61,7 @@ class ChannelOrderDialog(QDialog):
         self.channels.clear()
         row_height = max(30, self.channels.fontMetrics().height() + 10)
         for channel in channels:
-            label = f"{self._device.channel_label(channel)} · 通道 {channel.display_index}"
+            label = f"{channel.name} · 通道 {channel.display_index}"
             if not channel.online:
                 label += " · 离线"
             item = QListWidgetItem(label, self.channels)
