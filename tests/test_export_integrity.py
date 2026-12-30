@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -68,6 +69,48 @@ class ExportIntegrity(unittest.TestCase):
         sdk.login.return_value.serial_number = "replacement"
         self.assertFalse(checkpoint(identity("nvr1")).restore(0, dest, lambda: False))
         self.assertTrue(checkpoint(key).restore(0, dest, lambda: False))
+        data = json.loads((folder / "resume.json").read_text("utf8"))
+        data["vendor"] = "dahua"
+        (folder / "resume.json").write_text(json.dumps(data), "utf8")
+        other = ExportCheckpoint(self.target, "same-id", 33, self.start, self.end, 30,
+                                 identity=key, plan=plan, vendor="hikvision")
+        self.assertFalse(other.restore(0, self.root / "mismatch.mp4", lambda: False))
+
+    def test_native_volumes_restore_vendor_channel_and_coverage_without_reuse(self):
+        from app.ui.export_center import RecoveryDialog
+        sdk = Mock(supports_search_cancel=True)
+        sdk.is_dahua.return_value = True
+        sdk.find_recordings.return_value = [self.span(10, 420)]
+        job = ExportDialog(sdk, 1, 33, "NVR", self.start, self.end, self.root)
+        def download(channel, start, end, path):
+            path.write_bytes(b"DHAV")
+            path.with_name("recording_1.mp4").write_bytes(b"more")
+        job._download = download
+        with (patch("app.ui.export_dialog.find_ffmpeg_executable", return_value="ffmpeg"),
+              patch("app.ui.export_dialog.remux_to_mp4", return_value=(False, "failed")) as live):
+            job._export_one(33, self.start, self.end, self.target, False)
+        folder, = self.root.glob("*.parts")
+        manifest = folder / "resume.json"
+        data = json.loads(manifest.read_text("utf8"))
+        self.assertEqual((data["vendor"], data["task"][3], data["format"]), ("dahua", 33, "dhav"))
+        self.assertEqual(data["records"], {})
+        recovery = RecoveryDialog(folder, None)
+        with patch("app.ui.export_center.remux_to_mp4", return_value=(False, "failed")) as replay:
+            recovery._publish(0, None, self.target, False)
+        for call in (live, replay):
+            opts = call.call_args.kwargs
+            self.assertEqual((opts["vendor"], opts["requested_seconds"], opts["expected_seconds"],
+                              opts["slice_seconds"]), ("dahua", 600, 410, (410,)))
+        data.pop("vendor")
+        data["task"][6] = 30
+        manifest.write_text(json.dumps(data), "utf8")
+        self.assertEqual(RecoveryDialog(folder, None).vendor, "dahua")
+        (folder / "recording.mp4").write_bytes(b"generic")
+        self.assertIsNone(RecoveryDialog(folder, None).vendor)
+        data["vendor"] = "invalid"
+        manifest.write_text(json.dumps(data), "utf8")
+        with self.assertRaises(ValueError):
+            RecoveryDialog(folder, None)
 
     def test_native_volumes_grouped_and_bad_slices_rejected(self):
         a, b = self.root / "recording.mp4", self.root / "part-00001/recording.mp4"

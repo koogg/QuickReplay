@@ -1,7 +1,8 @@
-"""Recover only complete SDK time slices from a failed split export."""
+"""Preserve export metadata for manual recovery. Reuse only verified SDK time slices."""
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from threading import BoundedSemaphore
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -10,7 +11,31 @@ from uuid import uuid4
 from app.media_timing import RecordingPlan
 
 
-def archived_plan(folder):
+@dataclass(frozen=True)
+class ArchivedExport:
+    vendor: str | None
+    channel: int
+    start: datetime
+    end: datetime
+    plan: RecordingPlan
+
+
+def recording_format(folder):
+    source = folder / "recording.mp4"
+    try:
+        if folder.is_symlink() or folder.is_junction() or source.is_symlink() or not source.is_file():
+            return None
+        with source.open("rb") as stream:
+            header = stream.read(12)
+    except OSError:
+        # Format is optional. A locked file must not prevent saving the checkpoint.
+        return None
+    if header[4:8] == b"ftyp":
+        return "mp4"
+    return {b"DHAV": "dhav", b"IMKH": "imkh", b"\0\0\1\xba": "mpeg-ps"}.get(header[:4])
+
+
+def archived_export(folder):
     """Read local timing evidence without trusting manifest filenames or paths."""
     manifest = folder / "resume.json"
     if not manifest.exists():
@@ -18,21 +43,31 @@ def archived_plan(folder):
     if folder.is_symlink() or folder.is_junction() or manifest.is_symlink() or manifest.stat().st_size > 4_000_000:
         raise ValueError("分片记录无效")
     try:
-        task = json.loads(manifest.read_text("utf8"))["task"]
+        data = json.loads(manifest.read_text("utf8"))
+        task = data["task"]
         if task[0] == 1:
             return None
-        version, _, _, _, first, last, minutes, _, coverage = task
+        version, _, _, channel, first, last, minutes, _, coverage = task
+        vendor = data.get("vendor")
+        if vendor not in (None, "hikvision", "dahua") or type(channel) is not int:
+            raise ValueError
         start, end = datetime.fromisoformat(first), datetime.fromisoformat(last)
-        if version != 2 or minutes not in (30, 60) or not coverage or end-start > timedelta(days=366):
+        if version != 2 or minutes not in (0, 30, 60) or not coverage or end-start > timedelta(days=366):
             raise ValueError
         records = [SimpleNamespace(start_time=start + timedelta(seconds=a), stop_time=start + timedelta(seconds=b))
                    for a, b in coverage]
-        plan = RecordingPlan.build(start, end, timedelta(minutes=minutes), records)
+        step = timedelta(minutes=minutes) if minutes else end - start
+        plan = RecordingPlan.build(start, end, step, records)
         if [list(pair) for pair in plan.coverage] != coverage:
             raise ValueError
-        return plan
+        return ArchivedExport(vendor, channel, start, end, plan)
     except (TypeError, KeyError, ValueError, OverflowError, IndexError) as exc:
         raise ValueError("无法确认分片原始时间范围") from exc
+
+
+def archived_plan(folder):
+    archive = archived_export(folder)
+    return archive.plan if archive else None
 
 
 def _files(folder):
@@ -55,7 +90,9 @@ def _digest(path, cancelled):
 
 
 class ExportCheckpoint:
-    def __init__(self, path, device, channel, start, end, minutes, *, identity, plan):
+    def __init__(self, path, device, channel, start, end, minutes, *, identity, plan, vendor=None):
+        self.plan = plan
+        self.vendor = vendor
         self.identity = identity
         self.task = [2, path.name, device, channel, start.isoformat(), end.isoformat(), minutes,
                      identity, [list(pair) for pair in plan.coverage]]
@@ -78,7 +115,8 @@ class ExportCheckpoint:
                 if info.st_size > 4_000_000:
                     continue
                 data = json.loads(manifest.read_text("utf8"))
-                if data["task"] != self.task or not isinstance(data["records"], dict):
+                if (data["task"] != self.task or not isinstance(data["records"], dict)
+                        or data.get("vendor") not in (None, vendor)):
                     continue
                 self.used.add(folder)
                 blocked = data.get("invalid", [])
@@ -149,11 +187,12 @@ class ExportCheckpoint:
             if progress:
                 progress(f"校验保留分段 {pos}/{len(self.pending)}")
             self.verify(index, root if not index else root / f"part-{index:05}", cancelled)
-        if self.available or self.invalid:
+        if self.available or self.invalid or self.vendor:
             tmp = root / ("resume-" + uuid4().hex + ".tmp")
             pending = {str(i) for i in self.pending} - self.records.keys()
             with tmp.open("x", encoding="utf8") as output:
-                json.dump(dict(task=self.task, records=self.records, pending=sorted(pending),
+                json.dump(dict(task=self.task, vendor=self.vendor, format=recording_format(root),
+                               records=self.records, pending=sorted(pending),
                                invalid=sorted(self.invalid | pending)), output)
             tmp.replace(root / "resume.json")
 

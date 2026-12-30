@@ -137,7 +137,7 @@ class DiagnosticsTests(unittest.TestCase):
                 stages = []
                 out.write_bytes(b"original")
                 with patch.object(diagnostics, "_sink", RuntimeLogs(root)):
-                    ok, detail = remux_to_mp4(src, out, ffmpeg_exe=exe, dahua_seconds=12, task="test",
+                    ok, detail = remux_to_mp4(src, out, ffmpeg_exe=exe, vendor="dahua", requested_seconds=12, task="test",
                                                progress=lambda pct, msg: stages.append(pct))
                 logs = "".join(p.read_text(encoding="utf8") for p in diagnostics.files(root / "logs"))
                 self.assertIn("dts_pts_duration=[(", logs)

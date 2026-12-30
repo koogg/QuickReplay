@@ -252,6 +252,36 @@ class PerformanceTests(unittest.TestCase):
             with patch("app.ui.export_dialog.find_ffmpeg_executable", return_value=None):
                 self.assertTrue(job._stage_download(33,START,END,target).is_file())
 
+    def test_volume_size_counts_only_current_download(self):
+        from app.ui.export_dialog import _volume_bytes
+        with tempfile.TemporaryDirectory() as folder:
+            raw = Path(folder) / "recording.mp4"
+            raw.write_bytes(b"123")
+            raw.with_name("recording_1.mp4").write_bytes(b"45")
+            raw.with_name("recording_backup.mp4").write_bytes(b"ignored")
+            self.assertEqual(_volume_bytes(raw), 5)
+
+    def test_scheduler_resumes_after_cooldown_without_progress_events(self):
+        from app.export_queue import _DeviceRate, perf_counter
+        release, second = threading.Event(), threading.Event()
+        job = Mock(download_workers=2, batch=True, sources={1:("a",), 2:("a",)})
+        job.channels = dict.fromkeys(job.sources, "camera")
+        def stage(ch, *args):
+            if ch == 1:
+                release.wait(4)
+            else:
+                second.set()
+        job._stage_download.side_effect = stage
+        with patch("app.export_queue._DeviceRate", side_effect=lambda: _DeviceRate(serial_until=perf_counter()+.2)):
+            queue = ExportQueue()
+            try:
+                queue.submit(job, START, END, dict.fromkeys(job.sources, Path("test.mp4")), False)
+                self.assertFalse(second.wait(.05))
+                self.assertTrue(second.wait(2))
+            finally:
+                release.set()
+                queue.shutdown()
+
     def test_scheduler_rotates_batches_and_recorders(self):
         queue = ExportQueue()
         release, entered = threading.Event(), threading.Event()

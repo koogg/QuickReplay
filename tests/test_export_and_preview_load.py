@@ -137,7 +137,7 @@ class LoadTests(unittest.TestCase):
             with patch("app.ffmpeg_helper._tools", return_value=(run, inspect)), patch(
                     "app.ffmpeg_helper.track_lengths", return_value={"vide": [1.895]}), patch(
                     "app.ffmpeg_helper.enabled", return_value=False):
-                ok, detail = remux_to_mp4(raw, out, "ffmpeg", dahua_seconds=600)
+                ok, detail = remux_to_mp4(raw, out, "ffmpeg", vendor="dahua", requested_seconds=600)
             self.assertFalse(ok)
             self.assertIn("时间戳" if bad_dts else "1.895", detail)
             self.assertEqual(out.read_bytes(), b"existing")

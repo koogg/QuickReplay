@@ -13,6 +13,7 @@ from typing import Callable
 
 from app.video_aspect import StreamSize, display_ratio
 from app.preview_errors import PreviewErrors
+from app.sdk_errors import DownloadError, SDKError
 from app.preview_activity import PreviewActivity, PreviewMonitor
 
 # Type aliases matching Win64 HCNetSDK.h
@@ -693,9 +694,17 @@ class StreamKeyError(RuntimeError):
     retryable = False
 
 
-class HikSDKError(RuntimeError):
+class HikSDKError(SDKError):
+    _download_errors = {
+        2: DownloadError.PERMISSION_DENIED,
+        7: DownloadError.CONNECTION_FAILED,
+        10: DownloadError.RECEIVE_TIMEOUT,
+        13: DownloadError.PERMISSION_DENIED,
+    }
+
     def __init__(self, message: str, error_code: int = -1):
         self.error_code = error_code
+        self.download_error = self._download_errors.get(error_code, DownloadError.OTHER)
         self.retryable = error_code not in (1, 2, 13, 26, 152, 153)
         detail = ERROR_MESSAGES.get(error_code, "")
         suffix = f"（错误码 {error_code}: {detail}）" if detail else (f"（错误码 {error_code}）" if error_code >= 0 else "")

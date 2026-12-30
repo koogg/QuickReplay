@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Callable
 
 from app.diagnostics import enabled, trace
+from app.sdk_errors import DownloadError, SDKError
 from app.preview_activity import PreviewActivity, PreviewMonitor
 
 from app.hcnetsdk import (
@@ -93,10 +94,18 @@ _DownloadProgress = c.WINFUNCTYPE(None, Handle, Dword, Dword, Int, _Record, c.c_
 _RealDataCallback = c.WINFUNCTYPE(None, Handle, Dword, Ptr, Dword, Handle, c.c_size_t)
 
 
-class DahuaSDKError(RuntimeError):
+class DahuaSDKError(SDKError):
+    _download_errors = {
+        25: DownloadError.PERMISSION_DENIED,
+        107: DownloadError.CONNECTION_FAILED,
+        108: DownloadError.CONNECTION_FAILED,
+        1033: DownloadError.CHANNEL_BUSY,
+    }
+
     def __init__(self, message: str, error_code: int = -1):
         super().__init__(message)
         self.error_code = error_code
+        self.download_error = self._download_errors.get(error_code & 0x7fffffff, DownloadError.OTHER)
         self.retryable = error_code not in (25, 100, 101, 104, 105, 117)
 
 
@@ -732,6 +741,10 @@ class DahuaSDK:
                 self._states.setdefault(key, state)
                 if owner is not None:
                     self._callback_owners.setdefault(key, owner)
+
+    @staticmethod
+    def is_dahua(handle):
+        return True
 
     def start_download_by_time(self, handle: int, channel: int, start: datetime, end: datetime, path: Path) -> int:
         state = [0]

@@ -95,7 +95,7 @@ class DahuaTimingTests(unittest.TestCase):
                 stream.write(header + bytes([sum(header) % 256]) + ext + body + b"dhav" + struct.pack("<I", size))
         out = self.path.with_suffix(".mp4")
         logs = []
-        ok, detail = remux_to_mp4(self.path, out, dahua_seconds=6, log_cb=logs.append)
+        ok, detail = remux_to_mp4(self.path, out, vendor="dahua", requested_seconds=6, log_cb=logs.append)
         self.assertTrue(ok, detail)
         self.assertTrue(any("顺延 1 毫秒" in line for line in logs))
 

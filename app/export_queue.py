@@ -2,10 +2,11 @@
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from queue import Queue
+from queue import Empty, Queue
 from threading import Lock, Thread
 import shutil
 from time import perf_counter
+from app.diagnostics import trace
 
 
 class ExportSpace:
@@ -69,6 +70,9 @@ class _DeviceRate:
         if elapsed < 10:
             return False
         rate = self.size / elapsed
+        if active == 2 and self.solo and now - self.sampled <= 600:
+            trace("双路下载测速", solo_mib_s=round(self.solo / 1048576, 2),
+                  combined_mib_s=round(rate / 1048576, 2))
         self.since, self.size = now, 0
         if active == 1 and rate:
             self.solo = rate if now - self.sampled > 600 or not self.solo else (self.solo + rate) / 2
@@ -156,10 +160,18 @@ class ExportQueue:
         active = 0
         limit = None
         closing = False
+        wake = None
+        cooldown_expired = object()
         with (ThreadPoolExecutor(2, thread_name_prefix="download") as downloads,
               ThreadPoolExecutor(1, thread_name_prefix="publish") as publisher):
             while not closing or waiting or inflight:
-                event = self.events.get()
+                try:
+                    event = self.events.get(timeout=None if wake is None else max(0, wake - perf_counter()))
+                except Empty:
+                    # Resume a second channel even if the SDK locks its output
+                    # and sends no byte progress events during the cooldown.
+                    event = cooldown_expired
+                wake = None
                 if event is None:
                     closing = True
                 elif isinstance(event, int):
@@ -181,7 +193,7 @@ class ExportQueue:
                     if limit is None:
                         limit = min(2, max(1, event.dialog.download_workers))
                     waiting.extend((event, ch) for ch in event.jobs)
-                else:
+                elif event is not cooldown_expired:
                     batch, ch, downloading = inflight.pop(event)
                     job = batch.dialog
                     active -= int(downloading)
@@ -224,6 +236,9 @@ class ExportQueue:
                                  (not busy[b.device(c)] or rates[b.device(c)].serial_until <= now))
                     index = min(available, key=priority, default=None)
                     if index is None:
+                        wake = min((rates[b.device(c)].serial_until for b, c in waiting
+                                    if b.source(c) not in occupied and busy[b.device(c)]
+                                    and rates[b.device(c)].serial_until > now), default=None)
                         break
                     batch, ch = waiting.pop(index)
                     device = batch.device(ch)
@@ -239,6 +254,9 @@ class ExportQueue:
                     rates.setdefault(device, _DeviceRate()).reset(perf_counter())
                     job = batch.dialog
                     delay = perf_counter() - batch.submitted
+                    trace("下载调度", queued_s=round(delay, 2), device_active=busy[device],
+                          total_active=active+1, limit=limit,
+                          cooldown_s=round(max(0, rates[device].serial_until-now), 1))
                     job.log_emitted.emit("INFO", f"{job.channels[ch]} 下载排队 {delay:.2f} 秒，"
                                          f"同设备 {busy[device]} 路，总计 {active+1}/{limit} 路")
                     task = downloads.submit(job._stage_download, ch, batch.start, batch.end, batch.jobs[ch])

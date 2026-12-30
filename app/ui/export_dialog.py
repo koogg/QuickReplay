@@ -24,8 +24,7 @@ from app.ffmpeg_helper import find_ffmpeg_executable, remux_to_mp4, probe_segmen
 from app.export_checkpoint import ExportCheckpoint
 from app.media_timing import RecordingPlan
 from app.export_queue import DownloadProgress, DownloadTimeout, ExportQueue, ExportSpace
-from app.hcnetsdk import HikSDK, HikSDKError
-from app.dahua_sdk import DahuaSDKError
+from app.sdk_errors import DownloadError, SDKError
 from app.ui.icons import icon
 
 
@@ -40,6 +39,13 @@ class DownloadStopError(RuntimeError):
     """The native writer may still be using its staging files."""
 
 
+def _volume_bytes(raw):
+    # Windows directory entries already contain sizes, including closed volumes.
+    with os.scandir(raw.parent) as entries:
+        return sum(entry.stat().st_size for entry in entries
+                   if entry.name == raw.name or re.fullmatch(r"recording_\d+\.mp4", entry.name, re.I))
+
+
 class ExportDialog(QDialog):
     RETRY_DELAYS = (1, 3, 6)
     release_requested = Signal(object)
@@ -52,7 +58,7 @@ class ExportDialog(QDialog):
     completed = Signal(object)
 
     def __init__(
-        self, sdk: HikSDK, user_id: int, channel_no: int, camera_label: str,
+        self, sdk, user_id: int, channel_no: int, camera_label: str,
         start: datetime, end: datetime, directory: Path, parent=None,
         *, additional_channels: tuple[tuple[int, str], ...] = (), download_workers: int = 2, sources=None,
     ):
@@ -98,8 +104,6 @@ class ExportDialog(QDialog):
         self._split_minutes = 0
         self._part_progress = {}
         self._tasks = {}
-        self._dahua_seconds = {}
-        self._plans = {}
         self.space = ExportSpace()
         self._sizes = {}
         self._probes = {}
@@ -555,7 +559,7 @@ class ExportDialog(QDialog):
         path.parent.mkdir(parents=True, exist_ok=True)
         user = self.sources[channel][1] if self.sources else self.user_id
         dahua = getattr(self.sdk, "is_dahua", lambda _: False)(user) is True
-        self._dahua_seconds[channel] = (end-start).total_seconds() if dahua else None
+        vendor = "dahua" if dahua else "hikvision"
         task = self._tasks[channel] = uuid.uuid4().hex[:12]
         free = shutil.disk_usage(path.parent).free
         trace("开始导出", task=task, session=user, vendor="大华" if dahua else "海康",
@@ -601,13 +605,16 @@ class ExportDialog(QDialog):
             hint = f"预计峰值 {peak/1048576:.1f} MiB" if peak else "索引无大小，按实际写入量检查"
             self.log_emitted.emit("INFO", f"{self.channels[channel]} {hint}，磁盘剩余 {free/1048576:.1f} MiB")
             self._progress.emit(channel, 0, hint)
-            if device and self._split_minutes and start + step < end:
+            # Keep the same recovery context for SDK volumes and timed slices.
+            resumable = bool(device and self._split_minutes and start + step < end)
+            identity = None
+            if resumable:
                 identity = getattr(self.sdk, "export_identity", lambda _: None)(user)
                 if not isinstance(identity, str) or not identity:
                     identity = None
                     self.log_emitted.emit("WARN", "未确认录像机身份，禁用旧分段自动复用")
-                checkpoint = ExportCheckpoint(path, device, number, start, end, self._split_minutes,
-                                              identity=identity, plan=plan)
+            checkpoint = ExportCheckpoint(path, device if resumable else None, number, start, end,
+                                          self._split_minutes, identity=identity, plan=plan, vendor=vendor)
             for cursor, until, covered in plan.slices:
                 if self._cancel.is_set():
                     break
@@ -615,7 +622,7 @@ class ExportDialog(QDialog):
                 target.parent.mkdir(exist_ok=True)
                 self._part_progress[channel] = ((cursor - start) / (end - start), (until - cursor) / (end - start))
                 trace("准备分段", task=task, index=completed+1, start=cursor, end=until, covered=covered)
-                restored = checkpoint and checkpoint.restore(completed, target, self._cancel.is_set)
+                restored = resumable and checkpoint.restore(completed, target, self._cancel.is_set)
                 if restored:
                     reused += 1
                     self.log_emitted.emit("INFO", f"{self.channels[channel]} 已校验并复用第 {completed + 1} 段")
@@ -625,15 +632,15 @@ class ExportDialog(QDialog):
                     break
                 if not target.is_file() or not target.stat().st_size:
                     raise RuntimeError(f"{cursor:%m-%d %H:%M} 起没有可导出的录像数据")
-                written = (self._sizes[channel][1] + target.stat().st_size
-                           + sum(p.stat().st_size for p in target.parent.glob("recording_*.mp4")))
+                segment_size = _volume_bytes(target)
+                written = self._sizes[channel][1] + segment_size
                 self._sizes[channel] = estimate, written
-                if checkpoint and not restored:
+                if resumable and not restored:
                     try:
                         checkpoint.remember(completed, target)
                     except OSError as exc:
                         self.log_emitted.emit("WARN", f"无法记录分段：{exc}")
-                trace("分段完成", task=task, index=completed+1, bytes=target.stat().st_size, reused=bool(restored))
+                trace("分段完成", task=task, index=completed+1, bytes=segment_size, reused=bool(restored))
                 if completed + 1 < len(plan.slices):
                     if inspector is None:
                         exe = find_ffmpeg_executable()
@@ -642,7 +649,7 @@ class ExportDialog(QDialog):
                         probes[target] = inspector.submit(probe_segment, target, exe, self._cancel.is_set)
                     # Overlap large slice verification with the next download.
                     # Do not extend publication or shutdown for a pending hash.
-                    if (checkpoint and completed in checkpoint.pending and checkpoint.identity
+                    if (resumable and completed in checkpoint.pending and checkpoint.identity
                             and sum(s.st_size for s in checkpoint.pending[completed].values()) >= 1048576):
                         inspector.submit(checkpoint.verify, completed, target.parent,
                                          lambda: self._cancel.is_set() or stop_hash.is_set())
@@ -659,8 +666,6 @@ class ExportDialog(QDialog):
                 else:
                     shutil.rmtree(staging, ignore_errors=True)
                 return None
-            if checkpoint:
-                self._checkpoints[channel] = checkpoint
             if probes:
                 self._probes[channel] = {p: f.result() for p, f in probes.items() if not f.exception()}
             elapsed = time.perf_counter() - began
@@ -669,9 +674,10 @@ class ExportDialog(QDialog):
             speed = f"复用 {reused} 个时段" if reused else f"平均 {size / max(elapsed, .001) / 1048576:.2f} MiB/s"
             self.log_emitted.emit("INFO", f"{self.channels[channel]} 下载完成，耗时 {elapsed:.1f} 秒，"
                                   f"{completed} 个时段，{len(files)} 个文件，{size} 字节，{speed}")
-            trace("下载完成", task=task, elapsed=round(elapsed, 2), bytes=size, segments=completed, reused=reused)
+            trace("下载完成", task=task, elapsed=round(elapsed, 2), bytes=size, segments=completed,
+                  files=len(files), reused=reused, avg_mib_s=None if reused else round(size/max(elapsed, .001)/1048576, 2))
             self._progress.emit(channel, 85, "等待封装 MP4…")
-            self._plans[channel] = plan
+            self._checkpoints[channel] = checkpoint
             return raw
         except Exception as exc:
             trace("下载失败", task=task, error=type(exc).__name__, completed=completed)
@@ -689,7 +695,7 @@ class ExportDialog(QDialog):
             raise
         finally:
             self._sizes.pop(channel, None)
-            if channel not in self._plans:
+            if channel not in self._checkpoints:
                 self.space.release(task)
             self._part_progress.pop(channel, None)
             release = self._releases.pop(channel, None)
@@ -703,7 +709,7 @@ class ExportDialog(QDialog):
             staging.rename(saved)
         except OSError:
             saved = staging
-        if checkpoint and (checkpoint.available or checkpoint.invalid):
+        if checkpoint:
             try:
                 checkpoint.save(saved, self._cancel.is_set, lambda msg: self.log_emitted.emit("INFO", msg))
                 if any(str(i) not in checkpoint.records for i in checkpoint.pending):
@@ -744,7 +750,7 @@ class ExportDialog(QDialog):
         staging = raw.parent
         probes = self._probes.pop(channel, None)
         checkpoint = self._checkpoints.pop(channel, None)
-        plan = self._plans.pop(channel, None)
+        plan = checkpoint.plan if checkpoint else None
         began = time.perf_counter()
         cleanup = True
         try:
@@ -767,7 +773,7 @@ class ExportDialog(QDialog):
                     options["probes"] = probes
                 ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set,
                                           log_cb=lambda msg: self.log_emitted.emit("INFO", f"{self.channels[channel]} {msg}"),
-                                          parts=parts, task=task, dahua_seconds=self._dahua_seconds.pop(channel, None),
+                                          parts=parts, task=task, vendor=checkpoint.vendor if checkpoint else None,
                                           expected_seconds=plan.expected if plan else None,
                                           requested_seconds=plan.requested if plan else None,
                                           slice_seconds=plan.lengths if plan else (),
@@ -830,7 +836,7 @@ class ExportDialog(QDialog):
             return None, f"导出失败：{exc}，已保留录像：{saved}"
         finally:
             self.space.release(self._tasks.get(channel))
-            if cleanup and checkpoint and self._cancel.is_set():
+            if cleanup and checkpoint and checkpoint.available and self._cancel.is_set():
                 saved = self._keep_parts(staging, path, checkpoint)
                 self.log_emitted.emit("INFO", f"已保留可续传分段：{saved}")
             elif cleanup:
@@ -851,11 +857,12 @@ class ExportDialog(QDialog):
                 if self.center and self.center.channel_guard and not self.center.channel_guard(device, user, number):
                     raise PermissionError("通道未授权，已停止下载")
                 handle = self.sdk.start_download_by_time(user, number, start, end, raw)
-            except (HikSDKError, DahuaSDKError) as exc:
+            except SDKError as exc:
                 trace("SDK创建下载失败", task=self._tasks.get(channel), attempt=attempt+1,
-                      code=f"0x{exc.error_code & 0xffffffff:08X}", ms=int((perf_counter()-began)*1000))
-                timeout = isinstance(exc, HikSDKError) and exc.error_code == 10
-                occupied = isinstance(exc, DahuaSDKError) and (exc.error_code & 0x7fffffff) == 1033
+                      code=f"0x{exc.error_code & 0xffffffff:08X}", category=exc.download_error.name,
+                      ms=int((perf_counter()-began)*1000))
+                timeout = exc.download_error is DownloadError.RECEIVE_TIMEOUT
+                occupied = exc.download_error is DownloadError.CHANNEL_BUSY
                 if not (timeout or occupied):
                     raise
                 self.log_emitted.emit("WARN", f"{label} 第 {attempt+1} 次创建耗时 "
@@ -922,19 +929,14 @@ class ExportDialog(QDialog):
                     raise RuntimeError("录像机连接已变更，请重试")
                 percent = self.sdk.get_download_pos(handle)
                 now = time.monotonic()
-                if now - last_debug >= 10 or not 0 <= percent < 100:
-                    last_debug = now
-                    trace("SDK下载", task=self._tasks.get(channel), percent=percent, bytes=last_size,
-                          idle=int(last_debug-last_progress), elapsed=int(last_debug-began))
                 if not 0 <= percent <= 100:
+                    trace("SDK下载异常", task=self._tasks.get(channel), percent=percent, bytes=last_size)
                     raise RuntimeError("录像机返回下载错误或所选时段没有录像")
-                if percent == 100:
-                    return
                 size = last_size
-                if now >= next_scan:
+                if now >= next_scan or percent == 100:
                     next_scan = now + 1.0
                     try:
-                        size = raw.stat().st_size + sum(p.stat().st_size for p in raw.parent.glob("recording_*.mp4"))
+                        size = max(last_size, _volume_bytes(raw))
                         samples.append((now, size))
                         while len(samples) > 2 and samples[1][0] <= now - 5:
                             samples.popleft()
@@ -943,7 +945,7 @@ class ExportDialog(QDialog):
                                 device, size - last_size, self.log_emitted, self.channels[channel]))
                     except OSError:
                         pass  # Some SDKs lock the file while writing.
-                    if channel in self._sizes:
+                    if percent < 100 and channel in self._sizes:
                         estimate, previous = self._sizes[channel]
                         self.space.check(self._tasks[channel], raw.parent, estimate, previous + size)
                 if size > last_size:
@@ -955,17 +957,24 @@ class ExportDialog(QDialog):
                     last_progress = now
                 elif now - last_progress > 90:
                     raise TimeoutError("录像下载超时")
-                if changed or now - reported >= 1:
-                    reported = now
+                if changed or now - reported >= 1 or now - last_debug >= 10:
                     elapsed = now - began
+                    mb = size / 1048576
+                    t0, b0 = samples[0]
+                    t1, b1 = samples[-1]
+                    recent = max(0, b1-b0) / 1048576 / (t1-t0) if t1 > t0 else 0
+                    if now - last_debug >= 10 or percent == 100:
+                        last_debug = now
+                        trace("SDK下载", task=self._tasks.get(channel), percent=percent, bytes=last_size,
+                              recent_mib_s=round(recent, 2), avg_mib_s=round(mb/elapsed, 2) if elapsed >= 1 else None,
+                              idle=int(now-last_progress), elapsed=int(elapsed))
+                    if percent == 100:
+                        return
+                    reported = now
                     progress = offset + fraction * percent / 100
                     text = f"下载 {progress:.0%}"
                     if size and elapsed >= 1:
-                        mb = size / (1024 * 1024)
                         prefix = "本段" if fraction < 1 else ""
-                        t0, b0 = samples[0]
-                        t1, b1 = samples[-1]
-                        recent = max(0, b1-b0) / 1048576 / (t1-t0) if t1 > t0 else mb / elapsed
                         text += f" · {prefix}{mb:.1f} MiB · {recent:.1f} MiB/s（平均 {mb/elapsed:.1f}）"
                     if percent and elapsed >= 2:
                         remaining = int(elapsed * (1 - progress) / (fraction * percent / 100))

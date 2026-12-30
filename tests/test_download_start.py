@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.config import AppConfig, ConfigStore, DeviceConfig
 from app.dahua_sdk import DahuaSDK, DahuaSDKError
+from app.sdk_errors import DownloadError, SDKError
 from app.export_queue import ExportQueue
 from app.hcnetsdk import HikSDK, HikSDKError
 from app.ui.export_dialog import ExportDialog, PlaybackRelease
@@ -64,6 +65,24 @@ class DownloadStartTests(unittest.TestCase):
             self.assertEqual(checks, [("a", 1)] if isinstance(sdk, HikSDK) else [])
             self.assertEqual(create.call_count, 4)
             sdk.stop_download.assert_called_once_with(88)
+
+    def test_adapter_classification_keeps_native_code_and_vendor_scope(self):
+        for exception, code, expected in (
+            (HikSDKError, 10, DownloadError.RECEIVE_TIMEOUT),
+            (DahuaSDKError, 10, DownloadError.OTHER),
+            (DahuaSDKError, 0x80000409, DownloadError.CHANNEL_BUSY),
+            (DahuaSDKError, -2147482615, DownloadError.CHANNEL_BUSY),
+            (HikSDKError, 1033, DownloadError.OTHER),
+            (HikSDKError, 13, DownloadError.PERMISSION_DENIED),
+            (DahuaSDKError, 25, DownloadError.PERMISSION_DENIED),
+            (HikSDKError, 7, DownloadError.CONNECTION_FAILED),
+            (DahuaSDKError, 107, DownloadError.CONNECTION_FAILED),
+        ):
+            with self.subTest(exception=exception, code=code):
+                exc = exception("download", code)
+                self.assertIsInstance(exc, SDKError)
+                self.assertEqual(exc.error_code, code)
+                self.assertIs(exc.download_error, expected)
 
     def test_no_retry_on_other_codes_or_cancel(self):
         for exc in (DahuaSDKError("拒绝", 10), HikSDKError("拒绝", 1033), HikSDKError("权限", 2)):

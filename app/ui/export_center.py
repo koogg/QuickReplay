@@ -7,7 +7,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from app.export_queue import ExportQueue
-from app.export_checkpoint import archived_plan
+from app.export_checkpoint import archived_export, recording_format
 from app.ffmpeg_helper import remux_to_mp4
 
 from PySide6.QtCore import QUrl, Signal
@@ -30,14 +30,20 @@ class RecoveryDialog(ExportDialog):
         stem = re.sub(r"\.[a-f0-9]{8}$", "", folder.stem, flags=re.I)
         match = re.search(r"(\d{8}_\d{6})-(\d{8}_\d{6})(?:_\d+)?$", stem)
         self.expected = None
-        self.plan = archived_plan(folder)
+        archive = archived_export(folder)
+        self.plan = archive.plan if archive else None
+        self.vendor = archive.vendor if archive else None
+        if not self.vendor:
+            # Legacy archives can lack a vendor. Generic PS/MP4 is ambiguous.
+            self.vendor = {"dhav": "dahua", "imkh": "hikvision"}.get(recording_format(folder))
         start = datetime.now()
         end = start + timedelta(seconds=1)
-        if match:
+        if archive:
+            start, end = archive.start, archive.end
+            self.expected = archive.plan.expected
+        elif match:
             start, end = (datetime.strptime(s, "%Y%m%d_%H%M%S") for s in match.groups())
             self.expected = (end - start).total_seconds()
-        if self.plan:
-            self.expected = self.plan.expected
         self.interval = start, end
         super().__init__(None, -1, 0, "重新封装 · " + stem, start, end, folder.parent, center)
         self.center = center
@@ -79,7 +85,7 @@ class RecoveryDialog(ExportDialog):
             self.space.check(temp, path.parent, size, size, complete=True)
             ok, detail = remux_to_mp4(self.archive / "recording.mp4", temp, parts=parts,
                                       cancelled=self._cancel.is_set, log_cb=log,
-                                      verify_frame=True, expected_seconds=self.expected, task=temp.stem[-12:],
+                                      verify_frame=True, vendor=self.vendor, expected_seconds=self.expected, task=temp.stem[-12:],
                                       requested_seconds=self.plan.requested if self.plan else self.expected,
                                       slice_seconds=self.plan.lengths if self.plan else (),
                                       progress=lambda pct, msg: self._progress.emit(0, pct, msg))
