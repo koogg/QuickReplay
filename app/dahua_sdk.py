@@ -94,6 +94,23 @@ _DownloadProgress = c.WINFUNCTYPE(None, Handle, Dword, Dword, Int, _Record, c.c_
 _RealDataCallback = c.WINFUNCTYPE(None, Handle, Dword, Ptr, Dword, Handle, c.c_size_t)
 
 
+class _PlaybackIn(c.Structure):
+    """NET_IN_PLAY_BACK_BY_TIME_INFO, Win64. Local device time, forward playback."""
+    _fields_ = [
+        ("start", _Time), ("end", _Time), ("hwnd", Ptr),
+        ("progress", _PlayProgress), ("progress_user", c.c_size_t),
+        ("data", Ptr), ("data_user", c.c_size_t), ("direction", Int), ("wait_ms", Int),
+        ("events", Ptr), ("event_count", Dword), ("subclass", Int),
+        ("vk", Ptr), ("vk_user", c.c_size_t), ("original", Ptr), ("original_user", c.c_size_t),
+        ("utc_only", Int), ("utc_start", _Time), ("utc_end", _Time),
+        ("reserved", c.c_ubyte * (940 - 2 * c.sizeof(Ptr))),
+    ]
+
+
+class _PlaybackOut(c.Structure):
+    _fields_ = [("reserved", c.c_ubyte * 1024)]
+
+
 class DahuaSDKError(SDKError):
     _download_errors = {
         25: DownloadError.PERMISSION_DENIED,
@@ -141,6 +158,7 @@ class DahuaSDK:
         self._callbacks = {}
         self._callback_owners = {}
         self._play_ranges = {}
+        self._prefer_ex2 = set()
         self._states: dict[tuple[str, int], list[int]] = {}
         self._monitor = PreviewMonitor()
         self._preview_callback = _RealDataCallback(self._on_preview_data)
@@ -182,7 +200,6 @@ class DahuaSDK:
             "CapturePicture": (Int, Handle, c.c_char_p),
             "QueryRecordFile": (Int, Handle, Int, Int, Ptr, Ptr, c.c_char_p, Ptr, Int, Ptr, Int, Int),
             "SetDeviceMode": (Int, Handle, Int, Ptr),
-            "PlayBackByTimeEx": (Handle, Handle, Int, Ptr, Ptr, Ptr, _PlayProgress, c.c_size_t, Ptr, c.c_size_t),
             "StopPlayBack": (Int, Handle), "GetPlayBackOsdTime": (Int, Handle, Ptr, Ptr, Ptr),
             "PausePlayBack": (Int, Handle, Int), "NormalPlayBack": (Int, Handle),
             "FastPlayBack": (Int, Handle), "SlowPlayBack": (Int, Handle),
@@ -191,6 +208,10 @@ class DahuaSDK:
             ),
             "StopDownload": (Int, Handle), "DHPTZControlEx2": (Int, Handle, Int, Dword, Int, Int, Int, Int, Ptr),
         }
+        if hasattr(dll, "CLIENT_PlayBackByTimeEx"):
+            forms["PlayBackByTimeEx"] = (Handle, Handle, Int, Ptr, Ptr, Ptr, _PlayProgress, c.c_size_t, Ptr, c.c_size_t)
+        if hasattr(dll, "CLIENT_PlayBackByTimeEx2"):
+            forms["PlayBackByTimeEx2"] = (Handle, Handle, Int, c.POINTER(_PlaybackIn), c.POINTER(_PlaybackOut))
         if hasattr(dll, "CLIENT_SetNewDevConfig"):
             forms["SetNewDevConfig"] = (Int, Handle, c.c_char_p, Int, Ptr, Dword, Ptr, Ptr, Int)
         if hasattr(dll, "CLIENT_SeekPlayBack"):
@@ -225,6 +246,7 @@ class DahuaSDK:
                 self._callback_owners.clear()
                 self._states.clear()
                 self._play_ranges.clear()
+                self._prefer_ex2.clear()
                 self._state_errors.clear()
                 self._state_backoff.clear()
                 self._confirmed_at.clear()
@@ -464,6 +486,7 @@ class DahuaSDK:
                     self._states.pop(key, None)
                     if key[0] == "play":
                         self._play_ranges.pop(key[1], None)
+            self._prefer_ex2.discard(handle)
             self._state_errors.pop(handle, None)
             self._confirmed_at.pop(handle, None)
             self._state_backoff.pop(handle, None)
@@ -699,23 +722,43 @@ class DahuaSDK:
             state[0] = min(99, current * 100 // total)
 
     def start_playback_by_time(self, handle: int, channel: int, start: datetime, end: datetime, hwnd: int) -> int:
-        state = [0]
+        versions = ("Ex2", "Ex") if handle in self._prefer_ex2 else ("Ex", "Ex2")
+        failure = None
+        for version in versions:
+            method = getattr(self._dll, "CLIENT_PlayBackByTime" + version, None)
+            if not callable(method):
+                continue
+            state = [0]
 
-        @_PlayProgress
-        def progress(_handle, size, current, _user):
-            self._set_progress(state, size, current)
+            @_PlayProgress
+            def progress(_handle, size, current, _user, target=state):
+                self._set_progress(target, size, current)
 
-        play = self._dll.CLIENT_PlayBackByTimeEx(
-            handle, channel, c.byref(_Time.encode(start)), c.byref(_Time.encode(end)),
-            hwnd, progress, 0, None, 0,
-        )
-        if not play:
-            raise self._error("启动大华回放失败")
-        self._callbacks["play", play] = progress
-        self._callback_owners["play", play] = handle
-        self._states["play", play] = state
-        self._play_ranges[play] = (start.replace(microsecond=0), end.replace(microsecond=0))
-        return play
+            if version == "Ex":
+                keep = progress
+                play = method(handle, channel, c.byref(_Time.encode(start)), c.byref(_Time.encode(end)),
+                              hwnd, progress, 0, None, 0)
+            else:
+                request = _PlaybackIn(_Time.encode(start), _Time.encode(end), hwnd, progress)
+                response = _PlaybackOut()
+                keep = (progress, request, response)
+                play = method(handle, channel, c.byref(request), c.byref(response))
+            if not play:
+                failure = self._error("启动大华回放失败")
+                if failure.error_code != 23:
+                    raise failure
+                trace("大华回放接口不支持", native=handle, version=version)
+                continue
+            if version == "Ex2":
+                self._prefer_ex2.add(handle)
+            else:
+                self._prefer_ex2.discard(handle)
+            self._callbacks["play", play] = keep
+            self._callback_owners["play", play] = handle
+            self._states["play", play] = state
+            self._play_ranges[play] = (start.replace(microsecond=0), end.replace(microsecond=0))
+            return play
+        raise failure or DahuaSDKError("当前大华 SDK 缺少可用回放接口", 23)
 
     def playback_control(self, handle: int, cmd: int) -> None:
         if cmd in (NET_DVR_PLAYPAUSE, NET_DVR_PLAYRESTART):

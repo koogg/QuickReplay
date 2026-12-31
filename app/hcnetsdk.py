@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from app.diagnostics import trace
 from app.video_aspect import StreamSize, display_ratio
 from app.preview_errors import PreviewErrors
 from app.sdk_errors import DownloadError, SDKError
@@ -51,6 +52,8 @@ NET_DVR_GET_PICCFG_V30 = 1002
 NET_DVR_SET_PICCFG_V30 = 1003
 NET_DVR_GET_COMPRESSCFG_V30 = 1040
 NET_DVR_GET_IPPARACFG_V40 = 1062
+NET_DVR_GET_DIGITAL_CHANNEL_STATE = 6126
+MAX_DISCOVERED_IP_CHANNELS = 4096
 NET_DVR_GET_TIMECFG = 118
 NET_DVR_SET_TIMECFG = 119
 NET_DVR_GET_PTZPOS = 293
@@ -342,6 +345,14 @@ class NET_DVR_STREAM_MODE(ctypes.Structure):
     ]
 
 
+class NET_DVR_DIGITAL_CHANNEL_STATE(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", DWORD), ("byDigitalAudioChanTalkState", BYTE * 64),
+        ("byDigitalChanState", BYTE * 64), ("byDigitalAudioChanTalkStateEx", BYTE * 192),
+        ("byDigitalChanStateEx", BYTE * 192), ("byRes", BYTE * 64),
+    ]
+
+
 class NET_DVR_IPPARACFG_V40(ctypes.Structure):
     _fields_ = [
         ("dwSize", DWORD),
@@ -438,6 +449,22 @@ class NET_DVR_FINDDATA_V40(ctypes.Structure):
         ("dwFileIndex", DWORD),
         ("byStreamType", BYTE),
         ("byRes1", BYTE * 127),
+    ]
+
+
+class NET_DVR_FILECOND(ctypes.Structure):
+    # The V30 API uses the original, shorter search condition.
+    _fields_ = [
+        ("lChannel", LONG), ("dwFileType", DWORD), ("dwIsLocked", DWORD), ("dwUseCardNo", DWORD),
+        ("sCardNumber", BYTE * 32), ("struStartTime", NET_DVR_TIME), ("struStopTime", NET_DVR_TIME),
+    ]
+
+
+class NET_DVR_FINDDATA_V30(ctypes.Structure):
+    _fields_ = [
+        ("sFileName", ctypes.c_char * 100), ("struStartTime", NET_DVR_TIME), ("struStopTime", NET_DVR_TIME),
+        ("dwFileSize", DWORD), ("sCardNum", ctypes.c_char * 32),
+        ("byLocked", BYTE), ("byFileType", BYTE), ("byRes", BYTE * 2),
     ]
 
 
@@ -809,6 +836,7 @@ class HikSDK:
         self._lock = threading.Lock()
         self._monitor = PreviewMonitor()
         self._login_hosts = {}
+        self._legacy_search = set()
         self._charsets: dict[int, int] = {}
         self._preview_errors = PreviewErrors()
         self._warm_modules = []
@@ -885,6 +913,7 @@ class HikSDK:
                     self._dll_dirs.close()
                     self._frame_counter = None
                     self._monitor.streams.clear()
+                    self._legacy_search.clear()
                     with self._playback_lock:
                         self._playback_sessions.clear()
 
@@ -1006,11 +1035,13 @@ class HikSDK:
         dll.NET_DVR_CapturePictureBlock.argtypes = [LONG, ctypes.c_char_p, DWORD]
         dll.NET_DVR_CapturePictureBlock.restype = BOOL
 
-        dll.NET_DVR_FindFile_V40.argtypes = [LONG, ctypes.POINTER(NET_DVR_FILECOND_V40)]
-        dll.NET_DVR_FindFile_V40.restype = LONG
-
-        dll.NET_DVR_FindNextFile_V40.argtypes = [LONG, ctypes.POINTER(NET_DVR_FINDDATA_V40)]
-        dll.NET_DVR_FindNextFile_V40.restype = LONG
+        for version, condition, result in ((40, NET_DVR_FILECOND_V40, NET_DVR_FINDDATA_V40),
+                                            (30, NET_DVR_FILECOND, NET_DVR_FINDDATA_V30)):
+            for name, structure in (("FindFile", condition), ("FindNextFile", result)):
+                method = getattr(dll, f"NET_DVR_{name}_V{version}", None)
+                if method is not None:
+                    method.argtypes = [LONG, ctypes.POINTER(structure)]
+                    method.restype = LONG
 
         dll.NET_DVR_FindClose_V30.argtypes = [LONG]
         dll.NET_DVR_FindClose_V30.restype = BOOL
@@ -1138,6 +1169,7 @@ class HikSDK:
         owned = self._monitor.owned(user_id)
         if not self._dll.NET_DVR_Logout(int(user_id)):
             raise HikSDKError("注销设备失败", int(self._dll.NET_DVR_GetLastError()))
+        self._legacy_search.discard(user_id)
         self._login_hosts.pop(user_id, None)
         self._charsets.pop(user_id, None)
         with self._playback_lock:
@@ -1373,6 +1405,30 @@ class HikSDK:
         # Keep an unreadable name for diagnostics; the session layer replaces it and retries later.
         return unreadable or fallback
 
+    @staticmethod
+    def _digital_states(dll, user_id):
+        state = NET_DVR_DIGITAL_CHANNEL_STATE()
+        state.dwSize = ctypes.sizeof(state)
+        returned = DWORD()
+        try:
+            ok = dll.NET_DVR_GetDVRConfig(user_id, NET_DVR_GET_DIGITAL_CHANNEL_STATE, 0,
+                                           ctypes.byref(state), state.dwSize, ctypes.byref(returned))
+        except OSError:
+            return b""
+        if not ok:
+            return b""
+        # Zero, unrecognised and transient states are not evidence of an outage.
+        return bytes(state.byDigitalChanState) + bytes(state.byDigitalChanStateEx)
+
+    @staticmethod
+    def _digital_status(states, index, online, known):
+        code = states[index] if index < len(states) else 0
+        if code == 1 or 3 <= code <= 19 or code == 24:
+            return code == 1, True
+        if code in (2, 20):  # connecting / PoE detection in progress
+            return online, False
+        return online, known
+
     def enumerate_channels(
         self,
         user_id: int,
@@ -1386,8 +1442,15 @@ class HikSDK:
         retry_picture_names: frozenset[int] = frozenset(),
     ) -> list[ChannelInfo]:
         dll = self._require_dll()
+        # Cap newly inferred capacity only. Keep larger counts explicitly
+        # advertised by the login structure on existing installations.
+        reported = ip_num
+        old = [ch for ch in previous or () if ch.is_digital]
+        if old:
+            ip_num = max(ip_num, max(ch.display_index for ch in old))
+            ip_start = old[0].channel_no - old[0].display_index + 1
         expected_names = frozenset(range(1, max(analog_num, ip_num) + 1))
-        isapi_names = self._query_isapi_channel_names(user_id, expected_names) if previous is None and retry_names else None
+        isapi_names = None
         known_names = {channel.channel_no: channel.name for channel in previous or []}
 
         def channel_name(ch_no: int, display_idx: int, fallback: str) -> str:
@@ -1410,34 +1473,64 @@ class HikSDK:
 
         channels: list[ChannelInfo] = []
 
-        if ip_num > 0:
-            group_count = (ip_num + MAX_CHANNUM_V30 - 1) // MAX_CHANNUM_V30
-            ip_cfg = NET_DVR_IPPARACFG_V40()
-            returned = DWORD(0)
-
-            for group_no in range(group_count):
-                ctypes.memset(ctypes.byref(ip_cfg), 0, ctypes.sizeof(ip_cfg))
-                ip_cfg.dwSize = ctypes.sizeof(NET_DVR_IPPARACFG_V40)
+        if ip_num > 0 or not analog_num:
+            width = MAX_CHANNUM_V30
+            group_count = max(1, (ip_num + width - 1) // width)
+            states = b""
+            group_no = -1
+            while group_no + 1 < group_count:
+                group_no += 1
+                first = group_no * width
+                ip_cfg = NET_DVR_IPPARACFG_V40()
+                ip_cfg.dwSize = ctypes.sizeof(ip_cfg)
+                returned = DWORD()
                 ok = dll.NET_DVR_GetDVRConfig(
-                    int(user_id),
-                    NET_DVR_GET_IPPARACFG_V40,
-                    group_no,
-                    ctypes.byref(ip_cfg),
-                    ctypes.sizeof(ip_cfg),
-                    ctypes.byref(returned),
+                    int(user_id), NET_DVR_GET_IPPARACFG_V40, group_no,
+                    ctypes.byref(ip_cfg), ctypes.sizeof(ip_cfg), ctypes.byref(returned),
                 )
-                if not ok or (not ip_cfg.dwDChanNum and not ip_cfg.dwStartDChan
-                              and not any(bytes(ip_cfg.struStreamMode))):
+                valid = ok and (0 < ip_cfg.dwDChanNum <= MAX_DISCOVERED_IP_CHANNELS
+                                or 0 < ip_cfg.dwStartDChan <= 65535 or any(bytes(ip_cfg.struStreamMode)))
+                if group_no == 0:
+                    if ok:
+                        if 0 < ip_cfg.dwDChanNum <= MAX_DISCOVERED_IP_CHANNELS:
+                            reported = max(reported, ip_cfg.dwDChanNum)
+                            ip_num = max(ip_num, reported)
+                        if 0 < ip_cfg.dwGroupNum <= MAX_DISCOVERED_IP_CHANNELS // width:
+                            group_count = max(group_count, ip_cfg.dwGroupNum)
+                        group_count = max(group_count, (ip_num + width - 1) // width)
+                        base = ip_cfg.dwStartDChan
+                        if 0 < base <= 65535 and (not analog_num or base >= analog_start + analog_num):
+                            if old and ip_start != base:
+                                # Do not carry names or grants over by display index.
+                                old = []
+                                known_names = {ch.channel_no: ch.name for ch in previous if not ch.is_digital}
+                            ip_start = base
+                    if not ip_num and group_count == 1 and not (valid and any(bytes(ip_cfg.struStreamMode))):
+                        return [ChannelInfo(analog_start, channel_name(analog_start, 1, "摄像头1"),
+                                            is_digital=False, status_known=False)]
+                    if group_count > 1 or not valid:
+                        states = self._digital_states(dll, user_id)
+                    # Group count alone is a capacity hint, not proof of populated slots.
+                    capacity = group_count * width if group_count > (reported + width - 1) // width else ip_num
+                    expected_names = frozenset(range(1, max(analog_num, capacity) + 1))
+                if not valid:
+                    trace("海康通道分组不可用", native=user_id, group=group_no, groups=group_count)
+                    if group_no == 0:
+                        analog = [ch for ch in previous or () if not ch.is_digital]
+                        channels.extend(analog or [
+                            ChannelInfo(analog_start + i, f"通道{i+1}", is_digital=False,
+                                        status_known=False, display_index=i+1)
+                            for i in range(min(analog_num, width))])
                     if previous is not None:
-                        return [
-                            replace(ch, name=channel_name(ch.channel_no, ch.display_index, f"通道{ch.display_index}"))
-                            for ch in previous
-                        ]
-                    # A failed group query is not proof of empty inputs.
-                    first = group_no * MAX_CHANNUM_V30
-                    for idx in range(first, min(first + MAX_CHANNUM_V30, ip_num)):
-                        channels.append(ChannelInfo(ip_start + idx, channel_name(ip_start + idx, idx + 1, f"通道{idx+1}"),
-                                                    status_known=False, display_index=idx + 1))
+                        channels.extend(replace(ch, name=channel_name(ch.channel_no, ch.display_index,
+                                                                      f"通道{ch.display_index}"))
+                                        for ch in old if first < ch.display_index <= first + width)
+                    else:
+                        for idx in range(first, min(first + width, ip_num)):
+                            name = channel_name(ip_start + idx, idx + 1, f"通道{idx+1}")
+                            online, known = self._digital_status(states, idx, True, False)
+                            channels.append(ChannelInfo(ip_start + idx, name, online=online,
+                                                        status_known=known, display_index=idx+1))
                     continue
 
                 if group_no == 0:
@@ -1456,12 +1549,12 @@ class HikSDK:
                             )
                         )
 
-                start_d = int(ip_cfg.dwStartDChan) or ip_start
-                remain = ip_num - group_no * MAX_CHANNUM_V30
-                count_in_group = min(MAX_CHANNUM_V30, remain)
+                # Some firmwares repeat the global start, others report the page start.
+                # Derive all SDK numbers from page zero. Never shift the next page twice.
+                count_in_group = min(width, capacity - first)
                 for i in range(count_in_group):
-                    idx = group_no * MAX_CHANNUM_V30 + i
-                    ch_no = start_d + idx
+                    idx = first + i
+                    ch_no = ip_start + idx
                     sm = ip_cfg.struStreamMode[i]
                     mode = int(sm.byGetStreamType)
                     online = False
@@ -1488,6 +1581,8 @@ class HikSDK:
                     else:
                         online = True
 
+                    known = mode in (0, 6)
+                    online, known = self._digital_status(states, idx, online, known)
                     display_idx = idx + 1
                     cname = channel_name(ch_no, display_idx, f"通道{display_idx}")
                     channels.append(
@@ -1495,7 +1590,7 @@ class HikSDK:
                             channel_no=ch_no,
                             name=cname,
                             online=online,
-                            status_known=mode in (0, 6),
+                            status_known=known,
                             is_digital=True,
                             ip_address=dev_ip,
                             display_index=display_idx,
@@ -1869,26 +1964,55 @@ class HikSDK:
         *, cancelled: Callable[[], bool] | None = None,
     ) -> list[RecordSegment]:
         dll = self._require_dll()
-        cond = NET_DVR_FILECOND_V40()
+        versions = (30, 40) if user_id in self._legacy_search else (40, 30)
+        failure = None
+        for version in versions:
+            if cancelled and cancelled():
+                return []
+            start = getattr(dll, f"NET_DVR_FindFile_V{version}", None)
+            advance = getattr(dll, f"NET_DVR_FindNextFile_V{version}", None)
+            if not callable(start) or not callable(advance):
+                continue
+            try:
+                result = self._search_files(dll, start, advance, version, user_id, channel_no,
+                                            start_dt, stop_dt, cancelled)
+            except HikSDKError as exc:
+                if exc.error_code != 23:
+                    raise
+                failure = exc
+                trace("海康检索接口不支持", native=user_id, version=version)
+                continue
+            if cancelled and cancelled():
+                return []
+            if version == 30:
+                self._legacy_search.add(user_id)
+            else:
+                self._legacy_search.discard(user_id)
+            return result
+        raise failure or HikSDKError("当前海康 SDK 缺少可用录像检索接口", 23)
+
+    @staticmethod
+    def _search_files(dll, start, advance, version, user_id, channel_no, start_dt, stop_dt, cancelled):
+        cond = NET_DVR_FILECOND_V40() if version == 40 else NET_DVR_FILECOND()
         cond.lChannel = int(channel_no)
         cond.dwFileType = 0xFF
         cond.dwIsLocked = 0xFF
         cond.struStartTime = NET_DVR_TIME.from_datetime(start_dt)
         cond.struStopTime = NET_DVR_TIME.from_datetime(stop_dt)
 
-        find_handle = int(dll.NET_DVR_FindFile_V40(int(user_id), ctypes.byref(cond)))
+        find_handle = int(start(int(user_id), ctypes.byref(cond)))
         if find_handle < 0:
             err = int(dll.NET_DVR_GetLastError())
             raise HikSDKError("查询录像失败", err)
 
         segments: list[RecordSegment] = []
-        data = NET_DVR_FINDDATA_V40()
+        data = NET_DVR_FINDDATA_V40() if version == 40 else NET_DVR_FINDDATA_V30()
         last_progress = time.monotonic()
         try:
             while True:
                 if cancelled and cancelled():
                     return []
-                res = int(dll.NET_DVR_FindNextFile_V40(find_handle, ctypes.byref(data)))
+                res = int(advance(find_handle, ctypes.byref(data)))
                 if res == NET_DVR_ISFINDING:
                     if time.monotonic() - last_progress > 15:
                         raise TimeoutError("录像机查询响应超时")

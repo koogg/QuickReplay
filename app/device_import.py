@@ -7,6 +7,7 @@ from io import BytesIO, StringIO
 from ipaddress import ip_address
 from pathlib import Path
 import re
+import unicodedata
 from zipfile import ZipFile
 
 from app.config import DeviceConfig, VENDOR_PORTS
@@ -17,10 +18,11 @@ SHEET = "设备清单"
 LIMIT = 1000
 MAX_BYTES = 5 * 1024 * 1024
 VENDORS = {"海康": "hikvision", "海康威视": "hikvision", "hikvision": "hikvision",
-           "大华": "dahua", "dahua": "dahua"}
+           "hik": "hikvision", "大华": "dahua", "大华股份": "dahua", "dahua": "dahua", "dh": "dahua"}
 KINDS = {"": "auto", "自动识别": "auto", "自动": "auto", "录像机": "recorder",
-         "摄像头": "camera", "单通道摄像头": "camera", "nvr": "recorder", "ipc": "camera"}
-ENABLED = {"": True, "是": True, "启用": True, "1": True, "true": True,
+         "摄像头": "camera", "单通道摄像头": "camera", "nvr": "recorder", "ipc": "camera",
+         "auto": "auto", "recorder": "recorder", "camera": "camera", "dvr": "recorder", "cvr": "recorder"}
+ENABLED = {"yes": True, "no": False, "": True, "是": True, "启用": True, "1": True, "true": True,
            "否": False, "禁用": False, "0": False, "false": False}
 
 
@@ -101,6 +103,51 @@ def template_bytes(devices=()) -> bytes:
     return stream.getvalue()
 
 
+# Match whole labels only. In particular, "username" is not "name" and
+# the RTSP port is not a manufacturer's SDK port.
+_ALIASES = {
+    "设备名称": ("设备名", "名称", "name", "device name"),
+    "设备品牌": ("品牌", "厂商", "设备厂商", "协议类型", "协议", "vendor", "brand", "device brand", "protocol", "protocol type", "manufacturer"),
+    "IP或域名": ("设备IP", "IP地址", "设备地址", "地址", "IP", "host", "device ip", "ip address", "address", "IP/域名"),
+    "服务端口": ("端口", "管理端口", "设备端口", "SDK端口", "port", "service port", "sdk port", "management port"),
+    "用户名": ("账号", "登录账号", "登录用户名", "username", "user", "account", "login account"),
+    "密码": ("登录密码", "设备密码", "password", "pwd", "login password"),
+    "分组": ("组名", "设备分组", "group", "group name"),
+    "列表类型": ("设备类型", "device kind", "device type", "kind"),
+    "启用": ("是否启用", "enabled", "enable"),
+    "网页管理地址": ("管理网址", "网页地址", "web url"),
+    "备注": ("说明", "remark", "remarks", "note", "notes"),
+    "码流解密密钥": ("码流密钥", "验证码", "stream key"),
+}
+
+
+def _label(text):
+    label = unicodedata.normalize("NFKC", text).casefold()
+    label = re.sub(r"[\s_*-]+", "", label)
+    return re.sub(r"\((?:必填|选填|可选|required|optional)\)$", "", label)
+
+
+_HEADER_MAP = {_label(label): field for field, aliases in _ALIASES.items() for label in (field, *aliases)}
+_IGNORED = {_label(label) for label in ("序号", "通道号", "通道名称", "RTSP端口", "channel no", "channel name", "rtsp port")}
+
+
+def _map_headers(columns):
+    positions = {}
+    for i, column in enumerate(columns):
+        label = _label(column)
+        if label in _IGNORED:
+            continue
+        field = _HEADER_MAP.get(label)
+        if not field:
+            raise ImportFormatError(f"第 {i+1} 列表头为空或无法识别，请核对模板。")
+        if field in positions:
+            raise ImportFormatError(f"表头重复：{field}（第 {positions[field]+1}、{i+1} 列）。")
+        positions[field] = i
+    if not {"设备品牌", "IP或域名"} <= positions.keys():
+        raise ImportFormatError("表头须包含设备品牌和 IP 或域名。")
+    return positions
+
+
 def _excel_rows(content):
     from openpyxl import DEFUSEDXML, load_workbook
 
@@ -112,17 +159,18 @@ def _excel_rows(content):
             raise ImportFormatError("Excel 文件解压后过大，请用空白模板重新填写。")
     book = load_workbook(BytesIO(content), read_only=True, keep_links=False, data_only=False)
     try:
-        if SHEET not in book.sheetnames:
-            raise ImportFormatError("找不到「设备清单」工作表，请使用导入模板。")
-        sheet = book[SHEET]
+        if SHEET in book.sheetnames:
+            sheet = book[SHEET]
+        elif len(book.worksheets) == 1 and book.worksheets[0].sheet_state == "visible":
+            sheet = book.worksheets[0]
+        else:
+            raise ImportFormatError("存在多张工作表时，请将要导入的工作表命名为「设备清单」。")
         sheet.reset_dimensions()
         for row in sheet.iter_rows():
-            if (any(c.data_type in ("f", "e") for c in row)
-                    or (len(row) >= len(HEADERS) and row[len(HEADERS)-1].value is not None
-                        and not isinstance(row[len(HEADERS)-1].value, str))):
+            if any(c.data_type in ("f", "e") for c in row):
                 yield None
             else:
-                yield [str(c.value) if c.value is not None else "" for c in row]
+                yield [c.value if c.value is not None else "" for c in row]
     finally:
         book.close()
 
@@ -175,26 +223,28 @@ def _device(values, group, common_password):
 
 def _validate(rows, existing, group, common_password):
     header = next(rows, None)
-    columns = tuple(s.strip() for s in (header or []))
+    columns = [str(s).strip() for s in (header or [])]
     while columns and not columns[-1]:
-        columns = columns[:-1]
-    if columns not in (HEADERS, HEADERS[:-1]):
-        raise ImportFormatError("表头与模板不符，请保留模板第一行及列顺序。")
+        columns.pop()
+    positions = _map_headers(columns)
     known = {d.endpoint: "已存在" for d in existing}
     results = []
+    key_index = positions.get("码流解密密钥")
     for number, row in enumerate(rows, 2):
         if number > LIMIT + 1:
             raise ImportFormatError(f"单次最多导入 {LIMIT} 行，请分批导入。")
-        if row is None:
+        if row is None or (key_index is not None and key_index < len(row) and not isinstance(row[key_index], str)):
             results.append(ImportRow(number, error="存在公式、错误值或非文本密钥，请改为文本"))
             continue
+        row = [str(value) for value in row]
         if not any(value.strip() for value in row):
             continue
         if any(row[len(columns):]) or any("\x00" in x or len(x) > 2048 for x in row):
             results.append(ImportRow(number, error="多余列、无效字符或字段过长"))
             continue
         try:
-            dev = _device((row + [""] * len(HEADERS))[:len(HEADERS)], group, common_password)
+            fields = {name: row[pos] for name, pos in positions.items() if pos < len(row)}
+            dev = _device([fields.get(name, "") for name in HEADERS], group, common_password)
         except ImportFormatError as exc:
             results.append(ImportRow(number, error=str(exc)))
             continue

@@ -19,7 +19,9 @@ class DeviceImportDialog(QDialog):
         self.setWindowTitle("批量导入设备")
         self.resize(880, 540)
         layout = QVBoxLayout(self)
-        note = QLabel(f"填写模板中的「设备清单」。分组留空时归入「{group}」，新分组会自动创建。")
+        note = QLabel("首行须含品牌和 IP 或域名，支持中英文表头及调整列顺序。"
+                      "仅导入设备，忽略通道号、通道名称和 RTSP 端口。"
+                      f"分组留空时归入「{group}」，新分组会自动创建。")
         note.setTextFormat(Qt.TextFormat.PlainText)
         note.setWordWrap(True)
         layout.addWidget(note)
