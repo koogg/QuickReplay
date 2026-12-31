@@ -1,9 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from itertools import count
-from threading import BoundedSemaphore, Event, Lock
+from threading import BoundedSemaphore, Event, Lock, get_native_id
 from time import monotonic, sleep
 
 from app.diagnostics import trace
@@ -38,6 +38,47 @@ class DeviceSDK:
         self._warm_future = None
         self._ids = count(1)
         self._lock = Lock()
+        self._operations = {}
+        self._operation_ids = count(1)
+
+    @contextmanager
+    def _operation(self, backend, method, handle):
+        # Never hold a router lock across a vendor call, or retain arguments
+        # (paths, passwords and stream keys do not belong in diagnostics).
+        vendor = "dahua" if backend is self._backends["dahua"] else "hikvision"
+        started = monotonic()
+        with self._lock:
+            op = next(self._operation_ids)
+            self._operations[op] = vendor, method, handle, get_native_id(), started
+        try:
+            yield op
+        finally:
+            with self._lock:
+                self._operations.pop(op, None)
+            elapsed = monotonic() - started
+            if elapsed >= 1 or method.startswith(("start_", "stop_", "login", "logout")):
+                trace("SDK操作", op=op, vendor=vendor, method=method, handle=handle, ms=round(1000 * elapsed))
+
+    def resource_snapshot(self):
+        with self._lock:
+            stops = [entry[1] for entry in self._streams.values()]
+            pending = sorted(self._operations.items(), key=lambda item: item[1][-1])
+            summary = dict(handles=len(self._handles), sessions=len(self._session_locks),
+                           previews=stops.count("stop_realplay"), playbacks=stops.count("stop_playback"),
+                           downloads=stops.count("stop_download"), audio=len(self._audio_probes),
+                           operations=len(pending))
+        now = monotonic()
+        summary["longest"] = ",".join(
+            f"{op}/{vendor}/{method}/h{handle}/t{thread}/{now-start:.1f}s"
+            for op, (vendor, method, handle, thread, start) in pending[:4] if now - start >= 1)
+        for vendor, backend in self._backends.items():
+            callbacks = getattr(backend, "_callbacks", None)
+            monitor = getattr(backend, "_monitor", None)
+            if isinstance(callbacks, dict):
+                summary[vendor + "_callbacks"] = len(callbacks)
+            if isinstance(getattr(monitor, "streams", None), dict):
+                summary[vendor + "_monitors"] = len(monitor.streams)
+        return summary
 
     def log_preview(self, level, message):
         if self._log:
@@ -132,12 +173,16 @@ class DeviceSDK:
 
     def _call(self, method, handle, *args, **kwargs):
         backend, native = self._target(handle)
-        return getattr(backend, method)(native, *args, **kwargs)
+        with self._operation(backend, method, handle):
+            return getattr(backend, method)(native, *args, **kwargs)
 
     def _start(self, method, session, *args, **kwargs):
         backend, native = self._target(session)
-        result = getattr(backend, method)(native, *args, **kwargs)
-        return self._register(backend, result, session=False)
+        with self._operation(backend, method, session) as op:
+            result = getattr(backend, method)(native, *args, **kwargs)
+            stream = self._register(backend, result, session=False)
+            trace("SDK流创建", op=op, session=session, stream=stream)
+            return stream
 
     def export_identity(self, handle):
         with self._lock:
@@ -156,14 +201,15 @@ class DeviceSDK:
         if stream_key and vendor != "hikvision":
             raise ValueError("仅海康设备支持码流解密密钥")
         options = {"stream_key": stream_key} if stream_key else {}
-        result = backend.login(host, port, username, password, **options)
+        with self._operation(backend, "login", 0) as op:
+            result = backend.login(host, port, username, password, **options)
         handle = self._register(backend, result.user_id)
         serial = (result.serial_number or "").strip()
         if serial.strip(" 0-") and serial.casefold() not in ("unknown", "未知", "n/a"):
             identity = (vendor, host.strip().casefold(), port, serial)
             with self._lock:
                 self._export_identities[handle] = sha256(repr(identity).encode()).hexdigest()
-        trace("登录会话", vendor=vendor, session=handle, native=result.user_id)
+        trace("登录会话", op=op, vendor=vendor, session=handle, native=result.user_id)
         if stream_key:
             with self._lock:
                 self._keyed_sessions.add(handle)
@@ -225,10 +271,12 @@ class DeviceSDK:
             if refresh is None:
                 return login.channels
             if backend is not self._backends["dahua"]:
-                return refresh(native, login)
+                with self._operation(backend, "refresh_channels", handle):
+                    return refresh(native, login)
             trace("大华通道刷新开始", session=handle, native=native, channels=login.ip_chan_num)
             try:
-                return refresh(native, login, force=True) if force else refresh(native, login)
+                with self._operation(backend, "refresh_channels", handle):
+                    return refresh(native, login, force=True) if force else refresh(native, login)
             except Exception as exc:
                 trace("大华通道刷新异常", session=handle, native=native, error=type(exc).__name__)
                 raise
@@ -375,7 +423,10 @@ class DeviceSDK:
     def supports_preview_frames(self, handle):
         with self._lock:
             target = self._handles.get(handle)
-        return bool(target and callable(getattr(target[0], "preview_frames", None)))
+        if not target or not callable(getattr(target[0], "preview_frames", None)):
+            return False
+        backend, native = target
+        return backend is not self._backends["dahua"] or backend.preview_last_data(native) is None
 
     def preview_frames(self, handle):
         lock = self._stream_lock(handle)
@@ -384,7 +435,8 @@ class DeviceSDK:
         with lock:
             backend, native = self._target(handle)
             query = getattr(backend, "preview_frames", None)
-            return query(native) if query else None
+            with self._operation(backend, "preview_frames", handle):
+                return query(native) if query else None
 
     def poll_preview_errors(self):
         poll = getattr(self._backends["hikvision"], "poll_preview_errors", None)
@@ -522,7 +574,8 @@ class DeviceSDK:
             entered = monotonic()
             try:
                 options = {"cancelled": cancelled} if getattr(backend, "supports_search_cancel", False) else {}
-                return backend.find_recordings(native, *args, **options)
+                with self._operation(backend, "find_recordings", handle):
+                    return backend.find_recordings(native, *args, **options)
             finally:
                 if self._log:
                     self._log("INFO", f"录像检索 通道 {args[0]} 锁等待 {(entered-queued)*1000:.0f} ms，"

@@ -197,6 +197,10 @@ class ExportDialog(QDialog):
         self.split.addItem("每 1 小时分段", 60)
         self.split.setToolTip("分段下载后合并为 MP4。失败或取消时保留已完成分段，再次导出到相同位置时校验并复用。")
         time_row.addWidget(self.split)
+        self.deep_check = QCheckBox("全量解码校验")
+        self.deep_check.setToolTip("保存前完整解码输出视频及音频，耗时较长，可随时取消。")
+        self._deep_check = False
+        time_row.addWidget(self.deep_check)
         root.addLayout(time_row)
 
         path_label = QLabel("保存目录" if self.batch else "保存位置")
@@ -389,6 +393,7 @@ class ExportDialog(QDialog):
         self.output_path = None
         self.destination = path if self.batch else path.parent
         self._split_minutes = self.split.currentData()
+        self._deep_check = self.deep_check.isChecked()
         self._cancel.clear()
         # Keep only the verification flag. A session may close before remux starts.
         keyed = getattr(self.sdk, "uses_stream_key", None)
@@ -427,7 +432,7 @@ class ExportDialog(QDialog):
         self._running = running
         self.cancel_button.setText("取消导出" if running else "关闭")
         self.background.setVisible(self.center is not None)
-        for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, *self.channel_checks.values()):
+        for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, self.deep_check, *self.channel_checks.values()):
             widget.setEnabled(not running)
         self._update_export_button()
         self.cancel_button.setEnabled(True)
@@ -485,7 +490,7 @@ class ExportDialog(QDialog):
             self.progress.setValue(100)
             if not self.batch:
                 self.path_edit.setText(str(self.output_path))
-            for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, *self.channel_checks.values()):
+            for widget in (self.start_edit, self.end_edit, self.path_edit, self.browse_button, self.split, self.deep_check, *self.channel_checks.values()):
                 widget.setEnabled(False)
             self.export_button.hide()
             for button in self.selection_buttons:
@@ -556,8 +561,10 @@ class ExportDialog(QDialog):
     def _stage_download(self, channel: int, start: datetime, end: datetime, path: Path) -> Path | None:
         if self._cancel.is_set():
             return None
+        device, user, number = self.sources[channel][:3] if self.sources else (self.device_id, self.user_id, channel)
+        if self.center and self.center.channel_guard and not self.center.channel_guard(device, user, number):
+            raise PermissionError("通道未授权，已停止导出")
         path.parent.mkdir(parents=True, exist_ok=True)
-        user = self.sources[channel][1] if self.sources else self.user_id
         dahua = getattr(self.sdk, "is_dahua", lambda _: False)(user) is True
         vendor = "dahua" if dahua else "hikvision"
         task = self._tasks[channel] = uuid.uuid4().hex[:12]
@@ -580,9 +587,6 @@ class ExportDialog(QDialog):
         inspector = None
         stop_hash = threading.Event()
         checkpoint = None
-        device, _, number = self.sources[channel][:3] if self.sources else (self.device_id, self.user_id, channel)
-        if self.center and self.center.channel_guard and not self.center.channel_guard(device, user, number):
-            raise PermissionError("通道未授权，已停止导出")
         began = time.perf_counter()
         def retain():
             return self._keep_parts(staging, path, checkpoint)
@@ -598,6 +602,12 @@ class ExportDialog(QDialog):
             if self._cancel.is_set():
                 shutil.rmtree(staging, ignore_errors=True)
                 return None
+            invalid = getattr(records, "invalid", 0) + sum(r.stop_time <= r.start_time for r in records)
+            trace("录像索引", task=task, count=len(records), invalid=invalid,
+                  coverage="index" if records and not invalid else "full")
+            if invalid:
+                self.log_emitted.emit("WARN", f"录像索引含 {invalid} 条异常记录，按完整请求时长校验")
+                records = []
             plan = RecordingPlan.build(start, end, step, records)
             estimate = self.space.estimate(records, plan.expected)
             peak, free = self.space.check(task, path.parent, estimate)
@@ -769,6 +779,8 @@ class ExportDialog(QDialog):
                 self._progress.emit(channel, 86, "正在分析录像…")
                 mp4 = staging / "converted.mp4"
                 options = {"verify_frame": True} if channel in self._verify_channels else {}
+                if self._deep_check:
+                    options["deep_check"] = True
                 if probes:
                     options["probes"] = probes
                 ok, detail = remux_to_mp4(raw, mp4, ffmpeg_exe=ffmpeg, cancelled=self._cancel.is_set,

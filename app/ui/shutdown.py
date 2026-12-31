@@ -40,7 +40,9 @@ def close_session(window, grid, manager, playback=None):
                     if not progress.isVisible():
                         progress.show()
                 if elapsed >= next_warning:
-                    manager.log_emitted.emit("WARN", f"关闭耗时较长 · {phase} · {elapsed:.0f} 秒")
+                    snapshot = getattr(manager.sdk, "resource_snapshot", None)
+                    details = f" · {snapshot()}" if callable(snapshot) else ""
+                    manager.log_emitted.emit("WARN", f"关闭耗时较长 · {phase} · {elapsed:.0f} 秒{details}")
                     next_warning += 30
 
             timer.timeout.connect(tick)

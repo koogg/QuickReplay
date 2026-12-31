@@ -173,19 +173,28 @@ class LoadTests(unittest.TestCase):
                 self.assertFalse(diagnostics.files(logs.app_dir))
 
     def test_device_status_parallel_across_devices_and_ordered_within_device(self):
-        barrier = threading.Barrier(2, timeout=3)
-        seen = []
+        release = threading.Event()
+        seen, delivered = [], []
         def read(item):
-            if item[0] < 2:
-                barrier.wait()
+            if item[0] == 0:
+                release.wait(3)
             seen.append(item[0])
-            return item[0]
+            return (item[0],)
         streams = [(n, SimpleNamespace(camera=(str(n % 2), 0, n))) for n in range(4)]
         with ThreadPoolExecutor(4) as pool:
-            owner = SimpleNamespace(_status_devices=pool)
-            self.assertEqual(PlaybackPanel._read_device_statuses(owner, read, streams), [0, 1, 2, 3])
-        self.assertLess(seen.index(0), seen.index(2))
-        self.assertLess(seen.index(1), seen.index(3))
+            owner = SimpleNamespace(_status_devices=pool, _poll_pending=set(), MAX_CHANNELS=9,
+                                    _playback_finished=SimpleNamespace(emit=lambda cb, *args: cb(*args)))
+            def receive(rows, error):
+                delivered.append([row[0] for row in rows])
+            try:
+                PlaybackPanel._poll_devices(owner, streams, read, receive)
+                self.wait_for(lambda: delivered == [[1, 3]])
+                PlaybackPanel._poll_devices(owner, streams[::2], read, receive)
+            finally:
+                release.set()
+        self.assertEqual(delivered, [[1, 3], [0, 2]])
+        self.assertEqual(seen, [1, 3, 0, 2])
+        self.assertFalse(owner._poll_pending)
 
     def test_large_grid_yields_and_discards_stale_page(self):
         sdk = SimulatedSDK()

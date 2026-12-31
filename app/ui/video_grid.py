@@ -70,6 +70,8 @@ class _PreviewStart:
     observed: bool = False
     ready: bool = False
     has_counter: bool = False
+    fallback_counter: bool = False
+    monitor_warning: bool = False
     pull_started: float = 0.0
     frame_future: Future | None = None
     next_probe: float = 0.0
@@ -1431,15 +1433,20 @@ class VideoGridWidget(QWidget):
                 # A port may not have been allocated yet. Unknown is not a
                 # decoded frame, nor proof that a previously healthy picture froze.
                 request.frames = None
+                if request.fallback_counter:
+                    request.frame_at = 0.0
                 return
-            if frames and frames != request.frames:
+            # Some live ports expose only a constant or unsupported counter.
+            # Require two different samples before using it for recovery.
+            if (frames and frames != request.frames
+                    and (not request.fallback_counter or request.frames is not None)):
                 if not request.frame_at:
                     elapsed = (now - request.started) * 1000
                     self.log_emitted.emit("INFO", f"[{request.item[1]} · {request.item[4]}] 检测到首帧 {elapsed:.0f} ms")
                 request.frame_at = now
             request.frames = frames
         if now >= request.next_probe:
-            request.next_probe = now + (2 if request.frame_at else 0.25)
+            request.next_probe = now + (2 if request.frame_at or request.fallback_counter else 0.25)
             request.frame_future = self._submit_slot(idx, probe, request.handle)
             if not request.frame_at:
                 def notify(done):
@@ -1513,10 +1520,16 @@ class VideoGridWidget(QWidget):
                     self._budget.release(request)
                     if not request.has_counter:
                         continue
+                    request.fallback_counter = True
                     self._probe_frames(idx, request, now)
-                    if not request.frame_at and request.frames is None:
-                        starting = True
+                    if not request.frame_at or request.frames is None:
+                        if not request.monitor_warning and now - request.opened >= self._first_timeout:
+                            request.monitor_warning = True
+                            self.log_emitted.emit("WARN", f"[{assignment.channel_name}] 无可靠帧计数，断流监测不可用")
                         continue
+                    if not request.observed:
+                        self.log_emitted.emit("INFO", f"[{assignment.channel_name}] 已启用播放器帧计数监测")
+                        request.observed = True
                     activity = request.frame_at
                 else:
                     self._probe_frames(idx, request, now)
@@ -1640,6 +1653,10 @@ class VideoGridWidget(QWidget):
                 break
             device = retry.item[0]
             if retry.due <= now and active[device] < self._limit(device):
+                if retry.attempt or retry.stalls:
+                    retry.due = self._budget.retry_after(device, now)
+                    if retry.due > now:
+                        continue
                 self._retries.pop(idx)
                 if self.play_in_slot(
                     idx, *retry.item, stream_type=retry.stream_type, retry_attempt=retry.attempt,

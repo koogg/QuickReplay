@@ -660,6 +660,7 @@ def remux_to_mp4(
     cancelled: Callable[[], bool] | None = None,
     parts: tuple[Path, ...] = (),
     verify_frame: bool = False,
+    deep_check: bool = False,
     probes: dict | None = None,
     expected_seconds: float | None = None,
     requested_seconds: float | None = None,
@@ -867,7 +868,7 @@ def remux_to_mp4(
         if result.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
             if progress:
                 progress(98, "正在校验 MP4 时长及音轨…")
-            if parts or repaired or expected or verify_frame:
+            if parts or repaired or expected or verify_frame or deep_check:
                 output, tracks, length = inspect(tmp_out)
                 if dahua and enabled():
                     _sample_packets(run, tmp_out, task, "输出", cancelled)
@@ -894,6 +895,14 @@ def remux_to_mp4(
                                 timeout=60)
                     if probe.returncode or not re.search(r"^\s*0,", probe.stdout, re.M):
                         return False, f"分片交界处 {boundary:.2f} 秒解码校验失败"
+                if deep_check:
+                    if progress:
+                        progress(98, "正在全量解码校验视频和音频…")
+                    decoded = run(["-v", "error", "-xerror", "-i", str(tmp_out),
+                                   "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
+                                  timeout=max(300, int(length * 3)))
+                    if decoded.returncode or decoded.stderr.strip():
+                        return False, "全量解码校验失败，未发布 MP4"
                 if log_cb:
                     log_cb(f"封装校验通过，时长 {length:.2f} 秒，音轨 {len(tracks)} 路")
             if cancelled and cancelled():

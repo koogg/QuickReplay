@@ -1,10 +1,34 @@
 """Only structured technical data belongs here. No raw SDK/FFmpeg messages or paths."""
+import ctypes as c
+import threading
 from datetime import timedelta
 from zipfile import ZipFile, ZIP_DEFLATED
 
 _sink = None
 directory = None
 LIMIT = 500 * 1024 * 1024
+
+
+class _Memory(c.Structure):
+    _fields_ = [("size", c.c_uint32), ("faults", c.c_uint32)] + [
+        (name, c.c_size_t) for name in ("peak", "working", "peakPaged", "paged",
+                                      "peakNonPaged", "nonPaged", "page", "peakPage", "private")]
+
+
+def process_resources():
+    # Pseudo-handle for the current process, no ownership to release.
+    if not hasattr(c, "windll"):
+        return {}
+    process = c.c_void_p(-1)
+    memory = _Memory(c.sizeof(_Memory))
+    handles = c.c_uint32()
+    if not c.windll.psapi.GetProcessMemoryInfo(process, c.byref(memory), memory.size):
+        return {}
+    if not c.windll.kernel32.GetProcessHandleCount(process, c.byref(handles)):
+        return {}
+    return dict(private=memory.private, working=memory.working, handles=handles.value,
+                threads=threading.active_count(), gdi=c.windll.user32.GetGuiResources(process, 0),
+                user=c.windll.user32.GetGuiResources(process, 1))
 
 
 def configure(logs, enabled):

@@ -1,5 +1,5 @@
 """GUI-thread preview admission shared by the main window and video walls."""
-from collections import Counter
+from collections import Counter, deque
 from weakref import WeakValueDictionary
 
 
@@ -9,6 +9,19 @@ class PreviewBudget:
         self.cooldown = {}
         self.slow = {}
         self.quick = {}
+        self.recoveries = deque()
+
+    def retry_after(self, device, now):
+        """Limit repeated failures across grids without throttling initial opens."""
+        while self.recoveries and self.recoveries[0][0] <= now - 10:
+            self.recoveries.popleft()
+        recent = [stamp for stamp, owner in self.recoveries if owner == device]
+        if len(recent) >= 12:
+            return recent[0] + 10
+        if len(self.recoveries) >= 36:
+            return self.recoveries[0][0] + 10
+        self.recoveries.append((now, device))
+        return now
 
     def counts(self, now):
         for request in list(self.opening.values()):

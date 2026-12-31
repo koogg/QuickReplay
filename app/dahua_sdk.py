@@ -114,6 +114,13 @@ def _decode_device_text(data: bytes) -> str:
     return decode_device_text(data)
 
 
+class _RecordingIndex(list):
+    """Keep usable playback entries while flagging incomplete export coverage."""
+    def __init__(self, records=(), *, invalid=0):
+        super().__init__(records)
+        self.invalid = invalid
+
+
 class DahuaSDK:
     """Win64 NetSDK adapter for direct TCP connections."""
 
@@ -123,6 +130,7 @@ class DahuaSDK:
     def __init__(self, directory: Path | None = None):
         self.directory = directory or Path(__file__).resolve().parent.parent / "sdk" / "dahua"
         self._dll = None
+        self._play_library = None
         self.preview_buffer = 0
         self.video_log = None
         self._state_errors = {}
@@ -212,6 +220,7 @@ class DahuaSDK:
             if self._dll is not None:
                 self._dll.CLIENT_Cleanup()
                 self._dll = None
+                self._play_library = None
                 self._callbacks.clear()
                 self._callback_owners.clear()
                 self._states.clear()
@@ -567,10 +576,14 @@ class DahuaSDK:
                 self.video_log("WARN", f"大华通道 {channel} 未接受 {frames} 帧预览缓冲，保留 SDK 默认值")
         state = PreviewActivity(handle, channel=channel)
         self._monitor.register(real, state)
-        if not self._dll.CLIENT_SetRealDataCallBackEx2(real, self._preview_callback, state.token, 0x01):
+        try:
+            registered = self._dll.CLIENT_SetRealDataCallBackEx2(real, self._preview_callback, state.token, 0x01)
+        except OSError:
+            registered = False
+        if not registered:
             state.last = None
             if self.video_log:
-                self.video_log("WARN", f"大华通道 {channel} 未能注册收流回调，保留预览并跳过断流检测")
+                self.video_log("WARN", f"大华通道 {channel} 未能注册收流回调，保留预览并尝试播放器帧计数")
         return real
 
     def stop_realplay(self, handle: int) -> None:
@@ -578,6 +591,24 @@ class DahuaSDK:
         if not self._dll.CLIENT_StopRealPlayEx(handle):
             raise self._error("停止大华预览失败")
         self._monitor.release(handle, state)
+
+    def preview_frames(self, handle):
+        """Fallback only for live streams without a data callback."""
+        try:
+            port = self._dll.CLIENT_GetRealPlayPort
+            port.argtypes, port.restype = [Handle], Int
+            number = port(handle)
+            if number < 0:
+                return None
+            with self._init_lock:
+                if self._play_library is None:
+                    self._play_library = c.WinDLL(str(self.directory.resolve() / "play.dll"))
+                frames = self._play_library.PLAY_GetPlayedFrames
+                frames.argtypes, frames.restype = [Int], Dword
+            value = frames(number)
+            return None if value == 0xffffffff else value
+        except (AttributeError, OSError):
+            return None
 
     def audio_port(self, handle, playback):
         from app.audio_probe import AudioPort
@@ -632,20 +663,26 @@ class DahuaSDK:
             raise self._error("查询大华录像失败")
         if cancelled and cancelled():
             return []
+        if count.value < 0:
+            raise RuntimeError("大华录像索引数量无效")
         if count.value >= len(records):
             if (end - start).total_seconds() < 2:
                 raise RuntimeError("录像片段超过单次查询上限，请缩短时间范围")
             middle = start + timedelta(seconds=int((end - start).total_seconds() // 2))
             left = self.find_recordings(handle, channel, start, middle, cancelled=cancelled)
             right = self.find_recordings(handle, channel, middle, end, cancelled=cancelled)
-            return list({(r.start_time, r.stop_time, r.file_name): r for r in left + right}.values())
-        results = []
+            unique = {(r.start_time, r.stop_time, r.file_name): r for r in left + right}
+            return _RecordingIndex(unique.values(), invalid=getattr(left, "invalid", 0) + getattr(right, "invalid", 0))
+        results = _RecordingIndex()
         for record in records[:max(0, min(len(records), count.value))]:
             try:
                 first, last = record.start.decode(), record.end.decode()
             except ValueError:
+                results.invalid += 1
                 continue
-            if last > first:
+            if last <= first:
+                results.invalid += 1
+            else:
                 results.append(RecordSegment(
                     _decode_device_text(record.filename), first, last, record.kilobytes * 1024,
                     record.kind, bool(record.important),

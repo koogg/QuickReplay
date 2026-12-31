@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -10,6 +11,7 @@ from typing import Literal
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, Signal
 
+from app import diagnostics
 from app.config import DeviceConfig
 from app.video_aspect import StreamSize, VideoAspect, merge_sizes
 from app.hcnetsdk import StreamKeyError, ChannelInfo, HikSDK, LoginResult, is_default_channel_name, is_suspicious_channel_name
@@ -99,6 +101,8 @@ class _DeviceWatch:
     last_error: str = ""
     last_error_at: float = 0
     suppressed: int = 0
+    failures: deque[float] = field(default_factory=deque)
+    online_since: float | None = None
 
 
 class DeviceManager(QObject):
@@ -113,6 +117,9 @@ class DeviceManager(QObject):
     _job_finished = Signal(str, object, str, object, object)
     CHECK_INTERVAL = 15
     LOGIN_LIMIT = 4
+    RETRIES_PER_MINUTE = 24
+    FAILURE_WINDOW = 600
+    COOLDOWN = 180
     RETRY_DELAYS = (3, 6, 12, 24, 48, 60)
 
     def __init__(self, sdk: HikSDK, parent: QObject | None = None):
@@ -128,6 +135,8 @@ class DeviceManager(QObject):
         self._watches: dict[str, _DeviceWatch] = {}
         self._jobs: set[str] = set()
         self._logins = set()
+        self._retry_starts = deque()
+        self._snapshot_due = 0.0
         self.visible_devices = set
         self._job_finished.connect(self._on_job_finished)
         self._probe_finished.connect(self._accept_stream_info)
@@ -204,21 +213,34 @@ class DeviceManager(QObject):
             if device_id not in self._jobs:
                 watch.due = now
                 watch.retry_count = 0
+                watch.failures.clear()
         self._check_devices()
 
     def _check_devices(self) -> None:
         if self._closing:
             return
         now = monotonic()
+        if diagnostics.enabled() and now >= self._snapshot_due:
+            self._snapshot_due = now + 30
+            snapshot = getattr(self.sdk, "resource_snapshot", None)
+            if callable(snapshot):
+                diagnostics.trace("SDK资源", jobs=len(self._jobs), **snapshot())
+                diagnostics.trace("进程资源", **diagnostics.process_resources())
         due = [w for key, w in self._watches.items()
                if key not in self._jobs and w.due is not None and w.due <= now]
         if not due:
             return
+        while self._retry_starts and self._retry_starts[0] <= now - 60:
+            self._retry_starts.popleft()
         visible = self.visible_devices()
         for watch in sorted(due, key=lambda w: (w.device.id not in visible, w.due)):
             if watch.login is None and len(self._logins) >= self.LOGIN_LIMIT:
                 continue
             if self._watches.get(watch.device.id) is watch and watch.device.id not in self._jobs:
+                if watch.login is None and watch.retry_count:
+                    if len(self._retry_starts) >= self.RETRIES_PER_MINUTE:
+                        continue
+                    self._retry_starts.append(now)
                 self._start_job(watch)
 
     def _start_job(self, watch: _DeviceWatch) -> None:
@@ -388,6 +410,7 @@ class DeviceManager(QObject):
             self._retry(watch, sess, error)
             return
         watch.login = result
+        watch.online_since = monotonic()
         if watch.suppressed:
             self.log_emitted.emit("INFO", f"设备 [{watch.device.name}] 恢复连接，合并了 {watch.suppressed} 次重复错误")
         watch.last_error = ""
@@ -532,8 +555,19 @@ class DeviceManager(QObject):
             if len(self._watches) > 1:
                 upper = delay if watch.retry_count == 1 else min(60, delay * 1.2)
                 delay = round(uniform(delay * .8, upper), 1)
+            # A brief successful login must not reset a flapping recorder.
+            if watch.online_since is not None and now - watch.online_since >= 120:
+                watch.failures.clear()
+            watch.online_since = None
+            while watch.failures and watch.failures[0] <= now - self.FAILURE_WINDOW:
+                watch.failures.popleft()
+            watch.failures.append(now)
+            if len(watch.failures) >= 6:
+                delay = self.COOLDOWN
+                sess.error_message += f" · 频繁掉线，冷却 {delay} 秒后重试"
+            else:
+                sess.error_message += f" · {delay} 秒后重试"
             watch.due = now + delay
-            sess.error_message += f" · {delay} 秒后重试"
         else:
             watch.due = None
             sess.error_message += " · 已暂停自动重试"

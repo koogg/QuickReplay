@@ -172,6 +172,9 @@ class _PlaybackStream:
     cancelled: threading.Event = field(default_factory=threading.Event)
     handle: int = -1
     drift_count: int = 0
+    sample: tuple[int, float, datetime] | None = None
+    compared_at: float = 0.0
+    clock_wait_since: float | None = None
     starting: Future | None = None
 
 
@@ -291,8 +294,7 @@ class PlaybackPanel(QWidget):
         self._queued_searches = {}
         self._running_days = {}
         self._poll_generation = 0
-        self._status_worker = ThreadPoolExecutor(1, thread_name_prefix="playback-status")
-        self._status_devices = ThreadPoolExecutor(4, thread_name_prefix="playback-recorder")
+        self._status_devices = ThreadPoolExecutor(self.MAX_CHANNELS, thread_name_prefix="playback-recorder")
         self._search_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="recordings")
         self._closing = False
         self._month_cache = OrderedDict()
@@ -312,7 +314,7 @@ class PlaybackPanel(QWidget):
         self._retiring = {}  # coordinator only, one fence per native surface
         self._streams: dict[PlaybackTile, _PlaybackStream] = {}
         self._export_holds = {}
-        self._poll_pending = False
+        self._poll_pending: set[str] = set()
         self._seek_pending: threading.Event | None = None
         self._control_pending = None
         self._sound_devices: set[str] = set()
@@ -654,7 +656,6 @@ class PlaybackPanel(QWidget):
 
     def finish_shutdown(self):
         self.exports.finish_shutdown()
-        self._status_worker.shutdown(wait=True, cancel_futures=True)
         self._status_devices.shutdown(wait=True, cancel_futures=True)
         self._executor.shutdown(wait=True)
         self._open_pool.shutdown(wait=True)
@@ -1277,20 +1278,34 @@ class PlaybackPanel(QWidget):
             self._sync_audio()
             self._submit_playback(retire)
 
-    def _read_device_statuses(self, action, streams):
+    def _poll_devices(self, streams, action, finished):
+        # Only the Qt thread owns the admission set. Keep a lane occupied
+        # across seeks until the old native call actually returns.
         groups = {}
-        for index, item in enumerate(streams):
-            groups.setdefault(item[1].camera[0], []).append(index)
-        if len(groups) == 1:
-            return [value for item in streams if (value := action(item)) is not None]
-        # Each recorder owns a serial lane for this poll. Deliver results in
-        # the original tile order, independent of which recorder replied first.
-        results = [None] * len(streams)
-        def read(indices):
-            for index in indices:
-                results[index] = action(streams[index])
-        list(self._status_devices.map(read, groups.values()))
-        return [value for value in results if value is not None]
+        for item in streams:
+            groups.setdefault(item[1].camera[0], []).append(item)
+
+        def read(device, items):
+            def deliver(statuses, error):
+                self._poll_pending.discard(device)
+                finished(statuses, error)
+
+            try:
+                statuses = []
+                for item in items:
+                    began = time.monotonic()
+                    status = action(item)
+                    if status is not None:
+                        statuses.append((*status, began))
+            except Exception as exc:
+                self._playback_finished.emit(deliver, None, exc)
+            else:
+                self._playback_finished.emit(deliver, statuses, None)
+
+        for device, items in groups.items():
+            if device not in self._poll_pending and len(self._poll_pending) < self.MAX_CHANNELS:
+                self._poll_pending.add(device)
+                self._status_devices.submit(read, device, items)
 
     def _run_tiles(self, action, items):
         if len(items) < 2:
@@ -2190,21 +2205,19 @@ class PlaybackPanel(QWidget):
             button.style().polish(button)
 
     def _poll_osd_time(self) -> None:
-        if self._poll_pending or self._seek_pending is not None or self._control_pending is not None:
+        if self._closing or self._seek_pending is not None or self._control_pending is not None:
             return
-        if self._control_pending is None:
-            now = time.monotonic()
-            for tile in (self._primary_tile, *self._secondary_tiles):
-                if tile.retry_due is not None and now >= tile.retry_due:
-                    tile.retry_due = None
-                    tile.retry_attempts += 1
-                    if not self._start_tile(tile):
-                        self._retry_tile(tile, "续播失败")
+        now = time.monotonic()
+        for tile in (self._primary_tile, *self._secondary_tiles):
+            if tile.retry_due is not None and now >= tile.retry_due:
+                tile.retry_due = None
+                tile.retry_attempts += 1
+                if not self._start_tile(tile):
+                    self._retry_tile(tile, "续播失败")
         streams = [(tile, request) for tile, request in self._streams.items() if tile.handle >= 0]
         if not streams:
             self._finish_playback_if_idle()
             return
-        self._poll_pending = True
         generation = self._poll_generation
         try_status = getattr(self.sdk, "try_playback_status", None)
         primary = self._primary_tile
@@ -2234,24 +2247,17 @@ class PlaybackPanel(QWidget):
             except Exception as exc:
                 return tile, request, 200, None, str(exc)
 
-        def poll():
-            return [status for status in self._run_tiles(read_status, streams) if status is not None]
-
         def finished(statuses, error) -> None:
-            self._poll_pending = False
-            if generation != self._poll_generation or self._seek_pending is not None or error is not None:
+            if generation != self._poll_generation or self._seek_pending is not None:
                 return
-            reference = next((pos for t, r, pct, pos, _ in statuses
-                              if t is primary and pos and self._streams.get(t) is r), None)
-            clock_tile = primary
-            if grouped and reference is None:
-                clock_tile, reference = next(((t, pos) for t, r, _, pos, _ in statuses
-                                              if pos and self._streams.get(t) is r), (None, None))
-                if reference:
-                    self._set_play_time(reference)
-            if grouped and reference and self._control_pending is None:
-                self._align_gaps(reference)
-            for tile, request, progress, position, error in statuses:
+            if error is not None:
+                self.log_emitted.emit("WARN", f"读取回放状态失败：{error}")
+                return
+            now = time.monotonic()
+            for tile, request, progress, position, _, began in statuses:
+                if self._streams.get(tile) is request and 0 <= progress < 100 and position is not None:
+                    request.sample = (generation, began, position)
+            for tile, request, progress, _, error, _ in statuses:
                 if self._streams.get(tile) is not request:
                     continue
                 if 0 <= progress < 100 and tile.healthy_since is not None and time.monotonic() - tile.healthy_since >= 10:
@@ -2270,34 +2276,51 @@ class PlaybackPanel(QWidget):
                     if tile is self._primary_tile:
                         self.cap_btn.setEnabled(False)
                         self.osd_label.setText("主画面回放已结束")
-                elif position is not None and tile is not clock_tile and reference:
-                    # Only correct sustained drift. Avoid seek storms across gaps.
-                    delta = abs((position - reference).total_seconds())
-                    drift = (not self._is_paused and not self._control_pending and
-                             request.start <= reference < request.end and delta > max(3, self._speed))
-                    request.drift_count = request.drift_count + 1 if drift else 0
-                    if request.drift_count >= 3 and time.monotonic() - tile.corrected_at >= 15:
-                        request.drift_count = 0
-                        tile.corrected_at = time.monotonic()
-                        self._correct_drift(tile, request, reference)
-                elif position is not None and tile is primary:
-                    self._set_play_time(position)
-                    if self._resume and position >= self._resume.position + timedelta(seconds=10):
-                        self._resume = None
+            self._apply_clock_samples(primary, grouped, generation, now)
             self._finish_playback_if_idle()
 
-        if callable(try_status):
-            def background():
-                try:
-                    values = self._read_device_statuses(read_status, streams)
-                except Exception as exc:
-                    self._playback_finished.emit(finished, None, exc)
-                else:
-                    self._playback_finished.emit(finished, values, None)
+        self._poll_devices(streams, read_status, finished)
 
-            self._status_worker.submit(background)
-        else:
-            self._submit_playback(poll, finished)
+    def _apply_clock_samples(self, primary, grouped, generation, now):
+        # A delayed OSD result cannot move the clock or trigger a stale seek.
+        fresh = {tile: r for tile, r in self._streams.items()
+                 if r.sample and r.sample[0] == generation and now - r.sample[1] <= 1.0}
+        if not fresh:
+            return
+        # Give a pending primary one timer tick before taking a secondary
+        # clock. A slightly faster secondary must not stop a primary at a gap.
+        active = self._streams.get(primary)
+        if active is not None:
+            if primary in fresh:
+                active.clock_wait_since = None
+            elif active.camera[0] in self._poll_pending:
+                if active.clock_wait_since is None:
+                    active.clock_wait_since = now
+                if now - active.clock_wait_since < .5:
+                    return
+        clock = primary if primary in fresh else next(iter(fresh))
+        _, sampled, reference = fresh[clock].sample
+        self._set_play_time(reference)
+        if clock is primary and self._resume and reference >= self._resume.position + timedelta(seconds=10):
+            self._resume = None
+        if not grouped or self._control_pending is not None:
+            return
+        self._align_gaps(reference)
+        for tile, request in fresh.items():
+            if tile is clock or self._streams.get(tile) is not request:
+                continue
+            _, stamp, position = request.sample
+            if stamp <= request.compared_at or abs(stamp - sampled) > .25:
+                continue
+            request.compared_at = stamp
+            delta = abs((position - reference).total_seconds())
+            drift = (not self._is_paused and request.start <= reference < request.end
+                     and delta > max(3, self._speed))
+            request.drift_count = request.drift_count + 1 if drift else 0
+            if request.drift_count >= 3 and now - tile.corrected_at >= 15:
+                request.drift_count = 0
+                tile.corrected_at = now
+                self._correct_drift(tile, request, reference)
 
     def _correct_drift(self, tile, request, target):
         def seek():

@@ -55,6 +55,7 @@ class RecoveryDialog(ExportDialog):
         self.export_button.setText("重新封装")
         self.selection_info.setText(folder.name)
         self.split.hide()
+        self.deep_check.hide()
         for editor in (self.start_edit, self.end_edit):
             editor.hide()
             for label in self.findChildren(QLabel):
