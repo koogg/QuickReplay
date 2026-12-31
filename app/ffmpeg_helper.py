@@ -621,7 +621,9 @@ def _check_samples(run, path, length, task, cancelled):
     for offset in sorted({0, length / 2, max(0, length - 2)} if length >= 4 else {0}):
         if cancelled and cancelled():
             raise ValueError("已取消导出")
-        result = run(["-v", "error", "-xerror", "-ss", str(offset), "-i", str(path),
+        # Short decode probes do not benefit from a full frame-thread pool.
+        # Keep the remux and full verification paths unchanged.
+        result = run(["-v", "error", "-xerror", "-ss", str(offset), "-threads:v", "2", "-i", str(path),
                       "-map", "0:v:0", "-frames:v", "16", "-an", "-fps_mode", "passthrough",
                       "-enc_time_base", "1:1000000", "-vf", "scale=64:-2", "-f", "framecrc", "-"],
                      timeout=30)
@@ -891,7 +893,7 @@ def remux_to_mp4(
                     trace("校验分片交界", task=task, index=i+1, count=len(parts))
                     boundary += lengths[part]
                     probe = run(["-v", "error", "-xerror", "-ss", str(max(0, boundary - 1)),
-                                 "-i", str(tmp_out), "-t", "2", "-map", "0:v:0", "-f", "framecrc", "-"],
+                                 "-threads:v", "2", "-i", str(tmp_out), "-t", "2", "-map", "0:v:0", "-f", "framecrc", "-"],
                                 timeout=60)
                     if probe.returncode or not re.search(r"^\s*0,", probe.stdout, re.M):
                         return False, f"分片交界处 {boundary:.2f} 秒解码校验失败"

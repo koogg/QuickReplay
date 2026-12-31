@@ -14,7 +14,7 @@ from typing import Callable
 from app.diagnostics import trace
 from app.video_aspect import StreamSize, display_ratio
 from app.preview_errors import PreviewErrors
-from app.sdk_errors import DownloadError, SDKError
+from app.sdk_errors import DownloadError, DownloadStopError, PlaybackStopError, SDKError
 from app.preview_activity import PreviewActivity, PreviewMonitor
 
 # Type aliases matching Win64 HCNetSDK.h
@@ -914,8 +914,11 @@ class HikSDK:
                     self._frame_counter = None
                     self._monitor.streams.clear()
                     self._legacy_search.clear()
+                    self._login_hosts.clear()
+                    self._charsets.clear()
                     with self._playback_lock:
                         self._playback_sessions.clear()
+                        self._overlay_retries.clear()
 
     def _configure_sdk_paths(self, dll: ctypes.WinDLL) -> None:
         path_cfg = NET_DVR_LOCAL_SDK_PATH()
@@ -2067,13 +2070,18 @@ class HikSDK:
         with self._playback_lock:
             self._playback_sessions[play_handle] = (user_id, False)
         out_val = DWORD(0)
-        if not dll.NET_DVR_PlayBackControl_V40(
-            play_handle, NET_DVR_PLAYSTART, None, 0, None, ctypes.byref(out_val)
-        ):
-            err = int(dll.NET_DVR_GetLastError())
-            self.stop_playback(play_handle)
-            raise HikSDKError("启动录像回放失败", err)
-        self._hide_playback_motion(play_handle, 4)
+        try:
+            if not dll.NET_DVR_PlayBackControl_V40(
+                play_handle, NET_DVR_PLAYSTART, None, 0, None, ctypes.byref(out_val)
+            ):
+                raise HikSDKError("启动录像回放失败", int(dll.NET_DVR_GetLastError()))
+            self._hide_playback_motion(play_handle, 4)
+        except Exception as start_error:
+            try:
+                self.stop_playback(play_handle)
+            except Exception as stop_error:
+                raise PlaybackStopError(f"{start_error}，未确认回放停止：{stop_error}", play_handle) from stop_error
+            raise
         return play_handle
 
     def _hide_playback_motion(self, handle, attempts):
@@ -2202,12 +2210,20 @@ class HikSDK:
             raise HikSDKError("创建录像下载任务失败", err)
 
         out_val = DWORD(0)
-        if not dll.NET_DVR_PlayBackControl_V40(
-            dl_handle, NET_DVR_PLAYSTART, None, 0, None, ctypes.byref(out_val)
-        ):
-            err = int(dll.NET_DVR_GetLastError())
-            dll.NET_DVR_StopGetFile(dl_handle)
-            raise HikSDKError("启动录像下载失败", err)
+        try:
+            if not dll.NET_DVR_PlayBackControl_V40(
+                dl_handle, NET_DVR_PLAYSTART, None, 0, None, ctypes.byref(out_val)
+            ):
+                raise HikSDKError("启动录像下载失败", int(dll.NET_DVR_GetLastError()))
+        except Exception as start_error:
+            try:
+                if not dll.NET_DVR_StopGetFile(dl_handle):
+                    raise HikSDKError("回收下载句柄失败", int(dll.NET_DVR_GetLastError()))
+            except Exception as stop_error:
+                raise DownloadStopError(
+                    f"{start_error}，未确认下载停止，请断开设备后重试：{stop_error}", native=dl_handle,
+                ) from stop_error
+            raise
         return dl_handle
 
     def get_download_pos(self, dl_handle: int) -> int:

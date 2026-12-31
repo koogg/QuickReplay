@@ -24,7 +24,7 @@ from app.ffmpeg_helper import find_ffmpeg_executable, remux_to_mp4, probe_segmen
 from app.export_checkpoint import ExportCheckpoint
 from app.media_timing import RecordingPlan
 from app.export_queue import DownloadProgress, DownloadTimeout, ExportQueue, ExportSpace
-from app.sdk_errors import DownloadError, SDKError
+from app.sdk_errors import DownloadError, DownloadStopError, SDKError
 from app.ui.icons import icon
 
 
@@ -33,10 +33,6 @@ class PlaybackRelease:
     camera: tuple[str, int, int]
     ready: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
-
-
-class DownloadStopError(RuntimeError):
-    """The native writer may still be using its staging files."""
 
 
 def _volume_bytes(raw):
@@ -931,6 +927,8 @@ class ExportDialog(QDialog):
         try:
             offset, fraction = self._part_progress.get(channel, (0, 1))
             last_position = -1
+            completion = getattr(self.sdk, "download_completion", None)
+            done = completion(handle) if callable(completion) else None
             last_size = 0
             next_scan = 0.0
             began = reported = last_progress = time.monotonic()
@@ -992,7 +990,17 @@ class ExportDialog(QDialog):
                         remaining = int(elapsed * (1 - progress) / (fraction * percent / 100))
                         text += f" · 预计剩余 {remaining//60} 分 {remaining%60} 秒"
                     self._progress.emit(channel, int(progress * 85), text)
-                self._cancel.wait(0.12 if percent >= 95 else 0.35)
+                delay = 0.12 if percent >= 95 else 0.35
+                if isinstance(done, threading.Event):
+                    # Native completion wakes the poll immediately. Re-read the
+                    # result through the router before accepting the transfer.
+                    deadline = time.monotonic() + delay
+                    while not self._cancel.is_set() and not (lost and lost.is_set()):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or done.wait(min(remaining, .05)):
+                            break
+                else:
+                    self._cancel.wait(delay)
         finally:
             try:
                 self.sdk.stop_download(handle)

@@ -10,6 +10,21 @@ class DownloadError(Enum):
     OTHER = auto()
 
 
+class PlaybackStopError(RuntimeError):
+    """A failed open still owns the decoder window until stop succeeds."""
+    def __init__(self, message, native):
+        super().__init__(message)
+        self.native = native
+        self.stream = -1
+
+
+class DownloadStopError(RuntimeError):
+    """Do not move or delete files owned by an unconfirmed native writer."""
+    def __init__(self, message, *, native=None):
+        super().__init__(message)
+        self.native = native
+
+
 class SDKError(RuntimeError):
     error_code: int
     download_error = DownloadError.OTHER

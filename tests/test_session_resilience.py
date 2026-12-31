@@ -142,6 +142,58 @@ class ResilienceTests(unittest.TestCase):
             self.assertIsNone(watch.due)
             self.assertIn("已暂停", messages[-1])
 
+    def test_relogin_rechecks_empty_channel_without_restarting_healthy_playback(self):
+        sdk = SimulatedSDK()
+        a, b = devices = [DeviceConfig(name=host, host=host) for host in ("a", "b")]
+        calls = []
+
+        def find(user, channel, start, end):
+            if start.date() == end.date():
+                calls.append((user, channel))
+            if channel == 35 and user == 1:
+                return []
+            return [RecordSegment("clip", start, end, 1, 0, False)]
+
+        sdk.find_recordings = find
+        window = MainWindow(sdk, Mock(), AppConfig(devices=devices, auto_connect_on_start=False))
+        self.addCleanup(window.close)
+        manager = window.device_manager
+        manager.connect_all(devices)
+        self.wait_for(lambda: all(manager.get_session(d.id).status == "online" for d in devices))
+        window._switch_tab(1, camera=(a.id, None))
+        panel = window.playback_panel
+        panel.select_cameras(((a.id, 33), (b.id, 35)))
+        other = panel._secondary_tiles[0]
+        self.wait_for(lambda: other in panel._gap_tiles and panel._primary_tile.handle >= 0)
+        master = panel._primary_tile.handle
+        panel._osd_timer.stop()
+        panel._is_paused, panel._speed = True, 2
+        manager.get_session(b.id).user_id = 2
+        panel.refresh_devices(devices)
+        self.wait_for(lambda: other.handle >= 0 and panel._channel_ranges.get((b.id, 35)))
+        self.assertEqual(calls.count((2, 35)), 1)
+        self.assertEqual(calls.count((1, 33)), 1)
+        self.assertEqual(panel._primary_tile.handle, master)
+        self.assertEqual((panel._speed, panel._is_paused), (2, True))
+
+    def test_connection_test_retries_only_pending_logout_and_reports_exhaustion(self):
+        sdk = SimulatedSDK()
+        manager = DeviceManager(sdk)
+        self.addCleanup(manager.shutdown)
+        sdk.retirement_pending = Mock(return_value=True)
+        sdk.logout = Mock(side_effect=[OSError("busy"), None])
+        with patch("app.device_manager.sleep") as pause:
+            manager.test_connection("a", 8000, "", "")
+            pause.assert_called_once_with(.15)
+            sdk.logout = Mock(side_effect=OSError("busy"))
+            with self.assertRaises(OSError):
+                manager.test_connection("b", 8000, "", "")
+            self.assertEqual(sdk.logout.call_count, 3)
+            sdk.retirement_pending.return_value = False
+            with self.assertRaises(OSError):
+                manager.test_connection("c", 8000, "", "")
+            self.assertEqual(sdk.logout.call_count, 4)
+
     def test_common_gap_rejoins_next_camera_without_losing_controls(self):
         sdk = SimulatedSDK()
         def find(user, channel, start, end):

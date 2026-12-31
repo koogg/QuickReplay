@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.config import AppConfig, ConfigStore, DeviceConfig
 from app.dahua_sdk import DahuaSDK, DahuaSDKError
+from app.device_sdk import DeviceSDK
 from app.sdk_errors import DownloadError, SDKError
 from app.export_queue import ExportQueue
 from app.hcnetsdk import HikSDK, HikSDKError
@@ -111,6 +112,60 @@ class DownloadStartTests(unittest.TestCase):
         self.assertEqual(sdk.start_download_by_time.call_count, 4)
         self.assertEqual(list(self.root.iterdir()), [dest])
         self.assertEqual(dest.read_bytes(), b"keep")
+
+    def test_completion_wakes_download_and_cancel_stops_polling(self):
+        for cancel in (False, True):
+            sdk = Mock()
+            sdk.start_download_by_time.return_value = 72
+            sdk.get_download_pos.side_effect = [20, 100]
+            done = sdk.download_completion.return_value = threading.Event()
+            job = self.job(sdk)
+
+            def wake(timeout):
+                self.assertLessEqual(timeout, .05)
+                if cancel:
+                    job._cancel.set()
+                else:
+                    done.set()
+                return done.is_set()
+
+            with patch.object(done, "wait", side_effect=wake) as wait:
+                job._download(35, self.start, self.end, self.raw)
+            wait.assert_called_once()
+            self.assertEqual(sdk.get_download_pos.call_count, 1 if cancel else 2)
+            sdk.stop_download.assert_called_once_with(72)
+
+    def test_hik_failed_start_and_stop_preserve_writer_until_logout(self):
+        sdk = HikSDK()
+        sdk._dll = dll = Mock()
+        sdk._require_dll = lambda: dll
+        router = DeviceSDK(sdk, None)
+        self.addCleanup(router.cleanup)
+        user = router._register(sdk, 8)
+        job = self.job(router)
+        job.user_id = user
+        router.find_recordings = Mock(return_value=[])
+
+        def create(_user, name, _cond):
+            Path(name.decode("mbcs")).write_bytes(b"partial")
+            return 0
+
+        dll.NET_DVR_GetFileByTime_V40.side_effect = create
+        dll.NET_DVR_GetLastError.return_value = 10
+        dll.NET_DVR_PlayBackControl_V40.return_value = 0
+        dll.NET_DVR_StopGetFile.side_effect = [0, 1]
+        target = self.root / "old.mp4"
+        target.write_bytes(b"old")
+        with self.assertRaisesRegex(RuntimeError, "未移动或删除"):
+            job._stage_download(35, self.start, self.end, target)
+        self.assertEqual(dll.NET_DVR_GetFileByTime_V40.call_count, 1)
+        self.assertEqual(router.resource_snapshot()["downloads"], 1)
+        self.assertEqual(target.read_bytes(), b"old")
+        raw, = self.root.glob(".qr-*.tmp/recording.mp4")
+        self.assertEqual(raw.read_bytes(), b"partial")
+        router.logout(user)
+        self.assertEqual(dll.NET_DVR_StopGetFile.call_args_list, [call(0), call(0)])
+        self.assertEqual(router.resource_snapshot()["handles"], 0)
 
     def test_partial_files_from_failed_start_are_not_merged(self):
         sdk = Mock()

@@ -3,9 +3,11 @@ from __future__ import annotations
 import ctypes as c
 import json
 import os
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import count
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Callable
 
@@ -138,6 +140,16 @@ class _RecordingIndex(list):
         self.invalid = invalid
 
 
+@dataclass(eq=False)
+class _Progress:
+    token: int
+    owner: int
+    interval: tuple[datetime, datetime] | None = None
+    buffers: tuple = ()
+    percent: int = 0
+    completed: Event | None = None
+
+
 class DahuaSDK:
     """Win64 NetSDK adapter for direct TCP connections."""
 
@@ -155,11 +167,15 @@ class DahuaSDK:
         self._confirmed_at = {}
         self._directory_handle = None
         self._init_lock = Lock()
-        self._callbacks = {}
-        self._callback_owners = {}
-        self._play_ranges = {}
+        # Native function pointers live for the SDK lifetime. A recycled handle
+        # cannot deliver a late packet to a different transfer.
+        self._progress_lock = Lock()
+        self._tokens = count(1)
+        self._callbacks: dict[tuple[str, int], _Progress] = {}
+        self._states: dict[int, _Progress] = {}
+        self._play_progress = _PlayProgress(self._on_play_progress)
+        self._download_progress = _DownloadProgress(self._on_download_progress)
         self._prefer_ex2 = set()
-        self._states: dict[tuple[str, int], list[int]] = {}
         self._monitor = PreviewMonitor()
         self._preview_callback = _RealDataCallback(self._on_preview_data)
 
@@ -242,10 +258,9 @@ class DahuaSDK:
                 self._dll.CLIENT_Cleanup()
                 self._dll = None
                 self._play_library = None
-                self._callbacks.clear()
-                self._callback_owners.clear()
-                self._states.clear()
-                self._play_ranges.clear()
+                with self._progress_lock:
+                    self._callbacks.clear()
+                    self._states.clear()
                 self._prefer_ex2.clear()
                 self._state_errors.clear()
                 self._state_backoff.clear()
@@ -475,17 +490,12 @@ class DahuaSDK:
     def logout(self, handle: int) -> None:
         if self._dll is not None:
             owned = self._monitor.owned(handle)
-            callbacks = [(key, self._callbacks.get(key)) for key, owner in
-                         self._callback_owners.copy().items() if owner == handle]
+            with self._progress_lock:
+                callbacks = [(key, state) for key, state in self._callbacks.items() if state.owner == handle]
             if not self._dll.CLIENT_Logout(handle):
                 raise self._error("注销大华设备失败")
-            for key, callback in callbacks:
-                if self._callbacks.get(key) is callback and self._callback_owners.get(key) == handle:
-                    self._callback_owners.pop(key, None)
-                    self._callbacks.pop(key, None)
-                    self._states.pop(key, None)
-                    if key[0] == "play":
-                        self._play_ranges.pop(key[1], None)
+            for key, state in callbacks:
+                self._release_progress(key, state)
             self._prefer_ex2.discard(handle)
             self._state_errors.pop(handle, None)
             self._confirmed_at.pop(handle, None)
@@ -712,14 +722,43 @@ class DahuaSDK:
                 ))
         return results
 
-    @staticmethod
-    def _set_progress(state: list[int], total: int, current: int) -> None:
-        if current == 0xffffffff:
-            state[0] = 100
-        elif current == 0xfffffffe:
-            state[0] = 200
-        elif total and state[0] < 100:
-            state[0] = min(99, current * 100 // total)
+    def _on_play_progress(self, _handle, total, current, token):
+        with self._progress_lock:
+            state = self._states.get(token)
+            if state is None or state.percent >= 100:
+                return
+            if current == 0xffffffff:
+                state.percent = 100
+            elif current == 0xfffffffe:
+                state.percent = 200
+            elif total:
+                state.percent = min(99, current * 100 // total)
+            if state.percent >= 100 and state.completed is not None:
+                state.completed.set()
+
+    def _on_download_progress(self, handle, total, current, _index, _record, token):
+        self._on_play_progress(handle, total, current, token)
+
+    def _open_with_progress(self, kind, state, create):
+        # A synchronous first callback is legal. Never hold the lock in NetSDK.
+        with self._progress_lock:
+            self._states[state.token] = state
+        native = 0
+        try:
+            native = create()
+            return native
+        finally:
+            with self._progress_lock:
+                if native:
+                    self._callbacks[kind, native] = state
+                else:
+                    self._states.pop(state.token, None)
+
+    def _release_progress(self, key, state):
+        with self._progress_lock:
+            self._states.pop(state.token, None)
+            if self._callbacks.get(key) is state:
+                del self._callbacks[key]
 
     def start_playback_by_time(self, handle: int, channel: int, start: datetime, end: datetime, hwnd: int) -> int:
         versions = ("Ex2", "Ex") if handle in self._prefer_ex2 else ("Ex", "Ex2")
@@ -728,21 +767,17 @@ class DahuaSDK:
             method = getattr(self._dll, "CLIENT_PlayBackByTime" + version, None)
             if not callable(method):
                 continue
-            state = [0]
-
-            @_PlayProgress
-            def progress(_handle, size, current, _user, target=state):
-                self._set_progress(target, size, current)
-
+            state = _Progress(next(self._tokens), handle,
+                              (start.replace(microsecond=0), end.replace(microsecond=0)))
             if version == "Ex":
-                keep = progress
-                play = method(handle, channel, c.byref(_Time.encode(start)), c.byref(_Time.encode(end)),
-                              hwnd, progress, 0, None, 0)
+                args = (c.byref(_Time.encode(start)), c.byref(_Time.encode(end)),
+                        hwnd, self._play_progress, state.token, None, 0)
             else:
-                request = _PlaybackIn(_Time.encode(start), _Time.encode(end), hwnd, progress)
+                request = _PlaybackIn(_Time.encode(start), _Time.encode(end), hwnd, self._play_progress, state.token)
                 response = _PlaybackOut()
-                keep = (progress, request, response)
-                play = method(handle, channel, c.byref(request), c.byref(response))
+                state.buffers = (request, response)
+                args = (c.byref(request), c.byref(response))
+            play = self._open_with_progress("play", state, lambda: method(handle, channel, *args))
             if not play:
                 failure = self._error("启动大华回放失败")
                 if failure.error_code != 23:
@@ -753,10 +788,6 @@ class DahuaSDK:
                 self._prefer_ex2.add(handle)
             else:
                 self._prefer_ex2.discard(handle)
-            self._callbacks["play", play] = keep
-            self._callback_owners["play", play] = handle
-            self._states["play", play] = state
-            self._play_ranges[play] = (start.replace(microsecond=0), end.replace(microsecond=0))
             return play
         raise failure or DahuaSDKError("当前大华 SDK 缺少可用回放接口", 23)
 
@@ -776,13 +807,27 @@ class DahuaSDK:
     def playback_seek_time(self, handle: int, target: datetime) -> None:
         # NetSDK Programming Guide §6.24: relative to the original start.
         seek = getattr(self._dll, "CLIENT_SeekPlayBack", None)
-        interval = self._play_ranges.get(handle)
+        with self._progress_lock:
+            state = self._callbacks.get(("play", handle))
+            interval = state.interval if state else None
         if not seek or not interval or not interval[0] <= target < interval[1]:
             raise NotImplementedError
         seconds = int((target - interval[0]).total_seconds())
-        if seconds >= 0xffffffff or not seek(handle, seconds, 0xffffffff):
-            raise self._error("大华回放定位失败")
-        self._states["play", handle][0] = 0
+        if seconds >= 0xffffffff:
+            raise NotImplementedError
+        # Seek can notify synchronously. Do not erase a new terminal status
+        # when the DLL returns, and preserve the old state on rejection.
+        with self._progress_lock:
+            previous = state.percent
+            state.percent = 0
+        try:
+            if not seek(handle, seconds, 0xffffffff):
+                raise self._error("大华回放定位失败")
+        except Exception:
+            with self._progress_lock:
+                if state.percent == 0:
+                    state.percent = previous
+            raise
 
     def playback_osd_time(self, handle: int) -> datetime | None:
         current, begin, end = _Time(), _Time(), _Time()
@@ -794,58 +839,46 @@ class DahuaSDK:
         return None
 
     def playback_progress(self, handle: int) -> int:
-        return self._states.get(("play", handle), [0])[0]
+        with self._progress_lock:
+            state = self._callbacks.get(("play", handle))
+            return state.percent if state else 200
 
     def stop_playback(self, handle: int) -> None:
-        interval = self._play_ranges.pop(handle, None)
-        try:
-            if not self._stop_with_callback("play", handle, self._dll.CLIENT_StopPlayBack):
-                raise self._error("停止大华回放失败")
-        finally:
-            if interval and ("play", handle) in self._callbacks:
-                self._play_ranges.setdefault(handle, interval)
+        if not self._stop_with_callback("play", handle, self._dll.CLIENT_StopPlayBack):
+            raise self._error("停止大华回放失败")
 
     def _stop_with_callback(self, kind, handle, stop):
-        # Keep the ctypes callback alive during stop, without deleting a reused handle.
         key = (kind, handle)
-        callback = self._callbacks.pop(key, None)
-        owner = self._callback_owners.pop(key, None)
-        state = self._states.pop(key, None)
-        stopped = False
-        try:
-            stopped = stop(handle)
-            return stopped
-        finally:
-            if not stopped and callback is not None:
-                self._callbacks.setdefault(key, callback)
-                self._states.setdefault(key, state)
-                if owner is not None:
-                    self._callback_owners.setdefault(key, owner)
+        with self._progress_lock:
+            state = self._callbacks.get(key)
+        stopped = stop(handle)
+        if stopped and state is not None:
+            self._release_progress(key, state)
+        return stopped
 
     @staticmethod
     def is_dahua(handle):
         return True
 
     def start_download_by_time(self, handle: int, channel: int, start: datetime, end: datetime, path: Path) -> int:
-        state = [0]
-
-        @_DownloadProgress
-        def progress(_handle, size, current, _index, _record, _user):
-            self._set_progress(state, size, current)
-
-        download = self._dll.CLIENT_DownloadByTimeEx(
+        state = _Progress(next(self._tokens), handle, completed=Event())
+        download = self._open_with_progress("download", state, lambda: self._dll.CLIENT_DownloadByTimeEx(
             handle, channel, RECORD_ALL, c.byref(_Time.encode(start)), c.byref(_Time.encode(end)),
-            str(path).encode("mbcs"), progress, 0, None, 0, None,
-        )
+            str(path).encode("mbcs"), self._download_progress, state.token, None, 0, None,
+        ))
         if not download:
             raise self._error("启动大华录像下载失败")
-        self._callbacks["download", download] = progress
-        self._callback_owners["download", download] = handle
-        self._states["download", download] = state
         return download
 
+    def download_completion(self, handle):
+        with self._progress_lock:
+            state = self._callbacks.get(("download", handle))
+            return state.completed if state else None
+
     def get_download_pos(self, handle: int) -> int:
-        return self._states.get(("download", handle), [200])[0]
+        with self._progress_lock:
+            state = self._callbacks.get(("download", handle))
+            return state.percent if state else 200
 
     def stop_download(self, handle: int) -> None:
         if not self._stop_with_callback("download", handle, self._dll.CLIENT_StopDownload):

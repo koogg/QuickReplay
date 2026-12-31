@@ -33,6 +33,86 @@ class PerformanceTests(unittest.TestCase):
         user = sdk.login("test", 8000, "", "").user_id
         return sdk, backend, user
 
+    def test_cancelled_search_leaves_locked_lane_without_waiting_for_device(self):
+        sdk, backend, user = self.router()
+        backend.find_recordings = Mock()
+        checked = threading.Event()
+        cancelled = threading.Event()
+
+        def check():
+            checked.set()
+            return cancelled.is_set()
+
+        with ThreadPoolExecutor(1) as pool:
+            with sdk._session_lock(user, -2):
+                pending = pool.submit(sdk.find_recordings, user, 33, START, END, cancelled=check)
+                self.assertTrue(checked.wait(2))
+                cancelled.set()
+                self.assertEqual(pending.result(timeout=1), [])
+        backend.find_recordings.assert_not_called()
+
+    def test_failed_logout_rejects_new_stream_and_allows_only_cleanup(self):
+        sdk, backend, user = self.router()
+        backend.logout = Mock(side_effect=[OSError("busy"), None])
+        with self.assertRaises(OSError):
+            sdk.logout(user)
+        self.assertTrue(sdk.retirement_pending(user))
+        self.assertEqual(sdk.resource_snapshot()["retiring"], 1)
+        with self.assertRaises(RuntimeError):
+            sdk.start_realplay(user, 33, 0, stream_type=1)
+        sdk.logout(user)
+        self.assertFalse(sdk.retirement_pending(user))
+        self.assertEqual(sdk.resource_snapshot()["handles"], 0)
+
+    def test_playback_start_rollback_registers_window_owner(self):
+        from app.sdk_errors import PlaybackStopError
+        sdk = HikSDK()
+        dll = sdk._dll = Mock()
+        sdk._require_dll = lambda: dll
+        dll.NET_DVR_PlayBackByTime_V40.return_value = 0
+        dll.NET_DVR_PlayBackControl_V40.return_value = 0
+        dll.NET_DVR_GetLastError.return_value = 10
+        dll.NET_DVR_StopPlayBack.side_effect = [False, True]
+        router = DeviceSDK(sdk, None)
+        self.addCleanup(router.cleanup)
+        user = router._register(sdk, 10)
+        with self.assertRaises(PlaybackStopError) as caught:
+            router.start_playback_by_time(user, 33, START, END, 123)
+        self.assertEqual(router.resource_snapshot()["playbacks"], 1)
+        router.stop_playback(caught.exception.stream)
+        self.assertEqual(router.resource_snapshot()["playbacks"], 0)
+        self.assertFalse(sdk._playback_sessions)
+
+    def test_primary_status_arrives_before_slow_channel_on_same_recorder(self):
+        from app.ui.playback_panel import PlaybackPanel
+        from types import SimpleNamespace
+        first, release = threading.Event(), threading.Event()
+        seen = []
+        master, follower = object(), object()
+        streams = [(tile, SimpleNamespace(camera=("D", 1, n))) for n, tile in enumerate((follower, master))]
+
+        def read(item):
+            if item[0] is follower:
+                release.wait(3)
+            return (item[0],)
+
+        def deliver(rows, error):
+            seen.extend(row[0] for row in rows)
+            first.set()
+
+        with ThreadPoolExecutor(1) as pool:
+            owner = SimpleNamespace(_status_devices=pool, _poll_pending=set(), MAX_CHANNELS=9,
+                                    _playback_finished=SimpleNamespace(emit=lambda cb, *args: cb(*args)))
+            try:
+                PlaybackPanel._poll_devices(owner, streams, read, deliver, primary=master)
+                self.assertTrue(first.wait(1))
+                self.assertEqual(seen, [master])
+                self.assertEqual(owner._poll_pending, {"D"})
+            finally:
+                release.set()
+        self.assertEqual(seen, [master, follower])
+        self.assertFalse(owner._poll_pending)
+
     def test_early_hik_packet_survives_handle_registration(self):
         from app.preview_activity import PreviewActivity, PreviewMonitor
         monitor = PreviewMonitor()
@@ -180,6 +260,29 @@ class PerformanceTests(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_dahua_seek_retains_synchronous_error_until_next_success(self):
+        sdk = DahuaSDK()
+        lib = sdk._dll = Mock()
+        lib.CLIENT_PlayBackByTimeEx.return_value = 7
+        h = sdk.start_playback_by_time(1, 5, START, END, 12)
+        callback, token = lib.CLIENT_PlayBackByTimeEx.call_args.args[5:7]
+
+        def seek(*args):
+            callback(h, 100, 0xfffffffe, token)
+            return True
+
+        lib.CLIENT_SeekPlayBack.side_effect = seek
+        sdk.playback_seek_time(h, START)
+        self.assertEqual(sdk.playback_progress(h), 200)
+        lib.CLIENT_GetLastError.return_value = 23
+        lib.CLIENT_SeekPlayBack.side_effect = [False, True]
+        with self.assertRaises(DahuaSDKError):
+            sdk.playback_seek_time(h, START)
+        self.assertEqual(sdk.playback_progress(h), 200)
+        sdk.playback_seek_time(h, START)
+        self.assertEqual(sdk.playback_progress(h), 0)
+        sdk.stop_playback(h)
+
     def test_dahua_offset_is_relative_to_original_start(self):
         sdk = DahuaSDK()
         lib = sdk._dll = Mock()
@@ -196,7 +299,8 @@ class PerformanceTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             sdk.playback_seek_time(h, END)
         sdk.stop_playback(h)
-        self.assertNotIn(h, sdk._play_ranges)
+        self.assertNotIn(("play", h), sdk._callbacks)
+        self.assertFalse(sdk._states)
 
     def test_device_index_sub_overrides_four_missing_and_expires(self):
         memory = StreamMemory()

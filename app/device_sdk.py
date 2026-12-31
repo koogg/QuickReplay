@@ -8,6 +8,7 @@ from time import monotonic, sleep
 
 from app.diagnostics import trace
 from app.preview_budget import PreviewBudget
+from app.sdk_errors import DownloadStopError, PlaybackStopError
 
 
 class DeviceSDK:
@@ -22,6 +23,7 @@ class DeviceSDK:
         self._backends = {"hikvision": hikvision, "dahua": dahua}
         self._handles = {}
         self._session_locks = {}
+        self._retired = {}  # logout failed, cleanup only
         self._channels = {}
         self._start_slots = {}
         self._serial_search = set()
@@ -63,7 +65,7 @@ class DeviceSDK:
         with self._lock:
             stops = [entry[1] for entry in self._streams.values()]
             pending = sorted(self._operations.items(), key=lambda item: item[1][-1])
-            summary = dict(handles=len(self._handles), sessions=len(self._session_locks),
+            summary = dict(handles=len(self._handles), sessions=len(self._session_locks), retiring=len(self._retired),
                            previews=stops.count("stop_realplay"), playbacks=stops.count("stop_playback"),
                            downloads=stops.count("stop_download"), audio=len(self._audio_probes),
                            operations=len(pending))
@@ -166,7 +168,7 @@ class DeviceSDK:
 
     def _target(self, handle):
         with self._lock:
-            item = self._handles.get(handle)
+            item = None if handle in self._retired else self._handles.get(handle)
         if item is None:
             raise RuntimeError("设备会话或播放连接已经关闭")
         return item
@@ -215,9 +217,15 @@ class DeviceSDK:
                 self._keyed_sessions.add(handle)
         return replace(result, user_id=handle)
 
+    def retirement_pending(self, handle):
+        with self._lock:
+            return handle in self._retired
+
     def logout(self, handle):
         with self._lock:
             locks = self._session_locks.pop(handle, None)
+            if locks is None:
+                locks = self._retired.get(handle)
             channels = tuple(self._channels.get(handle, {}).values())
         if locks is None:
             return
@@ -226,6 +234,10 @@ class DeviceSDK:
             for lock in (*locks, *channels):
                 stack.enter_context(lock)
             with self._lock:
+                # A concurrent cleanup may already have finished this retry.
+                if handle not in self._handles:
+                    return
+                backend, native = self._handles[handle]
                 streams = [stream for stream, (owner, _, _) in self._streams.items() if owner == handle]
             stop_error = None
             try:
@@ -236,12 +248,15 @@ class DeviceSDK:
                         stop_error = stop_error or exc
             finally:
                 try:
-                    self._call("logout", handle)
+                    # Never re-enable normal operations on a failed session.
+                    with self._operation(backend, "logout", handle):
+                        backend.logout(native)
                 except Exception:
                     with self._lock:
-                        self._session_locks[handle] = locks
+                        self._retired[handle] = locks
                     raise
                 with self._lock:
+                    self._retired.pop(handle, None)
                     self._handles.pop(handle, None)
                     self._keyed_sessions.discard(handle)
                     self._export_identities.pop(handle, None)
@@ -303,7 +318,7 @@ class DeviceSDK:
         with self._lock:
             self._shutdown.set()
             self._decoder_tasks.clear()
-            sessions = tuple(self._session_locks)
+            sessions = (*self._session_locks, *self._retired)
         self._decoder_pool.shutdown(wait=True)
         errors = []
         for session in sessions:
@@ -320,6 +335,9 @@ class DeviceSDK:
         with self._lock:
             self._handles.clear()
             self._session_locks.clear()
+            self._retired.clear()
+            self._keyed_sessions.clear()
+            self._audio_probes.clear()
             self._channels.clear()
             self._start_slots.clear()
             self._serial_search.clear()
@@ -350,7 +368,19 @@ class DeviceSDK:
             with self._lock:
                 if handle not in self._session_locks:
                     raise RuntimeError("设备会话已经关闭")
-            stream = self._start(method, handle, *args, **kwargs)
+            try:
+                stream = self._start(method, handle, *args, **kwargs)
+            except (DownloadStopError, PlaybackStopError) as exc:
+                # A failed PLAYSTART can still own a writer or a window.
+                if exc.native is not None:
+                    backend, _ = self._target(handle)
+                    orphan = self._register(backend, exc.native, session=False)
+                    with self._lock:
+                        self._streams[orphan] = (handle, stop_method, lock)
+                    if isinstance(exc, PlaybackStopError):
+                        exc.stream = orphan
+                    trace("启动回滚未完成", session=handle, stream=orphan, method=stop_method)
+                raise
             with self._lock:
                 self._streams[stream] = (handle, stop_method, lock)
                 if (self._hardware_decode and not software_only and not self._shutdown.is_set()
@@ -581,14 +611,26 @@ class DeviceSDK:
                     self._log("INFO", f"录像检索 通道 {args[0]} 锁等待 {(entered-queued)*1000:.0f} ms，"
                                       f"SDK {(monotonic()-entered)*1000:.0f} ms")
 
+        def acquire(lock):
+            if cancelled is None:
+                return lock.acquire()
+            while not cancelled():
+                if lock.acquire(timeout=.05):
+                    return True
+            return False
+
         if not day or self.day_capacity(handle) == 1:
-            with primary:
+            if not acquire(primary):
+                return []
+            try:
                 return query()
+            finally:
+                primary.release()
 
         secondary = self._session_lock(handle, -5)
         lane = primary if primary.acquire(blocking=False) else secondary
-        if lane is secondary:
-            secondary.acquire()
+        if lane is secondary and not acquire(secondary):
+            return []
         try:
             if lane is primary or self.day_capacity(handle) == 2:
                 try:
@@ -608,7 +650,11 @@ class DeviceSDK:
             lane.release()
         # Drain both searches in logout order before retrying. Never wait for
         # secondary while holding primary, even if both calls failed together.
-        with secondary, primary:
+        with ExitStack() as stack:
+            for lock in (secondary, primary):
+                if not acquire(lock):
+                    return []
+                stack.callback(lock.release)
             return query()
 
     def try_playback_status(self, handle, clock, grouped):
@@ -654,6 +700,15 @@ class DeviceSDK:
 
     def start_download_by_time(self, handle, *args):
         return self._start_stream("start_download_by_time", "stop_download", handle, *args)
+
+    def download_completion(self, handle):
+        lock = self._stream_lock(handle)
+        if lock is None:
+            return None
+        with lock:
+            backend, native = self._target(handle)
+            get_event = getattr(backend, "download_completion", None)
+            return get_event(native) if get_event else None
 
     def get_download_pos(self, handle):
         return self._call_stream("get_download_pos", handle)

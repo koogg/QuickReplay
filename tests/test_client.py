@@ -1560,6 +1560,34 @@ class TestSurveillanceClient(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_failed_stop_prevents_playback_surface_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = SimulatedSDK()
+            dev = DeviceConfig(name="recorder")
+            win = MainWindow(sdk, ConfigStore(Path(tmp)), AppConfig(devices=[dev], auto_connect_on_start=False))
+            try:
+                win.show()
+                win._on_connect_all()
+                self._wait_until(lambda: win.device_manager.get_session(dev.id).status == "online")
+                win._switch_tab(1, camera=(dev.id, 33))
+                panel = win.playback_panel
+                self._wait_until(lambda: panel._play_handle >= 0)
+                old = panel._play_handle
+                start, end = panel._active_play_start, panel._active_play_end
+                count = len(sdk.playback_starts)
+                sdk.stop_playback = Mock(side_effect=[RuntimeError("busy"), RuntimeError("busy"), None])
+                panel._start_playback_range(start, end)
+                self._wait_until(lambda: sdk.stop_playback.call_count == 2 and not panel._streams)
+                self.assertEqual(len(sdk.playback_starts), count)
+                panel._start_playback_range(start, end)
+                self._wait_until(lambda: panel._play_handle >= 0)
+                self.assertEqual([c.args for c in sdk.stop_playback.call_args_list], [(old,)] * 3)
+                self.assertNotEqual(panel._play_handle, old)
+            finally:
+                sdk.stop_playback = Mock()
+                sdk.release_search.set()
+                win.close()
+
     def test_playback_secondary_interruption_only_restarts_affected_tile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sdk = SimulatedSDK()
@@ -2057,22 +2085,33 @@ class TestSurveillanceClient(unittest.TestCase):
 
     def test_dahua_stop_keeps_reused_callback_and_restores_failed_stop(self) -> None:
         sdk = DahuaSDK()
+        sdk._dll = dll = Mock()
+        dll.CLIENT_PlayBackByTimeEx.return_value = 7
+        start = datetime(2026, 1, 1)
+
+        def open_playback(percent):
+            sdk.start_playback_by_time(1, 0, start, start + timedelta(hours=1), 1)
+            callback, token = dll.CLIENT_PlayBackByTimeEx.call_args.args[5:7]
+            callback(7, 100, percent, token)
+            return callback, token
+
         key = ("play", 7)
-        old, new = object(), object()
-        sdk._callbacks[key] = old
-        sdk._states[key] = [19]
+        callback, token = open_playback(19)
+        old = sdk._callbacks[key]
         sdk._stop_with_callback("play", 7, lambda handle: False)
         self.assertIs(sdk._callbacks[key], old)
         self.assertEqual(sdk.playback_progress(7), 19)
 
         def reuse(handle):
-            sdk._callbacks[key] = new
-            sdk._states[key] = [2]
+            open_playback(2)
             return True
 
         sdk._stop_with_callback("play", 7, reuse)
-        self.assertIs(sdk._callbacks[key], new)
+        self.assertIsNot(sdk._callbacks[key], old)
+        callback(7, 100, 0xffffffff, token)
         self.assertEqual(sdk.playback_progress(7), 2)
+        sdk.stop_playback(7)
+        self.assertFalse(sdk._states)
 
     def test_preview_warm_once_only_for_enabled_hik_devices(self):
         backend = Mock()
@@ -5799,6 +5838,22 @@ class TestSurveillanceClient(unittest.TestCase):
             self.assertIsNone(result)
             self.assertFalse(dest.exists())
             self.assertIn(".raw", message)
+
+    def test_preview_without_callback_refills_before_health_poll(self):
+        sdk = SimulatedSDK()
+        sdk.preview_last_data = lambda _: None
+        sdk.preview_frames = Mock(return_value=0)
+        sdk.on_first_data = Mock()
+        grid = VideoGridWidget(sdk, Path(tempfile.gettempdir()))
+        self.addCleanup(grid.shutdown)
+        grid.set_preview_mode("compatible")
+        grid.set_grid_size(4)
+        grid._health_timer.blockSignals(True)
+        grid.set_playlist_and_play([("a", "device", 1, i + 33, str(i)) for i in range(4)])
+        self._wait_until(lambda: sdk.preview_frames.call_count == 4)
+        self.assertFalse(grid._budget.opening)
+        sdk.on_first_data.assert_not_called()
+        self.assertTrue(all(r.fallback_counter and not r.ready for r in grid._preview_requests.values()))
 
     def test_preview_limits_and_retry_budget(self):
         sdk = SimulatedSDK()

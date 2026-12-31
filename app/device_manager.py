@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from random import uniform
-from time import monotonic
+from time import monotonic, sleep
 from typing import Literal
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, Signal
@@ -605,11 +605,23 @@ class DeviceManager(QObject):
         else:
             self._executor.submit(self._logout, user_id)
 
-    def _logout(self, user_id: int) -> None:
-        try:
-            self.sdk.logout(user_id)
-        except Exception as exc:
-            self.log_emitted.emit("WARN", f"释放设备连接失败：{exc}")
+    def _logout(self, user_id: int, *, report_failure=False) -> None:
+        # A failed stream stop can also raise after successful logout. Retry
+        # only when the router still owns this exact retired application ID.
+        pending = getattr(self.sdk, "retirement_pending", None)
+        delays = (0, .15, .6)
+        for attempt, delay in enumerate(delays, 1):
+            if delay:
+                sleep(delay)
+            try:
+                self.sdk.logout(user_id)
+                return
+            except Exception as exc:
+                self.log_emitted.emit("WARN", f"释放设备连接 {user_id} 失败：{exc}")
+                if attempt == len(delays) or not callable(pending) or pending(user_id) is not True:
+                    if report_failure:
+                        raise
+                    return
 
     def connect_all(self, devices: list[DeviceConfig]) -> None:
         for dev in devices:
@@ -635,7 +647,7 @@ class DeviceManager(QObject):
         self, host: str, port: int, username: str, password: str, vendor: str = "hikvision", stream_key: str = "",
     ) -> LoginResult:
         res = self._login(host, port, username, password, vendor, stream_key)
-        self.sdk.logout(res.user_id)
+        self._logout(res.user_id, report_failure=True)
         return res
 
     def begin_shutdown(self):

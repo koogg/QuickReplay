@@ -139,7 +139,7 @@ class CompatibilityTests(unittest.TestCase):
             request = ptr._obj
             self.assertEqual((login, channel, request.hwnd), (9, 0, hwnd))
             self.assertEqual((request.start.decode(), request.end.decode()), (START, END))
-            request.progress(handle, 100, 41, 0)
+            request.progress(handle, 100, 41, request.progress_user)
             return handle
         dll.CLIENT_PlayBackByTimeEx2.side_effect = open_ex2
         for _ in range(2):
@@ -156,6 +156,32 @@ class CompatibilityTests(unittest.TestCase):
         dll.CLIENT_PlayBackByTimeEx.assert_called_once()
         sdk.logout(9)
         self.assertFalse(sdk._prefer_ex2)
+
+    def test_download_late_callback_cannot_finish_reused_handle(self):
+        sdk = dh.DahuaSDK()
+        sdk._dll = dll = Mock()
+        dll.CLIENT_DownloadByTimeEx.return_value = 42
+        dll.CLIENT_StopDownload.return_value = 1
+        def begin():
+            sdk.start_download_by_time(1, 0, START, END, Path("sample.mp4"))
+            return dll.CLIENT_DownloadByTimeEx.call_args.args[6:8]
+
+        old, stale = begin()
+        sdk.stop_download(42)
+        current, token = begin()
+        done = sdk.download_completion(42)
+        self.assertIs(old, current)
+        self.assertNotEqual(stale, token)
+        current(42, 100, 23, 0, dh._Record(), token)
+        old(42, 100, 0xffffffff, 0, dh._Record(), stale)
+        self.assertEqual(sdk.get_download_pos(42), 23)
+        self.assertFalse(done.is_set())
+        current(42, 100, 0xfffffffe, 0, dh._Record(), token)
+        current(42, 100, 0xffffffff, 0, dh._Record(), token)
+        self.assertEqual(sdk.get_download_pos(42), 200)
+        self.assertTrue(done.is_set())
+        sdk.stop_download(42)
+        self.assertFalse(sdk._states)
 
     def test_missing_entry_points_use_only_complete_interfaces(self):
         hik, dll = hk.HikSDK(), Mock()

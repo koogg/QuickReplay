@@ -1379,10 +1379,17 @@ class VideoGridWidget(QWidget):
             self.sound_state_changed.emit()
         self._fit_slot(slot)
         self._update_load(slot_idx)
-        if not callable(getattr(self.sdk, "preview_last_data", None)):
+        last_data = getattr(self.sdk, "preview_last_data", None)
+        if not callable(last_data) or last_data(request.handle) is None:
+            # No packet callback will free this slot. Start frame monitoring
+            # now and refill the queue without waiting for the health timer.
             self._budget.release(request)
-        register = getattr(self.sdk, "on_first_data", None)
-        if callable(register) and callable(getattr(self.sdk, "preview_last_data", None)):
+            if callable(last_data) and request.has_counter:
+                request.fallback_counter = True
+                self._probe_frames(slot_idx, request, monotonic())
+            if self._preview_active and self._pending:
+                self._preview_timer.start(1)
+        elif callable(register := getattr(self.sdk, "on_first_data", None)):
             def notify():
                 if not request.cancelled.is_set():
                     try:
